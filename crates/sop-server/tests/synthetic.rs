@@ -3622,6 +3622,8 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     assert!(!names.iter().any(|n| n == "cad_route_draft"));
     assert!(main.iter().any(|n| n == "cad_insertion_path"));
     assert!(!names.iter().any(|n| n == "cad_insertion_path"));
+    assert!(main.iter().any(|n| n == "cad_assembly_sequence"));
+    assert!(!names.iter().any(|n| n == "cad_assembly_sequence"));
     assert!(main.iter().any(|n| n == "cad_tightening_route"));
     assert!(!names.iter().any(|n| n == "cad_tightening_route"));
     assert!(main.iter().any(|n| n == "cad_group_views"));

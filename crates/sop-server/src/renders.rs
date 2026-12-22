@@ -309,6 +309,8 @@ pub(crate) struct Session {
     /// 整机图只缓存几何，翻页时按当前工序权限重新核对。
     pub(crate) assembly_graph: Option<FitPage>,
     pub(crate) insertion_path: Option<serde_json::Value>,
+    /// 整机退出阻挡的几何事实，按装配图的几何检查复用。
+    pub(crate) assembly_sequence: Option<crate::mcp::SequenceScan>,
 }
 
 pub(crate) struct FitPage {
@@ -361,6 +363,7 @@ pub(crate) fn acquire<'a>(
         completeness: None,
         assembly_graph: None,
         insertion_path: None,
+        assembly_sequence: None,
     }))
 }
 

@@ -50,6 +50,19 @@ fn label(v: &Value) -> Value {
         "splitOrderUnverified" => "拆批后顺序未核实",
         "crossOrderUnverified" => "交叉顺序未核实",
         "centerOrderUnverified" => "中心向外顺序未核实",
+        "axisOnly" => "已查杆头轴线",
+        "notEligible" => "未查，杆头方向未确认",
+        "base" => "基准件",
+        "place" => "装入",
+        "placeAssembly" => "子装配整体装入",
+        "fasten" => "紧固",
+        "fitAccessory" => "装附件",
+        "prefit" => "先装到零件上再就位",
+        "unsampled" => "未取到检查线，待核",
+        "locked" => "所查方向拆不开，待核",
+        "blocked" => "有阻挡",
+        "notSampled" => "未取到检查线",
+        "noBlockObserved" => "检查线未见阻挡",
         _ => key,
     })
 }
@@ -267,7 +280,9 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "径向检查",
         "中间件",
         "孔壁命中方向数",
-        "径向检查不完整"
+        "径向检查不完整",
+        "试移队列索引（从 0 起）",
+        "同孔参与件数"
     ])];
     let mut paths = vec![json!([
         "关系号",
@@ -310,7 +325,53 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "采样不足",
         "复核要求"
     ])];
+    let mut conditional = vec![json!([
+        "关系号",
+        "孔位",
+        "共同试移件",
+        "装入方向",
+        "先装成员",
+        "后装候选",
+        "先装登记工序 ID",
+        "后装登记工序 ID",
+        "登记顺序核对",
+        "成立条件"
+    ])];
     let mut reviews = vec![json!(["组号", "编号", "杆件", "命中实例", "核对类型"])];
+    let mut sequence = vec![json!([
+        "候选次序",
+        "所属子装配（0 为整机）",
+        "动作",
+        "零件名称",
+        "实例路径",
+        "装入方向",
+        "可选方向数",
+        "该方向未参与求解的阻挡数",
+        "最少命中检查线",
+        "装配组",
+        "件数",
+        "杆头通道",
+        "须先于这些后装件",
+        "已在位的遮挡件",
+        "整体装入的子装配编号",
+        "已登记工序 ID",
+        "登记顺序不符处数",
+        "登记顺序不符（最多列 16 处）",
+        "工程师意见"
+    ])];
+    let mut exits = vec![json!([
+        "实例路径",
+        "名称",
+        "未见阻挡的方向数",
+        "各退出方向的判定、命中检查线与阻挡"
+    ])];
+    let mut overlaps = vec![json!([
+        "实例一",
+        "实例二",
+        "名称",
+        "沿检查线重叠 mm",
+        "复核要求"
+    ])];
     for r in &d.rows {
         let g = &r["groupId"];
         match r["kind"].as_str() {
@@ -476,6 +537,23 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                         let pairs =
                             |k: &str| list(&plan[k]).map(joined).collect::<Vec<_>>().join("；");
                         for t in list(&plan["trials"]) {
+                            for edge in list(&t["conditionalOrder"]) {
+                                let before = path(&edge["before"])?;
+                                let after = path(&edge["after"])?;
+                                let ops = &world["registeredOperations"];
+                                conditional.push(json!([
+                                    r["interfaceId"],
+                                    r["site"],
+                                    joined(&plan["members"]),
+                                    joined(&t["insertionDirection"]),
+                                    before,
+                                    after,
+                                    ops[before],
+                                    ops[after],
+                                    label(&edge["routeStatus"]),
+                                    "仅在选用该组合和直入方向时复核，先核对原位冲突与预装条件。"
+                                ]));
+                            }
                             plans.push(json!([r["interfaceId"],r["site"],joined(&plan["members"]),joined(&t["insertionDirection"]),pairs("internalOverlap"),pairs("internalUnchecked"),joined(&t["baselineOverlap"]),joined(&t["installAfterCandidates"]),joined(&t["review"]),joined(&t["insufficientSamples"]),"先核原位与预装可行性。沿此方向直入时，按试移件、固定件和方向查两张试移表；未命中不保证可达。"]));
                         }
                     }
@@ -558,6 +636,88 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                     }
                 }
             }
+            Some("sequenceStep") => {
+                let issues = list(&r["routeIssues"])
+                    .map(|i| {
+                        format!(
+                            "{} 应先于 {}（{}）",
+                            i["before"].as_str().unwrap_or_default(),
+                            i["after"].as_str().unwrap_or_default(),
+                            label(&i["routeStatus"]).as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；");
+                let operations = r["registeredOperations"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, v)| v.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("、");
+                sequence.push(json!([
+                    r["step"],
+                    r["assembly"],
+                    label(&r["action"]),
+                    joined(&r["names"]),
+                    joined(&r["parts"]),
+                    joined(&r["insertionDirection"]),
+                    r["openDirections"],
+                    r["unplacedBlockers"],
+                    r["ownLines"],
+                    g,
+                    r["memberCount"],
+                    label(&r["access"]),
+                    joined(&r["mustPrecede"]),
+                    joined(&r["coveredBy"]),
+                    r["subassembly"],
+                    operations,
+                    r["routeIssueCount"],
+                    issues,
+                    null
+                ]));
+            }
+            Some("partPath") => {
+                // 每件一行，避免大装配超过单份草稿的单元格上限。
+                let directions = list(&r["directions"])
+                    .map(|d| {
+                        let mut text = format!(
+                            "[{}] {}，{} 条线",
+                            joined(&d["exitDirection"]),
+                            label(&d["status"]).as_str().unwrap_or_default(),
+                            d["lines"]
+                        );
+                        for (name, count, items) in [
+                            ("零件", "blockerCount", "blockers"),
+                            ("紧固组", "fastenerGroupCount", "fastenerGroups"),
+                        ] {
+                            if d[count] != 0 {
+                                text += &format!("，{name} {} 个：{}", d[count], joined(&d[items]));
+                            }
+                        }
+                        if d["unassignedCount"] != 0 {
+                            text += &format!("，未归组实例 {} 个", d["unassignedCount"]);
+                        }
+                        text
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；");
+                exits.push(json!([
+                    r["occurrence"],
+                    r["name"],
+                    r["openDirections"],
+                    directions
+                ]));
+            }
+            Some("sequenceOverlap") => overlaps.push(json!([
+                r["a"],
+                r["b"],
+                joined(&r["names"]),
+                r["depthMm"],
+                "核对压缩量、配合要求或简化建模"
+            ])),
             Some("partAction") => actions.push(json!([
                 r["interfaceId"],
                 r["a"],
@@ -590,7 +750,9 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                 label(&r["radialStatus"]),
                 joined(&r["intermediate"]),
                 r["wallHits"],
-                r["partial"]
+                r["partial"],
+                r["queueIndex"],
+                r["participantCount"]
             ])),
             Some("review") => reviews.push(json!([
                 g,
@@ -607,6 +769,49 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         c.summary["coverage"]["skippedInputs"],
         "未查位置与内核警告另核"
     ]));
+    let order = &d.summary["sequence"];
+    if order.is_object() {
+        summary.push(json!([
+            "整机装配顺序",
+            order["steps"],
+            "按最终位置反向直线拆解所得的几何候选，不替代工艺路线"
+        ]));
+        summary.push(json!([
+            "所查方向拆不开的零件",
+            order["lockedParts"],
+            "须人工确定斜向、转动、柔性装入或核对建模"
+        ]));
+        summary.push(json!([
+            "各方向都未取到检查线的零件",
+            order["unsampledParts"],
+            "未判断先后"
+        ]));
+        summary.push(json!([
+            "没有宿主零件的紧固组",
+            order["groupsWithoutHostPart"],
+            "未排入装配顺序"
+        ]));
+        summary.push(json!([
+            "未归组的实例",
+            order["unassignedInstances"],
+            "不知道紧固对象或身份有冲突，未排入装配顺序"
+        ]));
+        summary.push(json!([
+            "被在位零件遮住的紧固步骤",
+            order["fastenStepsCovered"],
+            "所列时点够不着，见「整机装配顺序」表的「已在位的遮挡件」列"
+        ]));
+        summary.push(json!([
+            "未查杆头通道的紧固步骤",
+            order["fastenStepsWithoutAccessCheck"],
+            "时点只按宿主就位推得，须核对是否被后装件遮挡"
+        ]));
+        summary.push(json!([
+            "检查线未达目标数的零件",
+            order["partsBelowLineTarget"],
+            "未见阻挡的结论依据较弱，优先复核"
+        ]));
+    }
     let parts = &c.summary["coverage"]["parts"];
     if parts.is_object() {
         summary.push(json!([
@@ -640,6 +845,15 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
     }
     if plans.len() > 1 {
         grids.extend([("整机邻件试移", neighbors), ("预装方案比较", plans)]);
+    }
+    if conditional.len() > 1 {
+        grids.push(("条件装配顺序", conditional));
+    }
+    if sequence.len() > 1 {
+        grids.extend([("整机装配顺序", sequence), ("批量装入路径", exits)]);
+    }
+    if overlaps.len() > 1 {
+        grids.push(("原位浅重叠", overlaps));
     }
     let sheets = grids
         .into_iter()

@@ -46,7 +46,13 @@
 
 ### 零件装入方向
 
-主 Agent 用 `cad_insertion_path` 传含非紧固件的 `graphId`、`cad_route_draft` 的 `interfaceId` 和 `partInterface.site`。检查 `participants` 是否包含关心的零件。`exitDirection` 是从就位姿态向外试移的方向，反向才是装入方向。先核 `baseline`，已有重叠不作为后装依据。`firstWitness` 只证明该采样姿态有实体重叠，不是首次接触距离。未命中、内点不足、未纳入的邻件和采样间隔均待核。加 `includeWorld:true` 在相同行程内筛选整机邻件。对照 `world.neighbors` 的送检点次、`world.pairs` 的见证和 `world.plans` 的共同试移件。预装时内部不相对移动，仍须核对 `internalOverlap` 和 `internalUnchecked`。按装入方向看 `installAfterCandidates`，仅在固定件已经就位且选用该方向直入时，复核后装或改道。保留 `review` 和 `insufficientSamples`，不能从包围盒筛选推断阻挡。用最新范围的同一 `pathId` 调 `cad_route_draft` 带入 Excel，不直接调整工序。
+主 Agent 用 `cad_insertion_path({graphId,queueIndex:0})` 从含非紧固件的装配图自动选一处，默认检查整机邻件。按 `nextQueueIndex` 继续，空值表示末项。只缓存最近一次结果，每次先将所需 `pathId` 带入草稿。`conditionalOrder` 只在所列组合及方向下成立，`unresolved` 不是顺序通过。不得合并不同备选方案的先后关系。手选时用 `graphId`、`cad_route_draft` 的 `interfaceId` 和 `partInterface.site` 替代队列调用。检查 `participants` 是否包含关心的零件。`exitDirection` 是从就位姿态向外试移的方向，反向才是装入方向。先核 `baseline`，已有重叠不作为后装依据。`firstWitness` 只证明该采样姿态有实体重叠，不是首次接触距离。未命中、内点不足、未纳入的邻件和采样间隔均待核。加 `includeWorld:true` 在相同行程内筛选整机邻件。对照 `world.neighbors` 的送检点次、`world.pairs` 的见证和 `world.plans` 的共同试移件。预装时内部不相对移动，仍须核对 `internalOverlap` 和 `internalUnchecked`。按装入方向看 `installAfterCandidates`，仅在固定件已经就位且选用该方向直入时，复核后装或改道。保留 `review` 和 `insufficientSamples`，不能从包围盒筛选推断阻挡。用最新范围的同一 `pathId` 调 `cad_route_draft` 带入 Excel，不直接调整工序。
+
+### 整机装配顺序
+
+主 Agent 用 `cad_assembly_sequence({graphId})` 批量检查全机零件并求解顺序，`graphId` 取自 `cad_assembly_graph({includeParts:true})`。大装配首次运行可能超过二十分钟，收到通知后用相同参数取回，按 `next` 传 `offset`，只合并同一 `sequenceId`。先看 `summary`：`lockedParts` 是所查方向拆不开的零件，`partsBelowLineTarget` 是依据较弱的零件，`unassignedInstances` 未排入顺序。
+
+按 `step` 读 `sequenceStep`。`insertionDirection` 是装入方向，可用作爆炸图或箭头方向的候选；`mustPrecede` 只在该方向下成立。`unplacedBlockers` 不为零时，该方向还有未参与求解的紧固件，须另核。`placeAssembly` 先完成 `subassembly` 内的步骤再整体装入。`access` 不是 `axisOnly` 的紧固步骤，核对是否会被后装件遮住。`prefit` 是就位后够不着、须先装到零件上的紧固件；其他步骤带 `coveredBy` 时，所列零件已在位并遮住紧固件，按这个时点够不着，须改时点或另核。`unsampled` 的零件没取到检查线，不判断先后，以它们为宿主的紧固步骤列在其后待核。检查线会漏掉很窄的阻挡，相邻件的先后结合装配图核对。`routeIssues` 要回查两端工序登记。结果只作几何候选，与工艺原格或工程师要求不一致时以后者为准，用 `sequenceId` 调 `cad_route_draft` 导出，不直接改工序。
 
 ### 全机装配依赖图
 

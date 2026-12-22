@@ -112,16 +112,7 @@ pub(in crate::mcp) fn check(
                 fields.remove(key);
             }
         }
-        use Registration::{At, Conflict};
-        edge["routeStatus"] = json!(match (before, after) {
-            (Some(Conflict), _) | (_, Some(Conflict)) => "conflict",
-            (Some(At { position: a, .. }), Some(At { position: b, .. })) => match a.cmp(b) {
-                std::cmp::Ordering::Greater => "inverted",
-                std::cmp::Ordering::Equal => "sameOperation",
-                std::cmp::Ordering::Less => "inOrder",
-            },
-            _ => "unresolved",
-        });
+        edge["routeStatus"] = json!(order(before, after));
     }
     let summary = json!({
         "scope": if matches!(ctx.role, SeatRole::Main) { "project" } else { "assigned" },
@@ -135,6 +126,22 @@ pub(in crate::mcp) fn check(
         paths_by_operation,
         summary,
     })
+}
+
+pub(in crate::mcp) fn order(
+    before: Option<&Registration>,
+    after: Option<&Registration>,
+) -> &'static str {
+    use Registration::{At, Conflict};
+    match (before, after) {
+        (Some(Conflict), _) | (_, Some(Conflict)) => "conflict",
+        (Some(At { position: a, .. }), Some(At { position: b, .. })) => match a.cmp(b) {
+            std::cmp::Ordering::Greater => "inverted",
+            std::cmp::Ordering::Equal => "sameOperation",
+            std::cmp::Ordering::Less => "inOrder",
+        },
+        _ => "unresolved",
+    }
 }
 
 #[cfg(test)]

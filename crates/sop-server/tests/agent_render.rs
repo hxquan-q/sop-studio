@@ -926,6 +926,24 @@ fn solidcraft_stdio_peer() -> Result {
                         }).collect::<Vec<_>>();
                         json!({"hits":hits})
                     }
+                    Some("view.pick") if trace_path.with_extension("sequence").exists() => {
+                        assert_eq!(params["all"], true);
+                        let mut hits = Vec::new();
+                        for r in params["rays"].as_array().ok_or("rays")? {
+                            let [x, y, _]: [f64; 3] = serde_json::from_value(r["origin"].clone())?;
+                            let up = r["dir"][2].as_f64().ok_or("axis")? > 0.;
+                            // 下板 2、上板 3，螺钉 7 压在上板上。整机取线各只碰到一块板，
+                            // 对两件补线时才同时命中。
+                            let pair = params["bodies"].is_array();
+                            let found = [(2, 0., 3.), (3, 4., 7.), (7, 7., 11.)]
+                                .into_iter()
+                                .filter(|(id, ..)| if pair { *id != 7 } else { (*id == 2) == (x < 26.) })
+                                .map(|(id, lo, hi)| json!({"occurrence":[id],"point":[x,y,if up {lo} else {hi}]}))
+                                .collect::<Vec<_>>();
+                            hits.push(json!(found));
+                        }
+                        json!({"hits":hits})
+                    }
                     Some("view.pick") if trace_path.with_extension("graph").exists() => {
                         let mut hits = Vec::new();
                         for r in params["rays"].as_array().ok_or("rays")? {
@@ -2194,8 +2212,31 @@ async fn assembly_graph_parts_require_both_normals_and_keep_intervening_layers()
     );
     let mut world_query = query.clone();
     world_query["includeWorld"] = json!(true);
+    let index = motion["queueIndex"].as_u64().ok_or("queue")?;
+    assert_eq!(motion["queueTotal"], draft["summary"]["insertionTasks"]);
+    assert!(
+        rows.iter()
+            .any(|s| s["kind"] == "partInterface" && s["queueIndex"] == index && s["site"] == 2)
+    );
+    assert!(rows.iter().any(|s| s["kind"] == "partInterface"
+        && s["queueIndex"] == 0
+        && s["participantCount"] == 5));
+    let mut mixed = world_query.clone();
+    mixed["queueIndex"] = json!(index);
+    studio.tool("cad_insertion_path", mixed, false).await?;
+    studio
+        .tool(
+            "cad_insertion_path",
+            json!({"graphId":graph["graphId"],"queueIndex":motion["queueTotal"]}),
+            false,
+        )
+        .await?;
     let global = studio
-        .tool("cad_insertion_path", world_query.clone(), true)
+        .tool(
+            "cad_insertion_path",
+            json!({"graphId":graph["graphId"],"queueIndex":index}),
+            true,
+        )
         .await?;
     assert_ne!(global["pathId"], motion["pathId"]);
     assert_eq!(global["pairs"], motion["pairs"]);
@@ -2224,6 +2265,10 @@ async fn assembly_graph_parts_require_both_normals_and_keep_intervening_layers()
     assert_eq!(combo["trials"][0]["installAfterCandidates"], json!(["7"]));
     assert_eq!(combo["trials"][1]["installAfterCandidates"], json!(["9"]));
     assert_eq!(
+        combo["trials"][0]["conditionalOrder"],
+        json!([{"before":"2","after":"7","routeStatus":"unresolved"},{"before":"3","after":"7","routeStatus":"unresolved"}])
+    );
+    assert_eq!(
         global,
         studio.tool("cad_insertion_path", world_query, true).await?
     );
@@ -2241,6 +2286,12 @@ async fn assembly_graph_parts_require_both_normals_and_keep_intervening_layers()
             .ok_or("global xlsx")?,
     )?;
     let wb = sop_audit::Workbook::open_reference(&bytes)?;
+    assert!(
+        wb.table("条件装配顺序")?
+            .cells
+            .values()
+            .any(|s| s == "依据不足")
+    );
     assert!(
         wb.table("预装方案比较")?
             .cells
@@ -2285,6 +2336,122 @@ async fn assembly_graph_parts_require_both_normals_and_keep_intervening_layers()
             .values()
             .any(|s| s == "已见中间件")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn assembly_sequence_scans_once_and_exports_the_solved_order() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.parts", "rpc.graph", "rpc.clear"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let plain = studio.tool("cad_assembly_graph", json!({}), true).await?;
+    studio
+        .tool(
+            "cad_assembly_sequence",
+            json!({"graphId":plain["graphId"]}),
+            false,
+        )
+        .await?;
+    let graph = studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), true)
+        .await?;
+    fs::write(studio.dir.path().join("rpc.sequence"), b"")?;
+    let query = json!({"graphId":graph["graphId"]});
+    let order = studio
+        .tool("cad_assembly_sequence", query.clone(), true)
+        .await?;
+    let summary = &order["summary"];
+    assert_eq!(summary["parts"], 2, "{summary}");
+    assert_eq!(summary["unassignedInstances"], 1);
+    assert_eq!(summary["lockedParts"], 0);
+    assert_eq!(summary["pairsRechecked"], 1);
+    assert_eq!(summary["partsBelowLineTarget"], 0);
+    let rows = order["items"].as_array().ok_or("items")?;
+    let steps: Vec<_> = rows
+        .iter()
+        .filter(|r| r["kind"] == "sequenceStep")
+        .collect();
+    assert_eq!(steps[0]["action"], "base");
+    assert_eq!(steps[0]["parts"], json!(["3"]));
+    assert_eq!(steps[1]["action"], "place");
+    assert_eq!(steps[1]["parts"], json!(["2"]));
+    // 下板向下退出，装入方向朝上。
+    assert_eq!(steps[1]["insertionDirection"], json!([0., 0., 1.]));
+    assert!(steps.len() > 2);
+    assert!(
+        steps[2..]
+            .iter()
+            .all(|s| matches!(s["action"].as_str(), Some("fasten" | "fitAccessory")))
+    );
+    let path = |id: &str| {
+        rows.iter()
+            .find(|r| r["kind"] == "partPath" && r["occurrence"] == id)
+            .ok_or("path")
+    };
+    let lower = path("2")?;
+    assert_eq!(lower["directions"][0]["blockers"], json!(["3"]));
+    assert_eq!(lower["directions"][1]["status"], "noBlockObserved");
+    let upper = path("3")?;
+    assert_eq!(upper["openDirections"], 0);
+    assert_eq!(upper["directions"][0]["blockerCount"], 0);
+    assert_eq!(upper["directions"][0]["fastenerGroupCount"], 1);
+    assert_eq!(upper["directions"][1]["blockers"], json!(["2"]));
+    let picks = || -> Result<usize> {
+        Ok(fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?
+            .matches("view.pick")
+            .count())
+    };
+    let before = picks()?;
+    assert_eq!(
+        order,
+        studio.tool("cad_assembly_sequence", query, true).await?
+    );
+    assert_eq!(picks()?, before);
+    let mut export = json!({"graphId":graph["graphId"],"sequenceId":"stale","export":true});
+    studio
+        .tool("cad_route_draft", export.clone(), false)
+        .await?;
+    export["sequenceId"] = order["sequenceId"].clone();
+    let mut both = export.clone();
+    both["pathId"] = json!("path");
+    studio.tool("cad_route_draft", both, false).await?;
+    let draft = studio.tool("cad_route_draft", export.clone(), true).await?;
+    assert_eq!(draft["summary"]["sequenceId"], order["sequenceId"]);
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let (_, bytes) =
+        store.artifact_bytes(PROJECT, draft["workbook"]["sha256"].as_str().ok_or("xlsx")?)?;
+    let book = sop_audit::Workbook::open_reference(&bytes)?;
+    for (sheet, text) in [
+        ("整机装配顺序", "基准件"),
+        ("批量装入路径", "检查线未见阻挡"),
+    ] {
+        assert!(book.table(sheet)?.cells.values().any(|s| s.contains(text)));
+    }
+    // BOM 变化后重查装配图，旧顺序的组下标不再适用。
+    fs::remove_file(studio.dir.path().join("rpc.sequence"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["name"] = json!("垫圈");
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), false)
+        .await?;
+    let fresh = studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), true)
+        .await?;
+    assert_ne!(fresh["graphId"], graph["graphId"]);
+    export["graphId"] = fresh["graphId"].clone();
+    let refused = studio.tool("cad_route_draft", export, false).await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|text| text.contains("装配图已重查")),
+        "{refused}"
+    );
+    studio
+        .tool("cad_route_draft", json!({"graphId":fresh["graphId"]}), true)
+        .await?;
     Ok(())
 }
 

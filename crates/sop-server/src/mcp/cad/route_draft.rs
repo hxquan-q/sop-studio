@@ -11,6 +11,7 @@ mod workbook;
 struct Query {
     graph_id: String,
     path_id: Option<String>,
+    sequence_id: Option<String>,
     operation_id: Option<String>,
     #[serde(default)]
     offset: usize,
@@ -25,7 +26,8 @@ pub(super) fn schema() -> Value {
         json!({"graphId":text("本项目最新 cad_assembly_graph 返回的 graphId"),
         "offset":{"type":"integer","minimum":0},"export":{"type":"boolean","description":"首页同时归档完整独立 Excel 草稿"},
         "pathId":text("可选，同一 graphId 最近一次 cad_insertion_path 的 pathId，翻页保持不变"),
-        "operationId":text("可选，只查此工序相关的编制依据；翻页保持不变，不与 export 或 pathId 同用"),
+        "sequenceId":text("可选，同一 graphId 的 cad_assembly_sequence 返回的 sequenceId，翻页保持不变，不与 pathId 同用"),
+        "operationId":text("可选，只查此工序相关的编制依据；翻页保持不变，不与 export、pathId 或 sequenceId 同用"),
         "stageSources":process::draft_stages_schema()}),
         &["graphId"],
     )
@@ -33,9 +35,15 @@ pub(super) fn schema() -> Value {
 
 pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let q: Query = parse(args)?;
-    if q.operation_id.is_some() && (q.export || q.path_id.is_some()) {
+    if q.operation_id.is_some() && (q.export || q.path_id.is_some() || q.sequence_id.is_some()) {
         return Err(ApiError::bad_request(
-            "按工序查依据时不能同时导出整机草稿或带入试移报告",
+            "按工序查依据时不能同时导出整机草稿、带入试移报告或装配顺序",
+        ));
+    }
+    // 两份依据的工作表合起来会超过单份草稿的上限。
+    if q.path_id.is_some() && q.sequence_id.is_some() {
+        return Err(ApiError::bad_request(
+            "pathId 与 sequenceId 分两份草稿带入，一次只传一个",
         ));
     }
     if q.export {
@@ -102,6 +110,26 @@ pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outpu
         return Err(ApiError::bad_request("当前路线没有该可读工序"));
     }
     let mut draft = build(&checked, stages)?;
+    if let Some(id) = &q.sequence_id {
+        let slot = app
+            .render_session
+            .session
+            .try_lock()
+            .map_err(|_| ApiError::bad_request("SolidCraft 正忙，请在当前检查结束后核对"))?;
+        let report = slot
+            .as_ref()
+            .filter(|s| s.sha256 == sha)
+            .and_then(|s| s.assembly_sequence.as_ref())
+            .map(|scan| sequence::report(scan, &checked))
+            .transpose()?
+            .filter(|r| r.id == *id)
+            .ok_or_else(|| {
+                ApiError::bad_request("装配顺序依据已切换，请重新调用 cad_assembly_sequence")
+            })?;
+        draft.summary["sequence"] = report.summary;
+        draft.summary["sequenceId"] = json!(id);
+        draft.rows.extend(report.rows);
+    }
     if let Some(report) = motion {
         draft.summary["pathId"] = report["pathId"].clone();
         draft.rows.insert(0, report);
@@ -552,9 +580,12 @@ fn build(c: &graph::Checked, mut stages: Vec<Value>) -> ApiResult<Draft> {
             step["holdReasons"] = json!(reasons);
         }
     }
-    let summary = json!({"graph":c.summary,"steps":steps.len(),"heldSteps":held,"levels":rank.values().max(),"installations":steps.iter().filter(|s|s["action"]=="install").count(),"tighteningPositions":shafts.len(),"deferredGroups":deferred.len(),"materialInstances":materials.len(),"stageEvidence":stages.len(),"nameHints":hints.len()});
+    let mut summary = json!({"graph":c.summary,"steps":steps.len(),"heldSteps":held,"levels":rank.values().max(),"installations":steps.iter().filter(|s|s["action"]=="install").count(),"tighteningPositions":shafts.len(),"deferredGroups":deferred.len(),"materialInstances":materials.len(),"stageEvidence":stages.len(),"nameHints":hints.len()});
     let mut rows:Vec<_>=route.operations.iter().enumerate().map(|(i,op)|json!({"kind":"existing","position":i+1,"operationId":op.id,"code":op.code,"operationName":op.name,"noNewMaterial":op.no_new_material})).collect();
     let interfaces = parts::actions(c, &mut steps)?;
+    if c.graph["parts"].is_array() {
+        summary["insertionTasks"] = json!(parts::queue_len(&interfaces));
+    }
     rows.extend(steps);
     rows.extend(interfaces);
     for s in &mut stages {
