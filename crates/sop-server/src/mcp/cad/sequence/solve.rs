@@ -74,16 +74,23 @@ pub(super) fn solve(p: Problem) -> Vec<Step> {
         block.reverse();
         steps.extend(block);
     }
-    let rest = (!unseen.is_empty()).then(|| Action::Unsampled(unseen.into_iter().collect()));
+    let rest = (!unseen.is_empty()).then(|| {
+        let parts = unseen.into_iter().collect();
+        (Action::Unsampled(parts), BTreeSet::new())
+    });
+    // 排在最后时遮挡件都已在位。
+    let pending = pending
+        .into_iter()
+        .map(|j| (Action::Tighten(j), p.joints[j].covers.clone()));
     steps.extend(
         rest.into_iter()
-            .chain(pending.into_iter().map(Action::Tighten))
-            .map(|action| Step {
+            .chain(pending)
+            .map(|(action, hidden)| Step {
                 action,
                 assembly: 0,
                 inner: None,
                 later: BTreeSet::new(),
-                hidden: BTreeSet::new(),
+                hidden,
             }),
     );
     steps
@@ -422,6 +429,7 @@ mod tests {
         assert_eq!(placed(&steps), [vec![0], vec![1]]);
         assert_eq!(steps[2].action, Action::Unsampled(vec![2]));
         assert_eq!(steps[3].action, Action::Tighten(0));
+        assert_eq!(steps[3].hidden, BTreeSet::from([0]));
     }
 
     #[test]

@@ -282,14 +282,17 @@ fn joints(graph: &Value, parts: &[Part]) -> Result<(Vec<Joint>, Vec<usize>), Ren
 }
 
 impl Scan {
-    /// 该方向上未归组的实例和没有宿主零件的紧固组，不参与求解。
+    /// 该方向上未归组的实例，以及没有宿主零件或有宿主未取到检查线的紧固组，不参与求解。
     fn unplaced(&self, d: usize, part: usize) -> usize {
+        let solved = |g: &usize| {
+            let joint = self.joint_groups.iter().position(|known| known == g);
+            joint.is_some_and(|j| {
+                let mut hosts = self.joints[j].hosts.iter();
+                hosts.all(|&n| self.relations.lines.iter().any(|l| l[n] > 0))
+            })
+        };
         let groups = &self.relations.fastened[d][part];
-        self.relations.loose[d][part].len()
-            + groups
-                .iter()
-                .filter(|g| !self.joint_groups.contains(g))
-                .count()
+        self.relations.loose[d][part].len() + groups.iter().filter(|g| !solved(g)).count()
     }
 
     fn problem(&self) -> Problem {
@@ -753,7 +756,7 @@ pub(super) fn execute(
     page["stepSha256"] = json!(session.sha256);
     page["summary"] = summary;
     page["note"] = json!(
-        "按最终位置反向逐件直线移出求得，是几何候选顺序，不是工序。阻挡有同线实体见证；noBlockObserved 只表示所取检查线未见阻挡，不证明能通过，也不含斜向、转动和柔性装入。mustPrecede 只在所选装入方向下成立。access 不是 axisOnly 的紧固步骤未查杆头通道，其时点只按宿主就位推得。locked 须人工定拆解方式，不得按清单顺序当成先后。同一 sequenceId 才能合并各页。"
+        "按最终位置反向逐件直线移出求得，是几何候选顺序，不是工序。阻挡有同线实体见证；noBlockObserved 只表示所取检查线未见阻挡，不证明能通过，也不含斜向、转动和柔性装入。mustPrecede 只在所选装入方向下成立。access 不是 axisOnly 的紧固步骤未查杆头通道，其时点只按宿主就位推得。prefit 以外的步骤带 coveredBy 时，按所列时点够不着紧固件。unsampled 不判断先后。locked 须人工定拆解方式，不得按清单顺序当成先后。同一 sequenceId 才能合并各页。"
     );
     Ok(Output::json(page))
 }
@@ -787,5 +790,33 @@ mod tests {
         assert_eq!(r.overlaps.len(), 1);
         assert!((r.overlaps[&(0, 1)] - 0.3).abs() < 1e-9);
         assert_eq!(r.lines[0], [1, 1, 1]);
+    }
+
+    #[test]
+    fn fasteners_left_out_of_the_solve_count_as_unplaced_blockers() {
+        // 组 0 的宿主都有检查线，组 1 的宿主 2 没有，组 2 没有宿主零件。
+        let mut relations = Relations::new(3, 1);
+        relations.lines[0] = vec![1, 1, 0];
+        relations.fastened[0][0] = BTreeSet::from([0, 1, 2]);
+        let joint = |hosts: [usize; 2]| Joint {
+            hosts: BTreeSet::from(hosts),
+            covers: BTreeSet::new(),
+        };
+        let scan = Scan {
+            inspection: Value::Null,
+            parts: Vec::new(),
+            axes: Vec::new(),
+            skipped_axes: 0,
+            loose: 0,
+            relations,
+            rays: 0,
+            warnings: 0,
+            unmapped: 0,
+            pairs: 0,
+            steps: Vec::new(),
+            joints: vec![joint([0, 1]), joint([1, 2])],
+            joint_groups: vec![0, 1],
+        };
+        assert_eq!(scan.unplaced(0, 0), 2);
     }
 }
