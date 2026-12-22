@@ -2124,8 +2124,31 @@ async fn assembly_graph_parts_require_both_normals_and_keep_intervening_layers()
     );
     let mut world_query = query.clone();
     world_query["includeWorld"] = json!(true);
+    let index = motion["queueIndex"].as_u64().ok_or("queue")?;
+    assert_eq!(motion["queueTotal"], draft["summary"]["insertionTasks"]);
+    assert!(
+        rows.iter()
+            .any(|s| s["kind"] == "partInterface" && s["queueIndex"] == index && s["site"] == 2)
+    );
+    assert!(rows.iter().any(|s| s["kind"] == "partInterface"
+        && s["queueIndex"] == 0
+        && s["participantCount"] == 5));
+    let mut mixed = world_query.clone();
+    mixed["queueIndex"] = json!(index);
+    studio.tool("cad_insertion_path", mixed, false).await?;
+    studio
+        .tool(
+            "cad_insertion_path",
+            json!({"graphId":graph["graphId"],"queueIndex":motion["queueTotal"]}),
+            false,
+        )
+        .await?;
     let global = studio
-        .tool("cad_insertion_path", world_query.clone(), true)
+        .tool(
+            "cad_insertion_path",
+            json!({"graphId":graph["graphId"],"queueIndex":index}),
+            true,
+        )
         .await?;
     assert_ne!(global["pathId"], motion["pathId"]);
     assert_eq!(global["pairs"], motion["pairs"]);
@@ -2154,6 +2177,10 @@ async fn assembly_graph_parts_require_both_normals_and_keep_intervening_layers()
     assert_eq!(combo["trials"][0]["installAfterCandidates"], json!(["7"]));
     assert_eq!(combo["trials"][1]["installAfterCandidates"], json!(["9"]));
     assert_eq!(
+        combo["trials"][0]["conditionalOrder"],
+        json!([{"before":"2","after":"7","routeStatus":"unresolved"},{"before":"3","after":"7","routeStatus":"unresolved"}])
+    );
+    assert_eq!(
         global,
         studio.tool("cad_insertion_path", world_query, true).await?
     );
@@ -2171,6 +2198,12 @@ async fn assembly_graph_parts_require_both_normals_and_keep_intervening_layers()
             .ok_or("global xlsx")?,
     )?;
     let wb = sop_audit::Workbook::open_reference(&bytes)?;
+    assert!(
+        wb.table("条件装配顺序")?
+            .cells
+            .values()
+            .any(|s| s == "依据不足")
+    );
     assert!(
         wb.table("预装方案比较")?
             .cells

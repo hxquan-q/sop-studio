@@ -84,5 +84,75 @@ pub(in crate::mcp::cad) fn actions(
             rows.push(section);
         }
     }
+    index_sites(&mut rows)?;
     Ok(rows)
+}
+
+// 同孔多段共用一次试移；不同实例对即使同孔，也不能共享移动件集合。
+fn index_sites(rows: &mut [Value]) -> ApiResult<()> {
+    #[derive(Default)]
+    struct Site<'a> {
+        members: BTreeSet<&'a str>,
+        indices: Vec<usize>,
+        nested: bool,
+        partial: bool,
+    }
+    let mut sites = BTreeMap::new();
+    for (i, r) in rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["kind"] == "partInterface")
+    {
+        let hole = r["site"]
+            .as_u64()
+            .ok_or_else(|| ApiError::internal("截面缺少孔位"))?;
+        let site = sites
+            .entry((hole, path(&r["interfaceId"])?))
+            .or_insert_with(Site::default);
+        site.indices.push(i);
+        site.nested |= r["relation"] == "coaxialNesting";
+        site.partial |= r["partial"] == true;
+        for member in [&r["a"], &r["b"]]
+            .into_iter()
+            .chain(list(&r["intermediate"]))
+        {
+            site.members.insert(path(member)?);
+        }
+    }
+    let mut ranked: Vec<_> = sites.into_values().collect();
+    ranked.sort_by_key(|s| {
+        (
+            s.members.len() <= 2,
+            !s.nested,
+            std::cmp::Reverse(s.indices.len()),
+            s.members.len(),
+            !s.partial,
+        )
+    });
+    let mut index = 0;
+    let mut marks = Vec::new();
+    for site in ranked {
+        let n = site.members.len();
+        let rank = if n > motion::MAX_PARTS {
+            None
+        } else {
+            index += 1;
+            Some(index - 1)
+        };
+        marks.push((site.indices, rank, n));
+    }
+    for (indices, rank, n) in marks {
+        for i in indices {
+            rows[i]["queueIndex"] = json!(rank);
+            rows[i]["participantCount"] = json!(n);
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::mcp::cad) fn queue_len(rows: &[Value]) -> usize {
+    rows.iter()
+        .filter_map(|r| r["queueIndex"].as_u64())
+        .max()
+        .map_or(0, |i| i as usize + 1)
 }

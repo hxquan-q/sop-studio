@@ -267,7 +267,9 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "径向检查",
         "中间件",
         "孔壁命中方向数",
-        "径向检查不完整"
+        "径向检查不完整",
+        "试移队列索引（从 0 起）",
+        "同孔参与件数"
     ])];
     let mut paths = vec![json!([
         "关系号",
@@ -309,6 +311,18 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "移位命中待核",
         "采样不足",
         "复核要求"
+    ])];
+    let mut conditional = vec![json!([
+        "关系号",
+        "孔位",
+        "共同试移件",
+        "装入方向",
+        "先装成员",
+        "后装候选",
+        "先装登记工序 ID",
+        "后装登记工序 ID",
+        "登记顺序核对",
+        "成立条件"
     ])];
     let mut reviews = vec![json!(["组号", "编号", "杆件", "命中实例", "核对类型"])];
     for r in &d.rows {
@@ -476,6 +490,23 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                         let pairs =
                             |k: &str| list(&plan[k]).map(joined).collect::<Vec<_>>().join("；");
                         for t in list(&plan["trials"]) {
+                            for edge in list(&t["conditionalOrder"]) {
+                                let before = path(&edge["before"])?;
+                                let after = path(&edge["after"])?;
+                                let ops = &world["registeredOperations"];
+                                conditional.push(json!([
+                                    r["interfaceId"],
+                                    r["site"],
+                                    joined(&plan["members"]),
+                                    joined(&t["insertionDirection"]),
+                                    before,
+                                    after,
+                                    ops[before],
+                                    ops[after],
+                                    label(&edge["routeStatus"]),
+                                    "仅在选用该组合和直入方向时复核，先核对原位冲突与预装条件。"
+                                ]));
+                            }
                             plans.push(json!([r["interfaceId"],r["site"],joined(&plan["members"]),joined(&t["insertionDirection"]),pairs("internalOverlap"),pairs("internalUnchecked"),joined(&t["baselineOverlap"]),joined(&t["installAfterCandidates"]),joined(&t["review"]),joined(&t["insufficientSamples"]),"先核原位与预装可行性。沿此方向直入时，按试移件、固定件和方向查两张试移表；未命中不保证可达。"]));
                         }
                     }
@@ -590,7 +621,9 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                 label(&r["radialStatus"]),
                 joined(&r["intermediate"]),
                 r["wallHits"],
-                r["partial"]
+                r["partial"],
+                r["queueIndex"],
+                r["participantCount"]
             ])),
             Some("review") => reviews.push(json!([
                 g,
@@ -640,6 +673,9 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
     }
     if plans.len() > 1 {
         grids.extend([("整机邻件试移", neighbors), ("预装方案比较", plans)]);
+    }
+    if conditional.len() > 1 {
+        grids.push(("条件装配顺序", conditional));
     }
     let sheets = grids
         .into_iter()

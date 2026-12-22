@@ -423,7 +423,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_insertion_path",
         access: Access::Main,
-        description: "用含非紧固件的 graphId、草稿关系号 interfaceId 和孔位 site，沿实测轴双向试移两件及本站中间件。默认局部；includeWorld:true 从整机筛邻件，比较单件与预装组合，列出条件性后装候选。实体内点离散采样不证明路径畅通。用 pathId 把结果带入 cad_route_draft。",
+        description: "用含非紧固件的 graphId 和 queueIndex（从 0 起）自动选点做整机双向试移，按 nextQueueIndex 继续。也可用 interfaceId 和 site 手选，手选默认局部。includeWorld:true 比较单件与预装组合，按装入方向核对条件性先后与登记工序。实体内点离散采样不证明路径畅通。用 pathId 把结果带入 cad_route_draft。",
     },
     ToolDef {
         name: "cad_tool_access",

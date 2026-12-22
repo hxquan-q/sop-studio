@@ -7,22 +7,22 @@ mod world;
 
 const SLICES: usize = 48;
 const RINGS: usize = 16;
-const MAX_PARTS: usize = 5;
+pub(super) const MAX_PARTS: usize = 5;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Query {
     graph_id: String,
-    interface_id: String,
-    site: usize,
-    #[serde(default)]
-    include_world: bool,
+    interface_id: Option<String>,
+    site: Option<usize>,
+    queue_index: Option<usize>,
+    include_world: Option<bool>,
 }
 
 pub(super) fn schema() -> Value {
     object(
-        json!({"graphId":text("含非紧固件的当前装配图 graphId"),"interfaceId":text("cad_route_draft 中 partAction 的关系号"),"site":{"type":"integer","minimum":0,"description":"同一关系的 partInterface 孔位索引，合并该孔位的多个截面"},"includeWorld":{"type":"boolean","description":"从整机筛选双向试移范围内的邻件，并比较单件及预装组合。默认仅核对孔位参与件。"}}),
-        &["graphId", "interfaceId", "site"],
+        json!({"graphId":text("含非紧固件的当前装配图 graphId"),"queueIndex":{"type":"integer","minimum":0,"description":"按全机试移队列选一处，首项为 0，自动检查整机邻件。不与 interfaceId 或 site 同传。"},"interfaceId":text("手选时与 site 同传，使用 cad_route_draft 中 partAction 的关系号"),"site":{"type":"integer","minimum":0,"description":"同一关系的 partInterface 孔位索引，合并该孔位的多个截面"},"includeWorld":{"type":"boolean","description":"从整机筛选双向试移范围内的邻件，并比较单件及预装组合。自动选点默认开启，手选默认只核对孔位参与件。"}}),
+        &["graphId"],
     )
 }
 
@@ -34,6 +34,15 @@ pub(super) fn execute(
     ready: oneshot::Sender<()>,
     signals: CallSignals,
 ) -> ApiResult<Output> {
+    let include_world = match (&q.interface_id, q.site, q.queue_index) {
+        (Some(_), Some(_), None) => q.include_world.unwrap_or(false),
+        (None, None, Some(_)) => q.include_world.unwrap_or(true),
+        _ => {
+            return Err(ApiError::bad_request(
+                "传 queueIndex 自动选点，或同时传 interfaceId 和 site 手选，不能混用",
+            ));
+        }
+    };
     let pid = ctx.project()?;
     let stale = || {
         ApiError::bad_request(
@@ -73,9 +82,14 @@ pub(super) fn execute(
     };
     if let Some(cached) = session.insertion_path.as_ref().filter(|v| {
         v["graphId"] == q.graph_id
-            && v["interfaceId"] == q.interface_id
-            && v["site"] == q.site
-            && v["world"].is_object() == q.include_world
+            && v["world"].is_object() == include_world
+            && match q.queue_index {
+                Some(i) => v["queueIndex"] == i,
+                None => {
+                    v["interfaceId"].as_str() == q.interface_id.as_deref()
+                        && v["site"].as_u64() == q.site.map(|n| n as u64)
+                }
+            }
     }) {
         let _ = ready.send(());
         current()?;
@@ -83,12 +97,23 @@ pub(super) fn execute(
     }
     let checked = current()?;
     let parts = route_draft::parts::actions(&checked, &mut [])?;
+    let total = route_draft::parts::queue_len(&parts);
+    if q.queue_index.is_some_and(|i| i >= total) {
+        return Err(ApiError::bad_request(format!(
+            "此图有 {total} 个可选试移任务，queueIndex 从 0 起，当前索引无对应任务"
+        )));
+    }
     let sections: Vec<_> = parts
         .iter()
         .filter(|r| {
             r["kind"] == "partInterface"
-                && r["interfaceId"] == q.interface_id
-                && r["site"] == q.site
+                && match q.queue_index {
+                    Some(i) => r["queueIndex"] == i,
+                    None => {
+                        r["interfaceId"].as_str() == q.interface_id.as_deref()
+                            && r["site"].as_u64() == q.site.map(|n| n as u64)
+                    }
+                }
         })
         .collect();
     let first = sections
@@ -127,17 +152,28 @@ pub(super) fn execute(
         .renderer
         .with_cancellation(
             move || stop(),
-            |renderer| scan(renderer, &paths, axis, origin, &sections, q.include_world),
+            |renderer| scan(renderer, &paths, axis, origin, &sections, include_world),
         )
         .map_err(engine_error)?;
     current()?;
     report["graphId"] = json!(q.graph_id);
     report["stepSha256"] = json!(session.sha256);
-    report["interfaceId"] = json!(q.interface_id);
-    report["site"] = json!(q.site);
+    report["interfaceId"] = first["interfaceId"].clone();
+    report["site"] = first["site"].clone();
+    report["queueIndex"] = first["queueIndex"].clone();
+    report["queueTotal"] = json!(total);
+    report["nextQueueIndex"] = json!(
+        first["queueIndex"]
+            .as_u64()
+            .map(|n| n + 1)
+            .filter(|n| *n < total as u64)
+    );
+    if include_world {
+        world::check_order(&mut report["world"], &checked.route)?;
+    }
     report["pathId"] = json!(sop_store::sha256_hex(report.to_string().as_bytes()));
     if report.to_string().len() > PAGE_BYTES {
-        return Err(ApiError::bad_request(if q.include_world {
+        return Err(ApiError::bad_request(if include_world {
             "整机试移证据超过单页，请改用 includeWorld:false 做局部核对"
         } else {
             "局部试移证据超过单页，请另选参与件较少的孔位"

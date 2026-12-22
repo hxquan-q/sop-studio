@@ -46,7 +46,7 @@
 
 ### 零件装入方向
 
-主 Agent 用 `cad_insertion_path` 传含非紧固件的 `graphId`、`cad_route_draft` 的 `interfaceId` 和 `partInterface.site`。检查 `participants` 是否包含关心的零件。`exitDirection` 是从就位姿态向外试移的方向，反向才是装入方向。先核 `baseline`，已有重叠不作为后装依据。`firstWitness` 只证明该采样姿态有实体重叠，不是首次接触距离。未命中、内点不足、未纳入的邻件和采样间隔均待核。加 `includeWorld:true` 在相同行程内筛选整机邻件。对照 `world.neighbors` 的送检点次、`world.pairs` 的见证和 `world.plans` 的共同试移件。预装时内部不相对移动，仍须核对 `internalOverlap` 和 `internalUnchecked`。按装入方向看 `installAfterCandidates`，仅在固定件已经就位且选用该方向直入时，复核后装或改道。保留 `review` 和 `insufficientSamples`，不能从包围盒筛选推断阻挡。用最新范围的同一 `pathId` 调 `cad_route_draft` 带入 Excel，不直接调整工序。
+主 Agent 用 `cad_insertion_path({graphId,queueIndex:0})` 从含非紧固件的装配图自动选一处，默认检查整机邻件。按 `nextQueueIndex` 继续，空值表示末项。只缓存最近一次结果，每次先将所需 `pathId` 带入草稿。`conditionalOrder` 只在所列组合及方向下成立，`unresolved` 不是顺序通过。不得合并不同备选方案的先后关系。手选时用 `graphId`、`cad_route_draft` 的 `interfaceId` 和 `partInterface.site` 替代队列调用。检查 `participants` 是否包含关心的零件。`exitDirection` 是从就位姿态向外试移的方向，反向才是装入方向。先核 `baseline`，已有重叠不作为后装依据。`firstWitness` 只证明该采样姿态有实体重叠，不是首次接触距离。未命中、内点不足、未纳入的邻件和采样间隔均待核。加 `includeWorld:true` 在相同行程内筛选整机邻件。对照 `world.neighbors` 的送检点次、`world.pairs` 的见证和 `world.plans` 的共同试移件。预装时内部不相对移动，仍须核对 `internalOverlap` 和 `internalUnchecked`。按装入方向看 `installAfterCandidates`，仅在固定件已经就位且选用该方向直入时，复核后装或改道。保留 `review` 和 `insufficientSamples`，不能从包围盒筛选推断阻挡。用最新范围的同一 `pathId` 调 `cad_route_draft` 带入 Excel，不直接调整工序。
 
 ### 全机装配依赖图
 

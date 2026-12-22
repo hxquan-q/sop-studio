@@ -116,6 +116,42 @@ fn extended(grid: &Grid, parts: &[Samples<'_>]) -> (Vec<[f64; 3]>, Vec<usize>) {
     )
 }
 
+// 条件边只在该方向和组合内成立，不并入整机无条件依赖图。
+pub(super) fn check_order(
+    world: &mut Value,
+    route: &assembly_materials::graph_route::Route,
+) -> ApiResult<()> {
+    use assembly_materials::graph_route::{Registration, order};
+    let invalid = || ApiError::internal("预装方案缺少实例或方向");
+    let mut registered = BTreeMap::new();
+    for plan in world["plans"].as_array_mut().ok_or_else(invalid)? {
+        let members = plan["members"].as_array().ok_or_else(invalid)?.clone();
+        for trial in plan["trials"].as_array_mut().ok_or_else(invalid)? {
+            let mut edges = Vec::new();
+            for fixed in trial["installAfterCandidates"]
+                .as_array()
+                .ok_or_else(invalid)?
+            {
+                let b = fixed.as_str().ok_or_else(invalid)?;
+                for member in &members {
+                    let a = member.as_str().ok_or_else(invalid)?;
+                    for path in [a, b] {
+                        if let Some(Registration::At { position, .. }) =
+                            route.registrations.get(path)
+                        {
+                            registered.insert(path.to_owned(), &route.operations[*position].id);
+                        }
+                    }
+                    edges.push(json!({"before":a,"after":b,"routeStatus":order(route.registrations.get(a),route.registrations.get(b))}));
+                }
+            }
+            trial["conditionalOrder"] = json!(edges);
+        }
+    }
+    world["registeredOperations"] = json!(registered);
+    Ok(())
+}
+
 // 同孔最多五件。组合刚性共移，内部只检查原位；其他参与件仍是静止件。
 fn plans(
     parts: &[Samples<'_>],

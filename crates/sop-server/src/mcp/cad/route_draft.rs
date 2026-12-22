@@ -475,9 +475,12 @@ fn build(c: &graph::Checked, mut stages: Vec<Value>) -> ApiResult<Draft> {
             step["holdReasons"] = json!(reasons);
         }
     }
-    let summary = json!({"graph":c.summary,"steps":steps.len(),"heldSteps":held,"levels":rank.values().max(),"installations":steps.iter().filter(|s|s["action"]=="install").count(),"tighteningPositions":shafts.len(),"deferredGroups":deferred.len(),"materialInstances":materials.len(),"stageEvidence":stages.len(),"nameHints":hints.len()});
+    let mut summary = json!({"graph":c.summary,"steps":steps.len(),"heldSteps":held,"levels":rank.values().max(),"installations":steps.iter().filter(|s|s["action"]=="install").count(),"tighteningPositions":shafts.len(),"deferredGroups":deferred.len(),"materialInstances":materials.len(),"stageEvidence":stages.len(),"nameHints":hints.len()});
     let mut rows:Vec<_>=route.operations.iter().enumerate().map(|(i,op)|json!({"kind":"existing","position":i+1,"operationId":op.id,"code":op.code,"operationName":op.name,"noNewMaterial":op.no_new_material})).collect();
     let interfaces = parts::actions(c, &mut steps)?;
+    if c.graph["parts"].is_array() {
+        summary["insertionTasks"] = json!(parts::queue_len(&interfaces));
+    }
     rows.extend(steps);
     rows.extend(interfaces);
     for s in &mut stages {
