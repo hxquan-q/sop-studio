@@ -16,6 +16,9 @@ use crate::session::Link;
 
 type WorldBodyBounds = BTreeMap<String, ([f64; 3], [f64; 3])>;
 
+/// 直管内外圆柱面的轴线间距和两端位置的容差。
+const TUBE_TOL_MM: f64 = 0.01;
+
 fn valid_bounds(bounds: &Bounds) -> bool {
     (0..3).all(|i| {
         let (min, max) = (bounds.min[i], bounds.max[i]);
@@ -106,6 +109,17 @@ pub struct PartCylinder {
     segment: CylinderSegment,
 }
 
+/// 直管：圆柱面同轴且只有两种半径，小的贯穿大的全长。坐标为世界系。
+/// 引擎会把断开的同轴圆柱面并成一段，两端细、中间粗的实心件也符合，须另查管内有无材料。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tube {
+    pub occurrence: String,
+    /// 外圆柱面两端的轴心。
+    pub ends: [[f64; 3]; 2],
+    pub bore_radius: f64,
+    pub outer_radius: f64,
+}
+
 #[derive(Debug, Clone)]
 struct CylinderSegment {
     axis: Ray,
@@ -174,6 +188,37 @@ impl CylinderSegment {
     }
 }
 
+fn tube(occurrence: &str, parts: &[&CylinderSegment]) -> Option<Tube> {
+    let by_diameter =
+        |a: &&&CylinderSegment, b: &&&CylinderSegment| a.diameter_mm.total_cmp(&b.diameter_mm);
+    let small = parts.iter().min_by(by_diameter)?.diameter_mm;
+    let large = parts.iter().max_by(by_diameter)?;
+    let (axis, large) = (large.axis, large.diameter_mm);
+    let same = |a: f64, b: f64| (a - b).abs() <= 0.002;
+    let (mut bores, mut outer) = (Vec::new(), [f64::INFINITY, f64::NEG_INFINITY]);
+    for part in parts {
+        if !axis.coincident(&part.axis, AXIS_PARALLEL_TOL, TUBE_TOL_MM) {
+            return None;
+        }
+        let [a, b] = [part.extent.0, part.extent.1]
+            .map(|t| (part.axis.at(t) - axis.origin).dot(axis.direction));
+        if same(part.diameter_mm, large) {
+            outer = [outer[0].min(a.min(b)), outer[1].max(a.max(b))];
+        } else if same(part.diameter_mm, small) {
+            bores.push([a.min(b), a.max(b)]);
+        } else {
+            return None;
+        }
+    }
+    let through = |b: &[f64; 2]| b[0] <= outer[0] + TUBE_TOL_MM && b[1] >= outer[1] - TUBE_TOL_MM;
+    bores.iter().any(through).then(|| Tube {
+        occurrence: occurrence.to_owned(),
+        ends: outer.map(|t| axis.at(t)).map(|p| [p.x, p.y, p.z]),
+        bore_radius: small / 2.,
+        outer_radius: large / 2.,
+    })
+}
+
 struct GeometryLink<'a>(&'a mut dyn Link);
 
 impl Engine for GeometryLink<'_> {
@@ -235,6 +280,28 @@ impl Renderer {
                 definition_faces: cylinder.names,
             })
         })
+    }
+
+    /// 所给实例中的直管，每个实例最多一段。
+    pub fn tubes(
+        &mut self,
+        scene: &SceneBodies,
+        occurrences: &HashSet<String>,
+    ) -> Result<Vec<Tube>, RenderError> {
+        let cylinders = self.part_cylinders(scene, occurrences)?;
+        let mut parts = BTreeMap::<&str, Vec<&CylinderSegment>>::new();
+        for part in &cylinders {
+            parts
+                .entry(&part.occurrence)
+                .or_default()
+                .push(&part.segment);
+        }
+        let single = |path: &str| scene.direct_bodies(path).count() == 1;
+        Ok(parts
+            .iter()
+            .filter(|(path, _)| single(path))
+            .filter_map(|(path, parts)| tube(path, parts))
+            .collect())
     }
 
     pub fn part_cylinders(
@@ -647,5 +714,112 @@ mod tests {
         let mut tree = pair("B");
         tree["components"][1]["occurrences"] = json!([]);
         assert!(SceneBodies::from_scene(tree, json!({"bodies":[first,copy]})).is_err());
+    }
+
+    fn identity() -> Value {
+        json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+    }
+
+    fn tilted() -> Value {
+        json!([
+            [0.8, -0.6, 0, 0],
+            [0, 0, -1, 0],
+            [0.6, 0.8, 0, 0],
+            [10, 20, 30, 1]
+        ])
+    }
+
+    fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+        (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9)
+    }
+
+    fn detect(transform: Value, cylinders: Value) -> Result<Vec<Tube>, RenderError> {
+        let mut tree = pair("B");
+        tree["components"][0]["children"][1]["transform"] = transform;
+        let scene = SceneBodies::from_scene(
+            tree,
+            json!({"bodies":[
+                {"name":"Plate","definition":"Plate"},
+                {"name":"Plate (B)","definition":"Plate"}
+            ]}),
+        )?;
+        let selected = HashSet::from(["10".to_owned()]);
+        renderer(vec![json!({"body":"Plate","cylinders":cylinders})]).tubes(&scene, &selected)
+    }
+
+    #[test]
+    fn oblique_tube_follows_its_placement() -> Result<(), RenderError> {
+        let tubes = detect(
+            tilted(),
+            json!([
+                {"radius":3,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]},
+                {"radius":2,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]}
+            ]),
+        )?;
+        assert_eq!(tubes.len(), 1);
+        let tube = tubes.first().ok_or(RenderError::Broken)?;
+        assert_eq!(tube.occurrence, "10");
+        assert!((tube.bore_radius - 2.).abs() < 1e-9);
+        assert!((tube.outer_radius - 3.).abs() < 1e-9);
+        assert!(near(tube.ends[0], [10., 20., 30.]), "{:?}", tube.ends);
+        assert!(near(tube.ends[1], [16., 28., 30.]), "{:?}", tube.ends);
+        Ok(())
+    }
+
+    #[test]
+    fn reversed_cylinder_axes_are_still_one_tube() -> Result<(), RenderError> {
+        let tubes = detect(
+            identity(),
+            json!([
+                {"radius":3,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]},
+                {"radius":2,"origin":[0,0,10],"axis":[0,0,-1],"extent":[0,10]}
+            ]),
+        )?;
+        assert_eq!(tubes.len(), 1);
+        let tube = tubes.first().ok_or(RenderError::Broken)?;
+        assert!(near(tube.ends[0], [0., 0., 0.]), "{:?}", tube.ends);
+        assert!(near(tube.ends[1], [0., 0., 10.]), "{:?}", tube.ends);
+        assert!((tube.bore_radius - 2.).abs() < 1e-9);
+        assert!((tube.outer_radius - 3.).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn non_tubes_are_not_returned() -> Result<(), RenderError> {
+        let cases = [
+            (
+                "stepped",
+                json!([
+                    {"radius":3,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]},
+                    {"radius":2,"origin":[0,0,0],"axis":[0,0,1],"extent":[10,15]}
+                ]),
+            ),
+            (
+                "offset",
+                json!([
+                    {"radius":3,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]},
+                    {"radius":2,"origin":[0.02,0,0],"axis":[0,0,1],"extent":[0,10]}
+                ]),
+            ),
+            (
+                "three radii",
+                json!([
+                    {"radius":3,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]},
+                    {"radius":2,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]},
+                    {"radius":1,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]}
+                ]),
+            ),
+            (
+                "blind",
+                json!([
+                    {"radius":3,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,10]},
+                    {"radius":2,"origin":[0,0,0],"axis":[0,0,1],"extent":[0,4]}
+                ]),
+            ),
+        ];
+        for (name, cylinders) in cases {
+            assert!(detect(identity(), cylinders)?.is_empty(), "{name}");
+        }
+        Ok(())
     }
 }

@@ -374,6 +374,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "沿检查线重叠 mm",
         "实例一被挡的退出方向",
         "阻挡带宽度上限 mm",
+        "套管内孔半径须增加 mm",
         "已确认的可变形件",
         "复核要求"
     ])];
@@ -726,6 +727,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                 null,
                 null,
                 null,
+                null,
                 "核对压缩量、配合要求或简化建模"
             ])),
             Some("sequenceContact") => overlaps.push(json!([
@@ -740,6 +742,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                 r["depthMm"],
                 joined(&r["exitDirection"]),
                 r["widthMm"],
+                r["expansionMm"],
                 joined(&r["deformable"]),
                 if r["deformable"].is_array() {
                     "核对压缩量、装入方法和装后状态"

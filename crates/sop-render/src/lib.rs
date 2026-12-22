@@ -23,7 +23,7 @@ use ts_rs::TS;
 
 pub use camera::{projected_pixel, view_axes};
 pub use renderer::bores::{BoreLayer, FastenerEnds, InterfaceProbe, ProbeNormal};
-pub use renderer::scene::{FastenerShaft, PartCylinder, SceneBodies, ShaftAlignment};
+pub use renderer::scene::{FastenerShaft, PartCylinder, SceneBodies, ShaftAlignment, Tube};
 pub use renderer::viewer::{Aimed, PickHit};
 pub use renderer::{Renderer, canonical_occurrence_path, group_assembly_targets};
 pub use sheet::{compose_grid, crop_png, mark_axes_png, mark_axis_png, number_axes_png};

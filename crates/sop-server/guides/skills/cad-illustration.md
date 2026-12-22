@@ -54,7 +54,7 @@
 
 按 `step` 读 `sequenceStep`。`insertionDirection` 是装入方向，可用作爆炸图或箭头方向的候选；`mustPrecede` 只在该方向下成立。`unplacedBlockers` 不为零时，该方向还有未参与求解的紧固件，须另核。`placeAssembly` 先完成 `subassembly` 内的步骤再整体装入。`access` 不是 `axisOnly` 的紧固步骤，核对是否会被后装件遮住。`prefit` 是就位后够不着、须先装到零件上的紧固件；其他步骤带 `coveredBy` 时，所列零件已在位并遮住紧固件，按这个时点够不着，须改时点或另核。`unsampled` 的零件没取到检查线，不判断先后，以它们为宿主的紧固步骤列在其后待核。检查线会漏掉很窄的阻挡，相邻件的先后结合装配图核对。`narrowContacts` 列出装入时要越过的在位件：阻挡带不宽于 0.2 mm，多为密封圈、压配或擦边，按 `sequenceContact` 核对配合要求，不当作无阻挡。`routeIssues` 要回查两端工序登记。结果只作几何候选，与工艺原格或工程师要求不一致时以后者为准，用 `sequenceId` 调 `cad_route_draft` 导出，不直接改工序。
 
-`locked` 中有按未变形形状建模的热缩套管、密封圈、塞子时，用 `cad_deformable({graphId,occurrences,reason})` 请工程师确认，一次只提同一类。只提有名称或物料依据的软性件和压缩件，不能为了解开锁死而提硬零件。发卡后结束这一轮，工程师答复后重新调用 `cad_assembly_sequence`。涉及已确认零件的 `sequenceContact` 带 `deformable`，重叠按 1 mm 上限越过，仍须核对压缩量和装入方法。工程师要改正答复时传 `recheck:true`。
+`locked` 中有按未变形形状建模的热缩套管、密封圈、塞子时，用 `cad_deformable({graphId,occurrences,reason})` 请工程师确认，一次只提同一类。只提有名称或物料依据的软性件和压缩件，不能为了解开锁死而提硬零件。发卡后结束这一轮，工程师答复后重新调用 `cad_assembly_sequence`。涉及已确认零件的 `sequenceContact` 带 `deformable`，重叠按 1 mm 上限越过，仍须核对压缩量和装入方法；带 `expansionMm` 的是套管沿自身轴线套入，数值为内孔半径须增加的量，核对热缩前的内径是否够大。工程师要改正答复时传 `recheck:true`。
 
 ### 全机装配依赖图
 
