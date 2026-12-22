@@ -1179,7 +1179,7 @@ pub(super) async fn execute(
             watch.finish(notice);
         });
         let note = if name == "cad_assembly_sequence" {
-            "正在逐件检查退出整机的阻挡并求解装配顺序，大装配需要十几分钟。收到通知后用相同参数取回，不要轮询。"
+            "正在逐件检查退出整机的阻挡并求解装配顺序，大装配可能超过二十分钟。收到通知后用相同参数取回，不要轮询。"
         } else if name == "cad_insertion_path" {
             "正在核对双向平移中的实体重叠，收到通知后用相同参数取回，不要轮询。"
         } else if name == "cad_assembly_graph" {
