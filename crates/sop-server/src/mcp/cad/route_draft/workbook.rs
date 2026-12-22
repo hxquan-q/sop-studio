@@ -374,6 +374,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "沿检查线重叠 mm",
         "实例一被挡的退出方向",
         "阻挡带宽度上限 mm",
+        "已确认的可变形件",
         "复核要求"
     ])];
     for r in &d.rows {
@@ -724,17 +725,27 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                 r["depthMm"],
                 null,
                 null,
+                null,
                 "核对压缩量、配合要求或简化建模"
             ])),
             Some("sequenceContact") => overlaps.push(json!([
-                "窄接触",
+                if r["deformable"].is_array() {
+                    "可变形件重叠"
+                } else {
+                    "窄接触"
+                },
                 r["a"],
                 r["b"],
                 joined(&r["names"]),
-                null,
+                r["depthMm"],
                 joined(&r["exitDirection"]),
                 r["widthMm"],
-                "核对过盈配合、边缘间隙或简化建模"
+                joined(&r["deformable"]),
+                if r["deformable"].is_array() {
+                    "核对压缩量、装入方法和装后状态"
+                } else {
+                    "核对过盈配合、边缘间隙或简化建模"
+                }
             ])),
             Some("partAction") => actions.push(json!([
                 r["interfaceId"],
@@ -803,6 +814,11 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
             "越过窄接触才能装入的步骤",
             order["stepsOverContacts"],
             "核对过盈配合或边缘间隙，见「重叠与窄接触」表"
+        ]));
+        summary.push(json!([
+            "工程师确认的可变形件",
+            order["deformableParts"],
+            "求解时按 1 mm 上限越过其重叠，相关步骤仍须核对"
         ]));
         summary.push(json!([
             "各方向都未取到检查线的零件",

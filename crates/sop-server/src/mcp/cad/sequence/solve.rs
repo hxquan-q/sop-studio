@@ -25,7 +25,7 @@ pub(super) struct Problem {
     pub unplaced: Vec<Vec<usize>>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Action {
     /// 首件或子装配的基准件，没有可比的装入方向。
     Base(usize),
@@ -44,7 +44,7 @@ pub(super) enum Action {
     Unsampled(Vec<usize>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Step {
     pub action: Action,
     /// 所属子装配的编号，0 为整机。

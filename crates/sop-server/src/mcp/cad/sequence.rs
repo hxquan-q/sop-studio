@@ -14,6 +14,10 @@ const MAX_TRIES: usize = 24;
 const SPACING: f64 = 0.05;
 /// 求出的每一步，移出件与仍在位的件在投影重叠区内至少要有的检查线数。
 const PAIR_LINES: usize = 24;
+/// 与同款零件结论不一致时，每对每轴最多加密到的检查线序号。
+const SIBLING_LINES: usize = 240;
+/// 同款件挡住这一对的见证线不超过此数时，阻挡区小，24 条线可能全部漏掉。
+const RARE_HITS: usize = 3;
 /// 一批的正反射线须在单次检查时限内完成。
 const BATCH: usize = 16;
 const MAX_AXES: usize = 3;
@@ -22,6 +26,8 @@ const TOUCH_MM: f64 = 0.001;
 const SHALLOW_MM: f64 = 0.5;
 /// 阻挡带不宽于此值时多为过盈或擦边。其他办法都拆不开时才越过，另列待核。
 const NARROW_MM: f64 = 0.2;
+/// 已确认可变形件的浅重叠和阻挡带宽度上限。
+const SOFT_MM: f64 = 1.0;
 /// 量阻挡带宽度时，检查线周围取的方向数，及每个方向上边界的二分次数。
 const BEARINGS: usize = 16;
 const HALVINGS: usize = 5;
@@ -43,6 +49,7 @@ pub(super) fn schema() -> Value {
 }
 
 /// 只含几何事实和由此求出的顺序，不含工序登记；登记变化后只需重新核对先后。
+#[derive(Clone)]
 pub(crate) struct Scan {
     inspection: Value,
     parts: Vec<Part>,
@@ -57,17 +64,27 @@ pub(crate) struct Scan {
     warnings: usize,
     /// 命中的实体没有实例路径，未计入阻挡。
     unmapped: usize,
-    /// 求解后补查过的零件对数。
-    pairs: usize,
     steps: Vec<Step>,
     joints: Vec<Joint>,
     /// 各紧固关系在装配组清单中的下标。
     joint_groups: Vec<usize>,
+    index: HashMap<String, Item>,
+    /// 与 `axes` 对应的投影坐标系。
+    frames: Vec<Frame>,
+    /// 求解后补查过的零件对。
+    checked: BTreeSet<Pair>,
+    /// 与同款零件结论不一致而加密补查过的零件对，及已取到的线序号。
+    siblings: BTreeMap<Pair, usize>,
+    /// 工程师确认的可变形件。
+    soft: BTreeSet<usize>,
 }
 
+#[derive(Clone)]
 struct Part {
     path: String,
     name: String,
+    /// 直属实体名。
+    bodies: Vec<String>,
     min: [f64; 3],
     max: [f64; 3],
 }
@@ -90,6 +107,57 @@ type Side = (usize, usize, usize);
 /// 一处阻挡：检查线位置，及两件首末表面沿轴的位置。
 type Witness = ([f64; 2], [[f64; 2]; 2]);
 
+/// `(k, a, b)`：第 k 条轴上的一对零件，`a < b`。
+type Pair = (usize, usize, usize);
+
+fn pair(k: usize, a: usize, b: usize) -> Pair {
+    (k, a.min(b), a.max(b))
+}
+
+/// 一侧阻挡的见证线按一套上限量到的结果。
+#[derive(Clone, Copy, Default)]
+struct Gauge {
+    /// 已量过的见证线数。
+    done: usize,
+    /// 按可变形件上限只算浅重叠的，最大重叠深度。
+    depth: f64,
+    /// 阻挡带的最大宽度上限。
+    width: f64,
+    /// 有一处超过上限，这一侧不能越过。
+    failed: bool,
+}
+
+impl Gauge {
+    fn take(
+        &mut self,
+        witness: Witness,
+        soft: bool,
+        mut probe: impl FnMut(&[[f64; 2]]) -> Result<Vec<[Option<[f64; 2]>; 2]>, RenderError>,
+    ) -> Result<(), RenderError> {
+        let (_, [a, b]) = witness;
+        let shallow = if soft { SOFT_MM } else { SHALLOW_MM };
+        self.done += 1;
+        if !blocks(a, b, shallow)[0] {
+            self.depth = self.depth.max(a[1].min(b[1]) - a[0].max(b[0]));
+            return Ok(());
+        }
+        // 可变形件按 1 mm 找边界会探到小件另一侧，先按原上限量。
+        if let Some(width) = width(witness, SHALLOW_MM, NARROW_MM, &mut probe)? {
+            self.width = self.width.max(width);
+            return Ok(());
+        }
+        if !soft {
+            self.failed = true;
+            return Ok(());
+        }
+        match width(witness, SOFT_MM, SOFT_MM, probe)? {
+            Some(width) => self.width = self.width.max(width),
+            None => self.failed = true,
+        }
+        Ok(())
+    }
+}
+
 fn side(d: usize, a: usize, b: usize) -> Side {
     if d.is_multiple_of(2) {
         (d / 2, a, b)
@@ -98,16 +166,17 @@ fn side(d: usize, a: usize, b: usize) -> Side {
     }
 }
 
-/// 同一条线上 `b` 是否挡住 `a` 的正向和反向退出。浅重叠只挡一侧。
-fn blocks(a: [f64; 2], b: [f64; 2]) -> [bool; 2] {
+/// 同一条线上 `b` 是否挡住 `a` 的正向和反向退出。重叠不超过 `shallow` 时只挡一侧。
+fn blocks(a: [f64; 2], b: [f64; 2], shallow: f64) -> [bool; 2] {
     let depth = a[1].min(b[1]) - a[0].max(b[0]);
     let above = b[0] > a[0] && b[1] > a[1];
     let below = b[0] < a[0] && b[1] < a[1];
-    let apart = depth <= SHALLOW_MM && (above || below);
+    let apart = depth <= shallow && (above || below);
     [!apart || above, !apart || below]
 }
 
 /// 方向编号 `2k` 沿第 k 条轴的正向退出，`2k + 1` 沿反向。
+#[derive(Clone)]
 struct Relations {
     blockers: Vec<Vec<BTreeSet<usize>>>,
     fastened: Vec<Vec<BTreeSet<usize>>>,
@@ -121,10 +190,9 @@ struct Relations {
     /// 各轴上已取过整机线的位置，不重复取。
     taken: Vec<Vec<[f64; 2]>>,
     overlaps: BTreeMap<(usize, usize), f64>,
-    /// 见到阻挡、还没量过宽度的检查线。
     witnesses: BTreeMap<Side, Vec<Witness>>,
-    /// 量过的阻挡带宽度上限。`None` 表示不是窄接触。
-    widths: BTreeMap<Side, Option<f64>>,
+    /// 先后为按普通上限和按可变形件上限量到的结果。
+    gauges: [BTreeMap<Side, Gauge>; 2],
 }
 
 impl Relations {
@@ -139,7 +207,7 @@ impl Relations {
             taken: vec![Vec::new(); axes],
             overlaps: BTreeMap::new(),
             witnesses: BTreeMap::new(),
-            widths: BTreeMap::new(),
+            gauges: Default::default(),
         }
     }
 
@@ -196,12 +264,24 @@ impl Relations {
         points
     }
 
-    /// 已确认的窄接触。后来又见到、还没量过的阻挡不算。
-    fn contacts(&self) -> impl Iterator<Item = (Side, f64)> {
-        self.widths
-            .iter()
-            .filter(|(side, _)| !self.witnesses.contains_key(side))
-            .filter_map(|(&side, width)| Some((side, (*width)?)))
+    fn gauge(&self, side: Side, soft: &BTreeSet<usize>) -> Gauge {
+        let soft = soft.contains(&side.1) || soft.contains(&side.2);
+        let known = self.gauges[usize::from(soft)].get(&side);
+        known.copied().unwrap_or_default()
+    }
+
+    /// 还有见证线没量，且已量的都没有超过上限。
+    fn unmeasured(&self, side: Side, soft: &BTreeSet<usize>) -> bool {
+        let gauge = self.gauge(side, soft);
+        !gauge.failed && gauge.done < self.witnesses.get(&side).map_or(0, Vec::len)
+    }
+
+    /// 见证线全部量过、可以越过的侧。
+    fn contacts(&self, soft: &BTreeSet<usize>) -> impl Iterator<Item = (Side, Gauge)> {
+        self.witnesses.iter().filter_map(|(&side, witnesses)| {
+            let gauge = self.gauge(side, soft);
+            (!gauge.failed && gauge.done == witnesses.len()).then_some((side, gauge))
+        })
     }
 
     /// 把一条整机线计入命中的零件。离已计入的线太近时，对该件不算新的依据。
@@ -224,7 +304,7 @@ impl Relations {
                 if i == j {
                     continue;
                 }
-                let hit = blocks(a, b);
+                let hit = blocks(a, b, SHALLOW_MM);
                 for d in [0, 1].into_iter().filter(|&d| hit[d]) {
                     match other {
                         Item::Part(q) => self.blockers[2 * axis + d][p].insert(q),
@@ -233,7 +313,7 @@ impl Relations {
                     };
                 }
                 let Item::Part(q) = other else { continue };
-                if hit[0] && self.widths.get(&(axis, p, q)) != Some(&None) {
+                if hit[0] {
                     self.witnesses
                         .entry((axis, p, q))
                         .or_default()
@@ -300,7 +380,11 @@ fn axes(graph: &Value) -> Result<(Vec<[f64; 3]>, usize), RenderError> {
     ))
 }
 
-fn scan(renderer: &mut Renderer, graph: &Value) -> Result<Scan, RenderError> {
+fn scan(
+    renderer: &mut Renderer,
+    graph: &Value,
+    soft: &BTreeSet<String>,
+) -> Result<Scan, RenderError> {
     let (axes, skipped_axes) = axes(graph)?;
     if axes.is_empty() {
         return Err(RenderError::Invalid(
@@ -337,6 +421,7 @@ fn scan(renderer: &mut Renderer, graph: &Value) -> Result<Scan, RenderError> {
         parts.push(Part {
             path: path.to_owned(),
             name: name.to_owned(),
+            bodies: scene.direct_bodies(path).map(str::to_owned).collect(),
             min: bounds.min,
             max: bounds.max,
         });
@@ -360,25 +445,35 @@ fn scan(renderer: &mut Renderer, graph: &Value) -> Result<Scan, RenderError> {
         rays: 0,
         warnings: 0,
         unmapped: 0,
-        pairs: 0,
         steps: Vec::new(),
         joints: Vec::new(),
         joint_groups: Vec::new(),
+        index,
+        frames: Vec::new(),
+        checked: BTreeSet::new(),
+        siblings: BTreeMap::new(),
+        soft: BTreeSet::new(),
     };
-    let mut frames = Vec::new();
+    result.soft = result.deformable(soft);
     for (k, &axis) in result.axes.clone().iter().enumerate() {
         let frame = Frame::new(k, axis, &result.parts);
-        trace(renderer, &mut result, &index, &frame)?;
-        frames.push(frame);
+        trace(renderer, &mut result, &frame)?;
+        result.frames.push(frame);
     }
     (result.joints, result.joint_groups) = joints(graph, &result.parts)?;
-    refine(renderer, &mut result, &index, &scene, frames)?;
-    // 只留量全了的窄接触。
-    let unmeasured = std::mem::take(&mut result.relations.witnesses);
-    result
-        .relations
-        .widths
-        .retain(|side, _| !unmeasured.contains_key(side));
+    refine(renderer, &mut result)?;
+    Ok(result)
+}
+
+/// 名单变化后沿用已取的检查线重新求解。出错或取消时原结果不变。
+fn resolve(
+    renderer: &mut Renderer,
+    scan: &Scan,
+    soft: &BTreeSet<String>,
+) -> Result<Scan, RenderError> {
+    let mut result = scan.clone();
+    result.soft = result.deformable(soft);
+    refine(renderer, &mut result)?;
     Ok(result)
 }
 
@@ -428,6 +523,15 @@ fn joints(graph: &Value, parts: &[Part]) -> Result<(Vec<Joint>, Vec<usize>), Ren
 }
 
 impl Scan {
+    /// 名单中参与求解的零件。
+    fn deformable(&self, soft: &BTreeSet<String>) -> BTreeSet<usize> {
+        let parts = self.parts.iter().enumerate();
+        parts
+            .filter(|(_, part)| soft.contains(&part.path))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
     /// 该方向上未归组的实例，以及没有宿主零件或有宿主未取到检查线的紧固组，不参与求解。
     fn unplaced(&self, d: usize, part: usize) -> usize {
         let solved = |g: &usize| {
@@ -459,7 +563,7 @@ impl Scan {
             // 没量过的先当作可以越过，用到时再量。
             contacts: (0..relations.blockers.len())
                 .map(|d| {
-                    let narrow = |a, b| relations.widths.get(&side(d, a, b)) != Some(&None);
+                    let narrow = |a, b| !relations.gauge(side(d, a, b), &self.soft).failed;
                     let parts = relations.blockers[d].iter().enumerate();
                     parts
                         .map(|(a, set)| set.iter().copied().filter(|&b| narrow(a, b)).collect())
@@ -491,6 +595,7 @@ impl Scan {
 }
 
 /// 一条轴的投影坐标系，及各零件世界盒在其中的范围。
+#[derive(Clone)]
 struct Frame {
     k: usize,
     axis: [f64; 3],
@@ -551,32 +656,22 @@ fn sample(area: [[f64; 2]; 2], n: usize) -> [f64; 2] {
 }
 
 /// 先查投影小的零件，经过大件的线随之计入大件。
-fn trace(
-    renderer: &mut Renderer,
-    scan: &mut Scan,
-    index: &HashMap<String, Item>,
-    frame: &Frame,
-) -> Result<(), RenderError> {
+fn trace(renderer: &mut Renderer, scan: &mut Scan, frame: &Frame) -> Result<(), RenderError> {
     loop {
         let points = scan.relations.next_points(frame);
         if points.is_empty() {
             return Ok(());
         }
-        cast(renderer, scan, index, frame, &points, None)?;
+        cast(renderer, scan, frame, &points, None)?;
     }
 }
 
 /// 整机取线会漏掉很小的阻挡。对求出的每一步，在移出件与在位件的投影重叠区补线，
 /// 有新阻挡就重新求解，直到所用的零件对都查过。要越过的阻挡先量宽度，不窄就换一种拆法。
 /// 仍拆不开或要越过窄接触的零件，再查一条与已查各轴垂直的轴。
-fn refine(
-    renderer: &mut Renderer,
-    scan: &mut Scan,
-    index: &HashMap<String, Item>,
-    scene: &sop_render::SceneBodies,
-    mut frames: Vec<Frame>,
-) -> Result<(), RenderError> {
-    let mut checked = BTreeSet::new();
+/// 没被某件挡住、同款件却被它挡住的零件，另行加密。
+fn refine(renderer: &mut Renderer, scan: &mut Scan) -> Result<(), RenderError> {
+    let mut frames = std::mem::take(&mut scan.frames);
     loop {
         scan.steps = solve::solve(scan.problem());
         let mut crossed = BTreeSet::new();
@@ -593,68 +688,141 @@ fn refine(
                 }
             }
         }
-        crossed.retain(|side| scan.relations.witnesses.contains_key(side));
+        crossed.retain(|&side| scan.relations.unmeasured(side, &scan.soft));
         if !crossed.is_empty() {
             for side in crossed {
-                measure(renderer, scan, index, scene, &frames[side.0], side)?;
+                measure(renderer, scan, &frames[side.0], side)?;
             }
             continue;
         }
         let mut pending = Vec::new();
-        let mut present = BTreeMap::<usize, BTreeSet<usize>>::new();
-        for step in &scan.steps {
-            let present = present.entry(step.assembly).or_default();
-            match &step.action {
-                Action::Base(n) => {
-                    present.insert(*n);
-                }
-                Action::Locked(parts) => present.extend(parts),
-                Action::Tighten(_) | Action::Prefit(_) | Action::Unsampled(_) => (),
-                Action::Place { parts, exit, .. } => {
-                    let frame = &frames[exit / 2];
-                    for &a in parts {
-                        for &b in present.iter() {
-                            if let Some(area) = frame.shared(a, b, exit.is_multiple_of(2))
-                                && checked.insert((frame.k, a.min(b), a.max(b)))
-                            {
-                                pending.push((frame, a, b, area));
-                            }
-                        }
-                    }
-                    present.extend(parts);
+        walk_places(&scan.steps, &frames, |frame, a, b, exit| {
+            if let Some(area) = frame.shared(a, b, exit.is_multiple_of(2))
+                && scan.checked.insert(pair(frame.k, a, b))
+            {
+                pending.push((frame, a, b, area));
+            }
+        });
+        if !pending.is_empty() {
+            for (frame, a, b, area) in pending {
+                // 整机线多挤在小件的位置上，不能抵作这一对的均匀取线。
+                let points: Vec<_> = (1..=PAIR_LINES).map(|n| sample(area, n)).collect();
+                for points in points.chunks(BATCH) {
+                    cast(renderer, scan, frame, points, Some([a, b]))?;
                 }
             }
-        }
-        if pending.is_empty() {
-            scan.pairs = checked.len();
-            let stuck = stuck(&scan.steps);
-            // 顺序变化后新出现的零件，先在已补查的轴上取线。
-            let missed = (scan.axes.len() - scan.added_axes..scan.axes.len())
-                .find(|&k| !stuck.is_subset(&scan.relations.sampled[k]));
-            if let Some(k) = missed {
-                scan.relations.sampled[k].extend(stuck);
-                trace(renderer, scan, index, &frames[k])?;
-                continue;
-            }
-            let axis = perpendicular(&scan.axes).filter(|_| !stuck.is_empty());
-            let Some(axis) = axis else { return Ok(()) };
-            let frame = Frame::new(scan.axes.len(), axis, &scan.parts);
-            scan.axes.push(axis);
-            scan.added_axes += 1;
-            scan.relations.add_axis(scan.parts.len(), stuck);
-            trace(renderer, scan, index, &frame)?;
-            frames.push(frame);
             continue;
         }
-        for (frame, a, b, area) in pending {
-            // 整机线多挤在小件的位置上，不能抵作这一对的均匀取线。
-            let points: Vec<_> = (1..=PAIR_LINES).map(|n| sample(area, n)).collect();
-            let bodies = pair_bodies(scene, &scan.parts, a, b);
-            for points in points.chunks(BATCH) {
-                cast(renderer, scan, index, frame, points, Some(&bodies))?;
+        let mut siblings = BTreeMap::new();
+        walk_places(&scan.steps, &frames, |frame, a, b, exit| {
+            if let Some((area, start)) = sibling_overlap(
+                frame,
+                &scan.relations,
+                &scan.parts,
+                exit,
+                a,
+                b,
+                &scan.siblings,
+            ) {
+                siblings
+                    .entry(pair(frame.k, a, b))
+                    .or_insert((frame, a, b, area, exit, start));
+            }
+        });
+        if !siblings.is_empty() {
+            for (key, (frame, a, b, area, exit, start)) in siblings {
+                let points: Vec<_> = (start..=SIBLING_LINES).map(|n| sample(area, n)).collect();
+                let mut last = start - 1;
+                for points in points.chunks(BATCH) {
+                    cast(renderer, scan, frame, points, Some([a, b]))?;
+                    last += points.len();
+                    if scan.relations.blockers[exit][a].contains(&b) {
+                        break;
+                    }
+                }
+                scan.siblings.insert(key, last);
+            }
+            continue;
+        }
+        let stuck = stuck(&scan.steps);
+        // 顺序变化后新出现的零件，先在已补查的轴上取线。
+        let missed = (scan.axes.len() - scan.added_axes..scan.axes.len())
+            .find(|&k| !stuck.is_subset(&scan.relations.sampled[k]));
+        if let Some(k) = missed {
+            scan.relations.sampled[k].extend(stuck);
+            trace(renderer, scan, &frames[k])?;
+            continue;
+        }
+        let axis = perpendicular(&scan.axes).filter(|_| !stuck.is_empty());
+        let Some(axis) = axis else { break };
+        let frame = Frame::new(scan.axes.len(), axis, &scan.parts);
+        scan.axes.push(axis);
+        scan.added_axes += 1;
+        scan.relations.add_axis(scan.parts.len(), stuck);
+        trace(renderer, scan, &frame)?;
+        frames.push(frame);
+    }
+    scan.frames = frames;
+    Ok(())
+}
+
+/// 按步骤顺序逐子装配维护在位件，对每一步的移出件与在位件调用 `visit`。
+fn walk_places<'a>(
+    steps: &[Step],
+    frames: &'a [Frame],
+    mut visit: impl FnMut(&'a Frame, usize, usize, usize),
+) {
+    let mut present = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for step in steps {
+        let present = present.entry(step.assembly).or_default();
+        match &step.action {
+            Action::Base(n) => {
+                present.insert(*n);
+            }
+            Action::Locked(parts) => present.extend(parts),
+            Action::Tighten(_) | Action::Prefit(_) | Action::Unsampled(_) => (),
+            Action::Place { parts, exit, .. } => {
+                let frame = &frames[*exit / 2];
+                for &a in parts {
+                    for &b in present.iter() {
+                        visit(frame, a, b, *exit);
+                    }
+                }
+                present.extend(parts);
             }
         }
     }
+}
+
+/// `a` 沿 `exit` 没被 `b` 挡住，但 `a` 的同名件被 `b` 挡住，或 `a` 被 `b` 的同名件挡住，且见证线
+/// 很少时，返回两件投影重叠区和下一条要取的线序号；每对每轴从已取序号之后接着取。
+fn sibling_overlap(
+    frame: &Frame,
+    relations: &Relations,
+    parts: &[Part],
+    exit: usize,
+    a: usize,
+    b: usize,
+    checked: &BTreeMap<Pair, usize>,
+) -> Option<([[f64; 2]; 2], usize)> {
+    if relations.blockers[exit][a].contains(&b) {
+        return None;
+    }
+    let known = checked.get(&pair(frame.k, a, b));
+    let last = known.copied().unwrap_or(PAIR_LINES);
+    let start = last + 1;
+    if start > SIBLING_LINES {
+        return None;
+    }
+    let area = frame.shared(a, b, exit.is_multiple_of(2))?;
+    let rare = |key: Side| {
+        let hits = relations.witnesses.get(&key).map_or(0, Vec::len);
+        (1..=RARE_HITS).contains(&hits)
+    };
+    let same = |o: usize, n: usize| !parts[n].name.is_empty() && parts[o].name == parts[n].name;
+    let missed = (0..parts.len())
+        .any(|o| same(o, a) && rare(side(exit, o, b)) || same(o, b) && rare(side(exit, a, o)));
+    missed.then_some((area, start))
 }
 
 /// 拆不开的零件，以及要越过窄接触才能装入的零件和被越过的在位件。
@@ -672,60 +840,43 @@ fn stuck(steps: &[Step]) -> BTreeSet<usize> {
     found
 }
 
-fn pair_bodies<'a>(
-    scene: &'a sop_render::SceneBodies,
-    parts: &[Part],
-    a: usize,
-    b: usize,
-) -> Vec<&'a str> {
-    [a, b]
-        .iter()
-        .flat_map(|&n| scene.direct_bodies(&parts[n].path))
-        .collect()
-}
-
-/// 量这一侧各条未量过的检查线，有一处不窄就不算窄接触。
+/// 量这一侧还没量过的检查线，有一处超过上限就不能越过。
 fn measure(
     renderer: &mut Renderer,
     scan: &mut Scan,
-    index: &HashMap<String, Item>,
-    scene: &sop_render::SceneBodies,
     frame: &Frame,
     side: Side,
 ) -> Result<(), RenderError> {
     let (_, a, b) = side;
-    let bodies = pair_bodies(scene, &scan.parts, a, b);
-    let mut widest = scan
-        .relations
-        .widths
-        .get(&side)
-        .copied()
-        .unwrap_or(Some(0.));
-    for witness in scan.relations.witnesses.remove(&side).unwrap_or_default() {
-        let found = width(witness, |points| {
-            let spans = shoot(renderer, scan, index, frame, points, Some(&bodies))?;
+    let soft = scan.soft.contains(&a) || scan.soft.contains(&b);
+    let mut gauge = scan.relations.gauge(side, &scan.soft);
+    let witnesses = scan.relations.witnesses.get(&side).cloned();
+    for witness in witnesses.into_iter().flatten().skip(gauge.done) {
+        gauge.take(witness, soft, |points| {
+            let lines = shoot(renderer, scan, frame, points, Some([a, b]))?;
             let span = |line: &[(Item, [f64; 2])], n| {
                 line.iter()
                     .find(|(item, _)| matches!(item, Item::Part(p) if *p == n))
                     .map(|(_, span)| *span)
             };
-            Ok(spans.iter().map(|l| [span(l, a), span(l, b)]).collect())
+            Ok(lines.iter().map(|l| [span(l, a), span(l, b)]).collect())
         })?;
-        widest = widest.zip(found).map(|(x, y)| x.max(y));
-        if widest.is_none() {
+        if gauge.failed {
             break;
         }
     }
-    scan.relations.widths.insert(side, widest);
+    scan.relations.gauges[usize::from(soft)].insert(side, gauge);
     Ok(())
 }
 
-/// 阻挡带在 `at` 处的宽度上限，取各对相反方向中最窄的；超过 `NARROW_MM` 时没有值。
+/// 阻挡带在 `at` 处的宽度上限，取各对相反方向中最窄的；超过 `limit` 时没有值。
 /// `probe` 返回各位置上两件首末表面沿轴的范围。过盈和擦边是两件的边缘相叠：绕检查线
-/// 一圈，带外由甲件和乙件的实体各占连续一段，且跨过两件边缘的方向最窄。细杆、薄壁或薄筋挡路时只有一件延伸出去，
-/// 或两件交替出现，不算窄接触。
+/// 一圈，带外由甲件和乙件的实体各占连续一段，且跨过两件边缘的方向最窄。细杆、薄壁或薄筋
+/// 挡路时只有一件延伸出去，或两件交替出现，不算窄接触。
 fn width(
     (at, [a0, b0]): Witness,
+    shallow: f64,
+    limit: f64,
     mut probe: impl FnMut(&[[f64; 2]]) -> Result<Vec<[Option<[f64; 2]>; 2]>, RenderError>,
 ) -> Result<Option<f64>, RenderError> {
     /// 带外仍处在阻挡位置的是哪一件。
@@ -750,7 +901,7 @@ fn width(
             Bearing {
                 toward: [x, y],
                 near: 0.,
-                far: 2. * NARROW_MM,
+                far: 2. * limit,
                 beyond: Beyond::Unclear,
             }
         })
@@ -765,13 +916,13 @@ fn width(
             .collect();
         for (l, [a, b]) in bearings.iter_mut().zip(probe(&points)?) {
             let t = (l.near + l.far) / 2.;
-            if a.zip(b).is_some_and(|(a, b)| blocks(a, b)[0]) {
+            if a.zip(b).is_some_and(|(a, b)| blocks(a, b, shallow)[0]) {
                 l.near = t;
                 continue;
             }
             l.far = t;
-            let first = a.is_some_and(|a| blocks(a, b0)[0]);
-            let second = b.is_some_and(|b| blocks(a0, b)[0]);
+            let first = a.is_some_and(|a| blocks(a, b0, shallow)[0]);
+            let second = b.is_some_and(|b| blocks(a0, b, shallow)[0]);
             l.beyond = match (first, second) {
                 (true, true) => Beyond::Unclear,
                 (true, false) => Beyond::First,
@@ -781,7 +932,7 @@ fn width(
         }
         let (one, other) = bearings.split_at(BEARINGS / 2);
         let mut across = one.iter().zip(other);
-        if across.all(|(l, r)| l.near + r.near >= NARROW_MM) {
+        if across.all(|(l, r)| l.near + r.near >= limit) {
             return Ok(None);
         }
     }
@@ -816,23 +967,22 @@ fn width(
     });
     // 同一件从两侧延伸出去的方向更窄时，量到的是另一件的壁厚。
     let wall = narrowest(|l, r| l == r && matches!(l, Beyond::First | Beyond::Second));
-    Ok(edges.filter(|w| *w <= NARROW_MM && wall.is_none_or(|t| *w <= t)))
+    Ok(edges.filter(|w| *w <= limit && wall.is_none_or(|t| *w <= t)))
 }
 
 /// 同一条线供命中的所有零件共用。
 fn cast(
     renderer: &mut Renderer,
     scan: &mut Scan,
-    index: &HashMap<String, Item>,
     frame: &Frame,
     points: &[[f64; 2]],
-    bodies: Option<&[&str]>,
+    pair: Option<[usize; 2]>,
 ) -> Result<(), RenderError> {
-    let lines = shoot(renderer, scan, index, frame, points, bodies)?;
+    let lines = shoot(renderer, scan, frame, points, pair)?;
     for (&at, spans) in points.iter().zip(&lines) {
         scan.relations.add(frame.k, at, spans);
         // 只对两件取的线看不到其他实例，不能当作整机未见阻挡的依据。
-        if bodies.is_none() {
+        if pair.is_none() {
             scan.relations.count(frame, at, spans);
         }
     }
@@ -843,10 +993,9 @@ fn cast(
 fn shoot(
     renderer: &mut Renderer,
     scan: &mut Scan,
-    index: &HashMap<String, Item>,
     frame: &Frame,
     points: &[[f64; 2]],
-    bodies: Option<&[&str]>,
+    pair: Option<[usize; 2]>,
 ) -> Result<Vec<Line>, RenderError> {
     let [lo, hi] = frame
         .along
@@ -867,8 +1016,12 @@ fn shoot(
             ]
         })
         .collect();
-    let (hits, warnings) = match bodies {
-        Some(bodies) => renderer.body_rays(&probes, bodies)?,
+    let (hits, warnings) = match pair {
+        Some(pair) => {
+            let bodies = pair.iter().flat_map(|&n| &scan.parts[n].bodies);
+            let bodies: Vec<_> = bodies.map(String::as_str).collect();
+            renderer.body_rays(&probes, &bodies)?
+        }
         None => renderer.interface_rays(&probes)?,
     };
     scan.rays += probes.len();
@@ -888,7 +1041,7 @@ fn shoot(
         let spans = spans.into_iter();
         lines.push(
             spans
-                .filter_map(|(path, span)| Some((*index.get(path)?, span)))
+                .filter_map(|(path, span)| Some((*scan.index.get(path)?, span)))
                 .collect(),
         );
     }
@@ -902,7 +1055,16 @@ pub(super) struct Report {
 }
 
 /// 几何顺序不随登记变化，这里按当前工序登记核对先后并列出证据。
-pub(super) fn report(scan: &Scan, checked: &graph::Checked) -> ApiResult<Report> {
+pub(super) fn report(
+    scan: &Scan,
+    checked: &graph::Checked,
+    soft: &BTreeSet<String>,
+) -> ApiResult<Report> {
+    if scan.soft != scan.deformable(soft) {
+        return Err(ApiError::bad_request(
+            "可变形件的确认有变化，请重新调用 cad_assembly_sequence",
+        ));
+    }
     if scan.inspection != checked.graph["inspectionId"] {
         return Err(ApiError::bad_request(
             "装配图已重查，请重新调用 cad_assembly_sequence",
@@ -1040,9 +1202,17 @@ pub(super) fn report(scan: &Scan, checked: &graph::Checked) -> ApiResult<Report>
         rows.push(json!({"kind":"sequenceOverlap","a":scan.parts[a].path,"b":scan.parts[b].path,"names":[scan.parts[a].name,scan.parts[b].name],"depthMm":depth}));
     }
     let mut contacts = 0;
-    for ((k, a, b), width) in relations.contacts() {
+    for ((k, a, b), gauge) in relations.contacts(&scan.soft) {
         contacts += 1;
-        rows.push(json!({"kind":"sequenceContact","a":scan.parts[a].path,"b":scan.parts[b].path,"names":[scan.parts[a].name,scan.parts[b].name],"exitDirection":exit(2 * k),"widthMm":width}));
+        let measured = |mm: f64| (mm > 0.).then_some(mm);
+        let mut row = json!({"kind":"sequenceContact","a":scan.parts[a].path,"b":scan.parts[b].path,"names":[scan.parts[a].name,scan.parts[b].name],"exitDirection":exit(2 * k),"widthMm":measured(gauge.width)});
+        if scan.soft.contains(&a) || scan.soft.contains(&b) {
+            row["deformable"] = json!(paths(
+                &mut [a, b].into_iter().filter(|n| scan.soft.contains(n))
+            ));
+            row["depthMm"] = json!(measured(gauge.depth));
+        }
+        rows.push(row);
     }
     let mut enclosed = 0;
     let mut sparse = 0;
@@ -1074,7 +1244,7 @@ pub(super) fn report(scan: &Scan, checked: &graph::Checked) -> ApiResult<Report>
         sparse += usize::from(lines.any(|(l, s)| s.contains(&n) && l[n].len() < OWN_LINES));
         rows.push(json!({"kind":"partPath","occurrence":part.path,"name":part.name,"openDirections":open,"directions":directions}));
     }
-    let summary = json!({"parts":scan.parts.len(),"axes":scan.axes,"skippedAxes":scan.skipped_axes,"addedAxes":scan.added_axes,"rays":scan.rays,"kernelWarnings":scan.warnings,"unmappedHits":scan.unmapped,"partsBelowLineTarget":sparse,"partsWithoutOpenDirection":enclosed,"steps":steps.len(),"actions":counts,"lockedParts":locked_parts,"unsampledParts":unsampled,"largestLockedSet":largest_locked,"shallowOverlaps":relations.overlaps.len(),"narrowContacts":contacts,"stepsOverContacts":crossing,"pairsRechecked":scan.pairs,"groupsWithoutHostPart":groups.len()-joint_groups.len(),"fastenStepsWithoutAccessCheck":unchecked_access,"fastenStepsCovered":covered,"unassignedInstances":scan.loose,"routeStatus":statuses});
+    let summary = json!({"parts":scan.parts.len(),"deformableParts":scan.soft.len(),"axes":scan.axes,"skippedAxes":scan.skipped_axes,"addedAxes":scan.added_axes,"rays":scan.rays,"kernelWarnings":scan.warnings,"unmappedHits":scan.unmapped,"partsBelowLineTarget":sparse,"partsWithoutOpenDirection":enclosed,"steps":steps.len(),"actions":counts,"lockedParts":locked_parts,"unsampledParts":unsampled,"largestLockedSet":largest_locked,"shallowOverlaps":relations.overlaps.len(),"narrowContacts":contacts,"stepsOverContacts":crossing,"pairsRechecked":scan.checked.len(),"siblingPairsRechecked":scan.siblings.len(),"groupsWithoutHostPart":groups.len()-joint_groups.len(),"fastenStepsWithoutAccessCheck":unchecked_access,"fastenStepsCovered":covered,"unassignedInstances":scan.loose,"routeStatus":statuses});
     let digest = serde_json::to_vec(&(&checked.id, &summary, &rows))
         .map_err(|_| ApiError::internal("不能标识装配顺序"))?;
     Ok(Report {
@@ -1103,21 +1273,29 @@ pub(super) fn execute(
         .ok_or_else(graph::stale)?;
     let page = graph::with_parts(&ctx, session.assembly_graph.as_ref())?;
     let current = || graph::current(&app, &ctx, &session.sha256, page, &q.graph_id);
+    let soft = deformable::confirmed(&app, &ctx, &session.sha256)?;
     let known = session
         .assembly_sequence
         .as_ref()
-        .is_some_and(|s| s.inspection == page.meta["inspectionId"]);
+        .filter(|s| s.inspection == page.meta["inspectionId"]);
+    let cached = known.is_some_and(|s| s.soft == s.deformable(&soft));
     let mut ready = Some(ready);
-    if known && let Some(ready) = ready.take() {
+    if cached && let Some(ready) = ready.take() {
         let _ = ready.send(());
     }
     let mut checked = current()?;
-    if !known {
+    if !cached {
         let cancelled = watch_call(&app, &ctx, seat, signals);
         let stop = Arc::clone(&cancelled);
         let found = session
             .renderer
-            .with_cancellation(move || stop(), |renderer| scan(renderer, &page.meta))
+            .with_cancellation(
+                move || stop(),
+                |renderer| match known {
+                    Some(known) => resolve(renderer, known, &soft),
+                    None => scan(renderer, &page.meta, &soft),
+                },
+            )
             .map_err(engine_error)?;
         checked = current()?;
         if cancelled() {
@@ -1132,7 +1310,7 @@ pub(super) fn execute(
         .assembly_sequence
         .as_ref()
         .ok_or_else(|| ApiError::internal("缺少装配顺序的几何依据"))?;
-    let Report { id, rows, summary } = report(scan, &checked)?;
+    let Report { id, rows, summary } = report(scan, &checked, &soft)?;
     let mut page = chunk(rows, q.offset);
     page["kind"] = json!("assemblySequence");
     page["draft"] = json!(true);
@@ -1141,7 +1319,7 @@ pub(super) fn execute(
     page["stepSha256"] = json!(session.sha256);
     page["summary"] = summary;
     page["note"] = json!(
-        "按最终位置反向逐件直线移出求得，是几何候选顺序，不是工序。阻挡有同线实体见证；noBlockObserved 只表示所取检查线未见阻挡，不证明能通过，也不含斜向、转动和柔性装入。mustPrecede 只在所选装入方向下成立。access 不是 axisOnly 的紧固步骤未查杆头通道，其时点只按宿主就位推得。prefit 以外的步骤带 coveredBy 时，按所列时点够不着紧固件。unsampled 不判断先后。带 narrowContacts 的步骤要越过所列在位件的窄接触才能装入，须核对过盈配合、柔性或建模。locked 须人工定拆解方式，不得按清单顺序当成先后。同一 sequenceId 才能合并各页。"
+        "按最终位置反向逐件直线移出求得，是几何候选顺序，不是工序。阻挡有同线实体见证；noBlockObserved 只表示所取检查线未见阻挡，不证明能通过，也不含斜向、转动和柔性装入。mustPrecede 只在所选装入方向下成立。access 不是 axisOnly 的紧固步骤未查杆头通道，其时点只按宿主就位推得。prefit 以外的步骤带 coveredBy 时，按所列时点够不着紧固件。unsampled 不判断先后。带 narrowContacts 的步骤要越过所列在位件的窄接触才能装入，须核对过盈配合、柔性或建模；涉及已确认可变形件的，sequenceContact 带 deformable 和按 1 mm 上限量到的深度或宽度，仍须核对压缩量。locked 须人工定拆解方式，不得按清单顺序当成先后。同一 sequenceId 才能合并各页。"
     );
     Ok(Output::json(page))
 }
@@ -1177,19 +1355,26 @@ mod tests {
 
     type Spans = [Option<[f64; 2]>; 2];
 
-    /// 截面形状 `shape` 绕原点转过 `turn` 后，在 `at` 处量宽度。
-    fn section(turn: f64, at: [f64; 2], shape: impl Fn([f64; 2]) -> Spans) -> Option<f64> {
+    /// 截面形状 `shape` 绕原点转过 `turn` 后，在 `at` 处量一条见证线。
+    fn gauge(turn: f64, at: [f64; 2], shape: impl Fn([f64; 2]) -> Spans, soft: bool) -> Gauge {
         let (s, c) = turn.sin_cos();
+        let mut gauge = Gauge::default();
         let [Some(a), Some(b)] = shape(at) else {
-            return None;
+            return gauge;
         };
-        assert!(blocks(a, b)[0]);
+        assert!(blocks(a, b, SHALLOW_MM)[0]);
         let origin = [at[0] * c - at[1] * s, at[0] * s + at[1] * c];
-        width((origin, [a, b]), |points| {
+        let taken = gauge.take((origin, [a, b]), soft, |points| {
             let back = |[u, v]: &[f64; 2]| shape([u * c + v * s, v * c - u * s]);
             Ok(points.iter().map(back).collect())
-        })
-        .unwrap_or_default()
+        });
+        assert!(taken.is_ok());
+        gauge
+    }
+
+    fn section(turn: f64, at: [f64; 2], shape: impl Fn([f64; 2]) -> Spans) -> Option<f64> {
+        let gauge = gauge(turn, at, shape, false);
+        (!gauge.failed).then_some(gauge.width)
     }
 
     #[test]
@@ -1246,8 +1431,19 @@ mod tests {
         Part {
             path: String::new(),
             name: String::new(),
+            bodies: Vec::new(),
             min: [0.; 3],
             max: [size; 3],
+        }
+    }
+
+    fn named(name: &str, min: [f64; 3], max: [f64; 3]) -> Part {
+        Part {
+            path: String::new(),
+            name: name.into(),
+            bodies: Vec::new(),
+            min,
+            max,
         }
     }
 
@@ -1323,13 +1519,25 @@ mod tests {
     fn a_contact_with_unmeasured_blocks_is_not_confirmed() {
         let mut r = Relations::new(2, 1);
         let deep = [(Item::Part(0), [0., 5.]), (Item::Part(1), [2., 9.])];
-        r.widths.insert((0, 0, 1), Some(0.1));
-        r.widths.insert((0, 1, 0), None);
-        assert_eq!(r.contacts().count(), 1);
         r.add(0, [0.; 2], &deep);
-        assert_eq!(r.contacts().count(), 0);
-        // 已知不窄的一侧不再留待量位置。
-        assert_eq!(r.witnesses.len(), 1);
+        let count = |r: &Relations| r.contacts(&BTreeSet::new()).count();
+        assert_eq!(count(&r), 0);
+        let narrow = Gauge {
+            done: 1,
+            width: 0.1,
+            ..Gauge::default()
+        };
+        let wide = Gauge {
+            failed: true,
+            ..narrow
+        };
+        r.gauges[0] = BTreeMap::from([((0, 0, 1), narrow), ((0, 1, 0), wide)]);
+        assert_eq!(count(&r), 1);
+        // 新见到的阻挡还没量，不能沿用原来的结论。
+        r.add(0, [0.; 2], &deep);
+        assert_eq!(count(&r), 0);
+        assert!(r.unmeasured((0, 0, 1), &BTreeSet::new()));
+        assert!(!r.unmeasured((0, 1, 0), &BTreeSet::new()));
     }
 
     #[test]
@@ -1379,11 +1587,224 @@ mod tests {
             rays: 0,
             warnings: 0,
             unmapped: 0,
-            pairs: 0,
             steps: Vec::new(),
             joints: vec![joint([0, 1]), joint([1, 2])],
             joint_groups: vec![0, 1],
+            index: HashMap::new(),
+            frames: Vec::new(),
+            checked: BTreeSet::new(),
+            siblings: BTreeMap::new(),
+            soft: BTreeSet::new(),
         };
         assert_eq!(scan.unplaced(0, 0), 2);
+    }
+
+    #[test]
+    fn deformable_parts_get_wider_limits_but_not_a_free_pass() {
+        let (body, top, below, above) = ([0., 5.], [2., 6.], [-9., -6.], [10., 12.]);
+        for turn in [0., 0.4, 1.2, 2.5] {
+            let edge = |w: f64| {
+                move |[x, _]: [f64; 2]| [(x <= w).then_some(body), (x >= 0.).then_some(top)]
+            };
+            let stepped = |[x, _]: [f64; 2]| {
+                let a = if x <= 0.5 { body } else { above };
+                [Some(a), Some(if x >= 0. { top } else { below })]
+            };
+            for soft in [false, true] {
+                let found = [
+                    gauge(turn, [0.35, 0.], edge(0.5), soft),
+                    gauge(turn, [0.35, 0.], stepped, soft),
+                ];
+                for g in found {
+                    assert_eq!(g.failed, !soft);
+                    assert!(!soft || (0.5..0.6).contains(&g.width), "{}", g.width);
+                }
+            }
+            // 阻挡带超过 1 mm，或前方隔着一段距离有整面阻挡。
+            assert!(gauge(turn, [1., 0.], edge(1.5), true).failed);
+            assert!(gauge(turn, [0.; 2], |_| [Some(body), Some([7., 12.])], true).failed);
+            // 半径 0.59 mm 的实心圆件压入孔，带宽 0.138 mm。
+            // 1 mm 上限会探到圆件另一侧，仍要保留原上限量到的宽度。
+            let press = |[x, y]: [f64; 2]| {
+                let r = x.hypot(y);
+                [
+                    (r <= 0.59).then_some(body),
+                    (r >= 0.59 - 0.138).then_some(top),
+                ]
+            };
+            for soft in [false, true] {
+                let g = gauge(turn, [0.59 - 0.138 * 0.4, 0.], press, soft);
+                assert!(
+                    !g.failed && (0.13..=0.15).contains(&g.width),
+                    "soft={soft} turn={turn} width={}",
+                    g.width
+                );
+            }
+        }
+        // 端面整面压缩，深度不超过上限时不看宽度。
+        for (depth, soft, failed) in [(0.65, false, true), (0.65, true, false), (1.2, true, true)] {
+            let g = gauge(0., [0.; 2], |_| [Some(body), Some([-3., depth])], soft);
+            assert_eq!(g.failed, failed);
+            assert!(failed || g.depth == depth && g.width == 0.);
+        }
+    }
+
+    #[test]
+    fn changing_the_confirmed_parts_keeps_both_results() {
+        let side = (0, 0, 1);
+        let mut r = Relations::new(2, 1);
+        r.add(
+            0,
+            [0.; 2],
+            &[(Item::Part(0), [0., 5.]), (Item::Part(1), [-3., 0.65])],
+        );
+        let done = Gauge {
+            done: 1,
+            ..Gauge::default()
+        };
+        let hard = Gauge {
+            failed: true,
+            ..done
+        };
+        r.gauges = [
+            BTreeMap::from([(side, hard)]),
+            BTreeMap::from([(side, done)]),
+        ];
+        for soft in [vec![0], vec![1], vec![0, 1]] {
+            assert_eq!(r.contacts(&soft.into_iter().collect()).count(), 1);
+        }
+        assert_eq!(r.contacts(&BTreeSet::from([2])).count(), 0);
+        assert!(r.gauge(side, &BTreeSet::new()).failed);
+    }
+
+    #[test]
+    fn sibling_overlap_selects_only_conflicting_pairs() {
+        let witness = ([0.; 2], [[0.; 2]; 2]);
+        let mut parts = vec![
+            named("sleeve", [0., 0., 0.], [1., 1., 1.]),
+            named("sleeve", [0., 0., 2.], [1., 1., 3.]),
+            named("housing", [0.2, 0.2, 2.], [0.8, 0.8, 3.]),
+            named("other", [0., 0., 2.], [1., 1., 3.]),
+        ];
+        let frame = Frame::new(0, [0., 0., 1.], &parts);
+        let mut r = Relations::new(parts.len(), 1);
+        let check = |r: &Relations, parts: &[Part], checked: &BTreeMap<Pair, usize>| {
+            sibling_overlap(&frame, r, parts, 0, 0, 2, checked)
+        };
+        let none = BTreeMap::new();
+
+        // 同款件的见证线在 1 至 RARE_HITS 条时选中，再多就不选。
+        for hits in [1, RARE_HITS] {
+            r.witnesses.insert(side(0, 1, 2), vec![witness; hits]);
+            assert!(check(&r, &parts, &none).is_some());
+        }
+        r.witnesses
+            .insert(side(0, 1, 2), vec![witness; RARE_HITS + 1]);
+        assert_eq!(check(&r, &parts, &none), None);
+        // 同款件被别的件挡住。
+        r.witnesses.remove(&side(0, 1, 2));
+        r.witnesses.insert(side(0, 1, 3), vec![witness]);
+        assert_eq!(check(&r, &parts, &none), None);
+        // 同款件在相反方向被挡住。
+        r.witnesses.remove(&side(0, 1, 3));
+        r.witnesses.insert(side(1, 1, 2), vec![witness]);
+        assert_eq!(check(&r, &parts, &none), None);
+        r.witnesses.insert(side(0, 1, 2), vec![witness]);
+        // 名称不同。
+        parts[1].name = "other".into();
+        assert_eq!(check(&r, &parts, &none), None);
+        // 名称为空。
+        parts[1].name = "sleeve".into();
+        parts[0].name.clear();
+        parts[1].name.clear();
+        assert_eq!(check(&r, &parts, &none), None);
+        // 这一对在这条轴上已取满。
+        parts[0].name = "sleeve".into();
+        parts[1].name = "sleeve".into();
+        let full = BTreeMap::from([((0, 0, 2), SIBLING_LINES)]);
+        assert_eq!(check(&r, &parts, &full), None);
+        // a 自己已被这个件挡住。
+        r.blockers[0][0].insert(2);
+        assert_eq!(check(&r, &parts, &none), None);
+
+        // a 被在位件 b 的同名件挡住。两个方向都查，避免把挡与被挡弄反。
+        for exit in [0, 1] {
+            let mut r = Relations::new(parts.len(), 1);
+            let picked = |r: &Relations| sibling_overlap(&frame, r, &parts, exit, 2, 1, &none);
+            for (hits, found) in [(1, true), (RARE_HITS, true), (RARE_HITS + 1, false)] {
+                r.witnesses.insert(side(exit, 2, 0), vec![witness; hits]);
+                assert_eq!(picked(&r).is_some(), found);
+            }
+            // 反过来是 a 挡住同名件，与 a 的退出无关。
+            r.witnesses = BTreeMap::from([(side(exit, 0, 2), vec![witness])]);
+            assert_eq!(picked(&r), None);
+        }
+    }
+
+    #[test]
+    fn sibling_recheck_resumes_from_last_line_in_other_direction() {
+        let witness = ([0.; 2], [[0.; 2]; 2]);
+        let parts = vec![
+            named("sleeve", [0., 0., 0.], [1., 1., 1.]),
+            named("sleeve", [0., 0., 2.], [1., 1., 3.]),
+            named("housing", [0.2, 0.2, 0.5], [0.8, 0.8, 3.]),
+        ];
+        let frame = Frame::new(0, [0., 0., 1.], &parts);
+        let mut r = Relations::new(parts.len(), 1);
+        r.witnesses.insert(side(0, 1, 2), vec![witness]);
+        let mut checked = BTreeMap::new();
+
+        let start = sibling_overlap(&frame, &r, &parts, 0, 0, 2, &checked).map(|(_, n)| n);
+        assert_eq!(start, Some(PAIR_LINES + 1));
+
+        // 正向在第 40 条之后见到阻挡并停止，记下已取到的序号。
+        checked.insert((0, 0, 2), 40);
+        r.blockers[0][0].insert(2);
+        assert_eq!(sibling_overlap(&frame, &r, &parts, 0, 0, 2, &checked), None);
+
+        // 反向仍选中，从上次的下一条接着取。
+        r.witnesses.insert(side(1, 1, 2), vec![witness]);
+        let start = sibling_overlap(&frame, &r, &parts, 1, 0, 2, &checked).map(|(_, n)| n);
+        assert_eq!(start, Some(41));
+
+        checked.insert((0, 0, 2), SIBLING_LINES);
+        assert_eq!(sibling_overlap(&frame, &r, &parts, 1, 0, 2, &checked), None);
+    }
+
+    #[test]
+    fn subassembly_and_whole_machine_keep_separate_present_sets() {
+        let parts = vec![part(1.), part(1.), part(1.), part(1.)];
+        let frames = vec![Frame::new(0, [0., 0., 1.], &parts)];
+        let step = |assembly: usize, action: Action| Step {
+            action,
+            assembly,
+            inner: None,
+            later: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            crossed: BTreeSet::new(),
+        };
+        let steps = vec![
+            step(1, Action::Base(2)),
+            step(
+                1,
+                Action::Place {
+                    parts: vec![3],
+                    exit: 0,
+                    free: 1,
+                },
+            ),
+            step(0, Action::Base(0)),
+            step(
+                0,
+                Action::Place {
+                    parts: vec![1],
+                    exit: 0,
+                    free: 1,
+                },
+            ),
+        ];
+        let mut pairs = Vec::new();
+        walk_places(&steps, &frames, |_, a, b, _| pairs.push((a, b)));
+        assert_eq!(pairs, [(3, 2), (1, 0)]);
     }
 }

@@ -11,6 +11,7 @@ use crate::renders::RenderFailureCode;
 use cad_preview::tightening::{self, Options, Strategy};
 
 mod access;
+mod deformable;
 mod graph;
 mod motion;
 mod route_draft;
@@ -24,6 +25,9 @@ pub(super) fn schema(name: &str) -> Value {
     }
     if name == "cad_assembly_sequence" {
         return sequence::schema();
+    }
+    if name == "cad_deformable" {
+        return deformable::schema();
     }
     if name == "cad_route_draft" {
         return route_draft::schema();
@@ -1070,6 +1074,12 @@ pub(super) async fn execute(
         return tokio::task::spawn_blocking(move || route_draft::execute(&app, &scope, args))
             .await
             .map_err(|_| ApiError::internal("工序草稿生成中断"))?;
+    }
+    if name == "cad_deformable" {
+        let (app, scope) = (state.clone(), ctx.clone());
+        return tokio::task::spawn_blocking(move || deformable::execute(&app, &scope, args))
+            .await
+            .map_err(|_| ApiError::internal("可变形件确认中断"))?;
     }
     if matches!(
         name,
