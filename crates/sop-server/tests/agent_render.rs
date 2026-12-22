@@ -916,6 +916,7 @@ fn solidcraft_stdio_peer() -> Result {
                     }
                     Some("view.pick")
                         if trace_path.with_extension("parts").exists()
+                            && !trace_path.with_extension("sequence").exists()
                             && params["rays"][0]["dir"][2] == 0. =>
                     {
                         let rays = params["rays"].as_array().ok_or("rays")?;
@@ -930,14 +931,46 @@ fn solidcraft_stdio_peer() -> Result {
                         assert_eq!(params["all"], true);
                         let mut hits = Vec::new();
                         for r in params["rays"].as_array().ok_or("rays")? {
-                            let [x, y, _]: [f64; 3] = serde_json::from_value(r["origin"].clone())?;
-                            let up = r["dir"][2].as_f64().ok_or("axis")? > 0.;
+                            let origin: [f64; 3] = serde_json::from_value(r["origin"].clone())?;
+                            let dir: [f64; 3] = serde_json::from_value(r["dir"].clone())?;
+                            let [x, y, _] = origin;
+                            let up = dir.iter().sum::<f64>() > 0.;
+                            if dir[2] == 0. {
+                                // 侧向：两板各在自己的高度上，互不遮挡；否则下板前后包住上板。
+                                let open = trace_path.with_extension("sideways").exists();
+                                let upper = origin[2] > 3.5;
+                                let along: f64 = (0..3).map(|i| origin[i] * dir[i]).sum();
+                                let found = [(3, 1.), (2, 2.)]
+                                    .iter()
+                                    .filter(|(id, _)| !open || (*id == 3) == upper)
+                                    .map(|(id, half)| {
+                                        let point =
+                                            [0, 1, 2].map(|i| origin[i] - (along + half) * dir[i]);
+                                        json!({"occurrence":[id],"point":point})
+                                    })
+                                    .collect::<Vec<_>>();
+                                hits.push(json!(found));
+                                continue;
+                            }
                             // 下板 2、上板 3，螺钉 7 压在上板上。整机取线各只碰到一块板，
                             // 对两件补线时才同时命中。
                             let pair = params["bodies"].is_array();
-                            let found = [(2, 0., 3.), (3, 4., 7.), (7, 7., 11.)]
+                            // 首条补线两侧各 0.06 mm 内下板包住上板，再往外只有加高的下板。
+                            let contact = trace_path.with_extension("contact");
+                            let (mut top, mut upper) = (3., true);
+                            if pair && contact.exists() {
+                                if fs::read(&contact)?.is_empty() {
+                                    fs::write(&contact, x.to_string())?;
+                                }
+                                let center: f64 = fs::read_to_string(&contact)?.parse()?;
+                                if x > center - 0.06 {
+                                    top = 9.;
+                                    upper = x < center + 0.06;
+                                }
+                            }
+                            let found = [(2, 0., top), (3, 4., 7.), (7, 7., 11.)]
                                 .into_iter()
-                                .filter(|(id, ..)| if pair { *id != 7 } else { (*id == 2) == (x < 26.) })
+                                .filter(|(id, ..)| if pair { *id == 2 || *id == 3 && upper } else { (*id == 2) == (x < 26.) })
                                 .map(|(id, lo, hi)| json!({"occurrence":[id],"point":[x,y,if up {lo} else {hi}]}))
                                 .collect::<Vec<_>>();
                             hits.push(json!(found));
@@ -2452,6 +2485,95 @@ async fn assembly_sequence_scans_once_and_exports_the_solved_order() -> Result {
     studio
         .tool("cad_route_draft", json!({"graphId":fresh["graphId"]}), true)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn assembly_sequence_crosses_a_narrow_contact_and_lists_it_for_review() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.parts", "rpc.graph", "rpc.clear"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let graph = studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), true)
+        .await?;
+    for flag in ["rpc.sequence", "rpc.contact"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let order = studio
+        .tool(
+            "cad_assembly_sequence",
+            json!({"graphId":graph["graphId"]}),
+            true,
+        )
+        .await?;
+    let summary = &order["summary"];
+    assert_eq!(summary["lockedParts"], 0, "{summary}");
+    assert_eq!(summary["stepsOverContacts"], 1, "{summary}");
+    // 侧向也被挡住，查满三条轴后才越过窄接触。
+    assert_eq!(summary["axes"].as_array().map(Vec::len), Some(3));
+    let rows = order["items"].as_array().ok_or("items")?;
+    let placed = rows
+        .iter()
+        .find(|r| r["action"] == "place")
+        .ok_or("place")?;
+    assert_eq!(placed["narrowContacts"].as_array().map(Vec::len), Some(1));
+    let contact = rows
+        .iter()
+        .find(|r| r["kind"] == "sequenceContact")
+        .ok_or("contact")?;
+    // 上板向上退出时被下板的窄带挡住。
+    assert_eq!([&contact["a"], &contact["b"]], ["3", "2"]);
+    assert_eq!(contact["exitDirection"], json!([0., 0., 1.]));
+    let width = contact["widthMm"].as_f64().ok_or("width")?;
+    assert!((0.12..=0.2).contains(&width), "{contact}");
+    let draft = studio
+        .tool(
+            "cad_route_draft",
+            json!({"graphId":graph["graphId"],"sequenceId":order["sequenceId"],"export":true}),
+            true,
+        )
+        .await?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let (_, bytes) =
+        store.artifact_bytes(PROJECT, draft["workbook"]["sha256"].as_str().ok_or("xlsx")?)?;
+    let book = sop_audit::Workbook::open_reference(&bytes)?;
+    let sheet = book.table("重叠与窄接触")?;
+    assert!(sheet.cells.values().any(|s| s == "窄接触"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn assembly_sequence_prefers_an_open_added_axis_to_a_narrow_contact() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.parts", "rpc.graph", "rpc.clear"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let graph = studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), true)
+        .await?;
+    for flag in ["rpc.sequence", "rpc.contact", "rpc.sideways"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let order = studio
+        .tool(
+            "cad_assembly_sequence",
+            json!({"graphId":graph["graphId"]}),
+            true,
+        )
+        .await?;
+    let summary = &order["summary"];
+    assert_eq!(summary["addedAxes"], 1, "{summary}");
+    assert_eq!(summary["stepsOverContacts"], 0, "{summary}");
+    assert_eq!(summary["lockedParts"], 0, "{summary}");
+    let rows = order["items"].as_array().ok_or("items")?;
+    let placed = rows
+        .iter()
+        .find(|r| r["action"] == "place")
+        .ok_or("place")?;
+    // 沿补查的侧向装入，不越过竖直方向的窄接触。
+    assert_eq!(placed["insertionDirection"][2], 0.);
+    assert!(placed["narrowContacts"].is_null());
     Ok(())
 }
 

@@ -14,6 +14,8 @@ pub(super) struct Problem {
     pub size: Vec<f64>,
     /// `blockers[方向][移动件]`；方向 `d` 与 `d ^ 1` 相反。
     pub blockers: Vec<Vec<BTreeSet<usize>>>,
+    /// `blockers` 中只有窄接触的部分。其他办法都拆不开时才越过。
+    pub contacts: Vec<Vec<BTreeSet<usize>>>,
     /// `observed[方向][零件]` 为假时没有检查线命中该零件，不能据此判定可移出。
     pub observed: Vec<Vec<bool>>,
     pub joints: Vec<Joint>,
@@ -53,6 +55,8 @@ pub(super) struct Step {
     pub later: BTreeSet<usize>,
     /// 此时已在位、仍遮住该紧固件的零件。
     pub hidden: BTreeSet<usize>,
+    /// 装入时要越过的窄接触件，此时已在位。
+    pub crossed: BTreeSet<usize>,
 }
 
 pub(super) fn solve(p: Problem) -> Vec<Step> {
@@ -91,6 +95,7 @@ pub(super) fn solve(p: Problem) -> Vec<Step> {
                 inner: None,
                 later: BTreeSet::new(),
                 hidden,
+                crossed: BTreeSet::new(),
             }),
     );
     steps
@@ -111,6 +116,7 @@ fn peel(
         inner,
         later,
         hidden: BTreeSet::new(),
+        crossed: BTreeSet::new(),
     };
     // 已移出的遮挡件在装配时排在后面，仍在位的已经先装好。
     let fasten = |action, j: usize, left: &BTreeSet<usize>| {
@@ -122,11 +128,13 @@ fn peel(
             inner: None,
             later,
             hidden,
+            crossed: BTreeSet::new(),
         }
     };
     let mut removed = Vec::new();
     while left.len() > 1 {
-        let Some((parts, exit, free)) = candidate(p, &left, &joints) else {
+        let found = candidate(p, &left, &joints, false);
+        let Some((parts, exit, free)) = found.or_else(|| candidate(p, &left, &joints, true)) else {
             break;
         };
         let mut before = Vec::new();
@@ -151,12 +159,12 @@ fn peel(
             joints.remove(&j);
             removed.push(fasten(Action::Tighten(j), j, &left));
         }
-        let later = parts
+        // 仍在位的阻挡只剩窄接触，已移出的排在后面。
+        let (crossed, later) = parts
             .iter()
             .flat_map(|&a| p.blockers[exit][a].intersection(&whole))
             .filter(|b| !parts.contains(b))
-            .copied()
-            .collect();
+            .partition(|b| left.contains(b));
         let nested = (parts.len() > 1).then(|| {
             let own: BTreeSet<_> = joints
                 .iter()
@@ -170,15 +178,15 @@ fn peel(
             nested
         });
         left.retain(|n| !parts.contains(n));
-        removed.push(step(
-            Action::Place {
-                parts: parts.into_iter().collect(),
-                exit,
-                free,
-            },
-            nested,
-            later,
-        ));
+        let action = Action::Place {
+            parts: parts.into_iter().collect(),
+            exit,
+            free,
+        };
+        removed.push(Step {
+            crossed,
+            ..step(action, nested, later)
+        });
         for j in after {
             joints.remove(&j);
             removed.push(fasten(Action::Prefit(j), j, &left));
@@ -197,10 +205,12 @@ fn peel(
 }
 
 /// 选总尺寸最小的可移出集，让大件留作基准。整个剩余集一起平移不算拆解。
+/// `cross` 为真时窄接触不算阻挡。
 fn candidate(
     p: &Problem,
     left: &BTreeSet<usize>,
     joints: &BTreeSet<usize>,
+    cross: bool,
 ) -> Option<(BTreeSet<usize>, usize, usize)> {
     let mut tied = BTreeMap::<usize, BTreeSet<usize>>::new();
     for &j in joints {
@@ -219,6 +229,7 @@ fn candidate(
         let edges = |a: usize| {
             p.blockers[d][a]
                 .intersection(left)
+                .filter(move |b| !(cross && p.contacts[d][a].contains(b)))
                 .chain(tied.get(&a).into_iter().flatten())
                 .chain(p.fastened[d][a].intersection(joints).flat_map(move |&j| {
                     // 遮挡件在位时紧固件拆不下来，移动件只能随其宿主一起移出；
@@ -248,7 +259,14 @@ fn candidate(
         })
         .and_then(|(set, dirs)| {
             let unplaced = |d: usize| set.iter().map(|&n| p.unplaced[d][n]).sum::<usize>();
-            let exit = dirs.iter().copied().min_by_key(|&d| unplaced(d))?;
+            let crossed = |d: usize| {
+                let blocking = set
+                    .iter()
+                    .flat_map(|&n| p.blockers[d][n].intersection(left));
+                blocking.filter(|b| !set.contains(b)).count()
+            };
+            let cost = |&d: &usize| (crossed(d), unplaced(d));
+            let exit = dirs.iter().copied().min_by_key(cost)?;
             Some((set, exit, dirs.len()))
         })
 }
@@ -306,6 +324,7 @@ mod tests {
         Problem {
             size: (0..n).map(|i| (n - i) as f64).collect(),
             blockers,
+            contacts: vec![vec![BTreeSet::new(); n]; 2],
             observed: vec![vec![true; n]; 2],
             joints,
             fastened: vec![vec![BTreeSet::new(); n]; 2],
@@ -442,6 +461,29 @@ mod tests {
         assert_eq!(steps[0].action, Action::Locked(vec![0, 1]));
         assert_eq!(steps[1].hidden, BTreeSet::from([1]));
         assert!(steps[1].later.is_empty());
+    }
+
+    #[test]
+    fn narrow_contact_is_crossed_only_when_nothing_else_comes_apart() {
+        // 1 与 0 两侧互相阻挡，其中向上退出时只有窄接触；2 不受影响。
+        let mut p = problem(3, &[(0, 1), (1, 0), (0, 2)], vec![]);
+        p.contacts[0][1].insert(0);
+        p.contacts[1][0].insert(1);
+        let steps = solve(p);
+        assert_eq!(placed(&steps), [vec![0], vec![1], vec![2]]);
+        assert!(matches!(steps[1].action, Action::Place { exit: 0, .. }));
+        assert_eq!(steps[1].crossed, BTreeSet::from([0]));
+        // 0 已先就位，不能再写成后装件。
+        assert!(steps[1].later.is_empty());
+        assert!(steps[2].crossed.is_empty());
+
+        // 另一方向没有阻挡时不越过窄接触。
+        let mut p = problem(2, &[(1, 0)], vec![]);
+        p.contacts[0][1].insert(0);
+        p.contacts[1][0].insert(1);
+        let steps = solve(p);
+        assert!(matches!(steps[1].action, Action::Place { exit: 1, .. }));
+        assert!(steps[1].crossed.is_empty());
     }
 
     #[test]

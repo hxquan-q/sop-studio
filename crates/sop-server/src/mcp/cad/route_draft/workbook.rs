@@ -353,6 +353,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "杆头通道",
         "须先于这些后装件",
         "已在位的遮挡件",
+        "装入时越过的窄接触件",
         "整体装入的子装配编号",
         "已登记工序 ID",
         "登记顺序不符处数",
@@ -366,10 +367,13 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "各退出方向的判定、命中检查线与阻挡"
     ])];
     let mut overlaps = vec![json!([
+        "类型",
         "实例一",
         "实例二",
         "名称",
         "沿检查线重叠 mm",
+        "实例一被挡的退出方向",
+        "阻挡带宽度上限 mm",
         "复核要求"
     ])];
     for r in &d.rows {
@@ -672,6 +676,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                     label(&r["access"]),
                     joined(&r["mustPrecede"]),
                     joined(&r["coveredBy"]),
+                    joined(&r["narrowContacts"]),
                     r["subassembly"],
                     operations,
                     r["routeIssueCount"],
@@ -712,11 +717,24 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                 ]));
             }
             Some("sequenceOverlap") => overlaps.push(json!([
+                "浅重叠",
                 r["a"],
                 r["b"],
                 joined(&r["names"]),
                 r["depthMm"],
+                null,
+                null,
                 "核对压缩量、配合要求或简化建模"
+            ])),
+            Some("sequenceContact") => overlaps.push(json!([
+                "窄接触",
+                r["a"],
+                r["b"],
+                joined(&r["names"]),
+                null,
+                joined(&r["exitDirection"]),
+                r["widthMm"],
+                "核对过盈配合、边缘间隙或简化建模"
             ])),
             Some("partAction") => actions.push(json!([
                 r["interfaceId"],
@@ -780,6 +798,11 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
             "所查方向拆不开的零件",
             order["lockedParts"],
             "须人工确定斜向、转动、柔性装入或核对建模"
+        ]));
+        summary.push(json!([
+            "越过窄接触才能装入的步骤",
+            order["stepsOverContacts"],
+            "核对过盈配合或边缘间隙，见「重叠与窄接触」表"
         ]));
         summary.push(json!([
             "各方向都未取到检查线的零件",
@@ -853,7 +876,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         grids.extend([("整机装配顺序", sequence), ("批量装入路径", exits)]);
     }
     if overlaps.len() > 1 {
-        grids.push(("原位浅重叠", overlaps));
+        grids.push(("重叠与窄接触", overlaps));
     }
     let sheets = grids
         .into_iter()
