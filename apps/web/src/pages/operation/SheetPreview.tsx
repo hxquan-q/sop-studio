@@ -6,12 +6,14 @@ import type { MaterialAttr } from "../../model/MaterialAttr";
 import type { Page } from "../../model/Page";
 import type { TextSection } from "../../model/TextSection";
 import { cn } from "@/lib/utils";
+import { figureBounds } from "../../lib/emu";
 import { refHits } from "../../lib/fieldRef";
 import {
   documentFieldLabels,
   formatQuantity,
   headerFieldLabels,
   materialAttrLabels,
+  panelPosition,
   roleLabel,
   signRoleLabels,
   textSectionLabels,
@@ -23,18 +25,18 @@ import { protectionNeedsDecision } from "./protection";
 
 const headerFields: HeaderField[] = ["product", "operationCode", "operationName", "hsf", "esd", "keyStation"];
 
-const blockTitle = "border-b border-input bg-muted/60 px-2 py-1 text-xs font-semibold";
+const blockTitle = "border-b border-border/80 bg-muted/50 px-2 py-1 text-[11px] font-semibold tracking-wide text-foreground/85";
 const blank = "px-2 py-2.5 text-muted-foreground";
-const table = "w-full border-collapse [&_td+td]:border-l [&_td+td]:border-input [&_th+th]:border-l [&_th+th]:border-input [&_tr:last-child>td]:border-b-0";
-const th = "border-b bg-muted/50 px-1.5 py-[3px] text-left text-xs font-medium text-muted-foreground";
-const td = "border-b p-0 align-top";
+const table = "w-full border-collapse [&_td+td]:border-l [&_td+td]:border-border/80 [&_th+th]:border-l [&_th+th]:border-border/80 [&_tr:last-child>td]:border-b-0";
+const th = "border-b border-border/80 bg-muted/50 px-1.5 py-[3px] text-left text-xs font-medium text-muted-foreground";
+const td = "border-b border-border/80 p-0 align-top";
 const seq = "w-10 py-1 text-center text-muted-foreground";
 const qty = "w-16 text-right";
 const pair = "flex h-full justify-between gap-3 px-1.5 py-1";
-const docCell = "grid content-between rounded-none border-r border-input border-b";
+const docCell = "grid content-between rounded-none border-r border-border/80 border-b";
 const docTerm = "bg-muted/50 px-1.5 py-0.5 text-muted-foreground";
 const docValue = "px-1.5 py-[3px] wrap-anywhere";
-const historyRow = "grid grid-cols-[3.5rem_minmax(0,1fr)_auto] gap-2 border-b border-input px-1.5 py-[3px]";
+const historyRow = "grid grid-cols-[3.5rem_minmax(0,1fr)_auto] gap-2 border-b border-border/80 px-1.5 py-[3px]";
 
 function headerValue(page: Page, field: HeaderField, isIngested: boolean): string {
   if (isIngested && (field === "hsf" || field === "esd") && protectionNeedsDecision(page, field)) return "待确认";
@@ -89,7 +91,8 @@ function MaterialTable({ page }: { page: Page }) {
             const row = { kind: "material" as const, partNo: line.partNo, attr: "partNo" as const };
             const rowTone = selected && refHits(selected, row)
               ? "bg-primary-soft/60"
-              : flagged.some((ref) => refHits(row, ref)) ? "bg-destructive-soft/60" : undefined;
+              : flagged.some((ref) => refHits(row, ref)) ? "bg-destructive-soft/60"
+                : "odd:bg-muted/15 hover:bg-muted/30";
             const role = roleLabel(line.role);
             const cell = (attr: MaterialAttr) => {
               switch (attr) {
@@ -201,6 +204,18 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
   const { select, drafts, compare } = usePreview();
   const sheetId = useId();
   const panelChanges = compare ? drafts.filter((entry) => entry.target.kind === "panel") : [];
+  const figures = new Map<number, { panels: Page["panels"]; callouts: Page["callouts"]; changes: typeof panelChanges }>();
+  const figureNumber = (id: string) => panelPosition(page.id, id)?.figurePage ?? 1;
+  function figurePage(number: number) {
+    const figuresHere = figures.get(number) ?? { panels: [], callouts: [], changes: [] };
+    figures.set(number, figuresHere);
+    return figuresHere;
+  }
+  figurePage(1);
+  for (const panel of page.panels) figurePage(figureNumber(panel.id)).panels.push(panel);
+  for (const callout of page.callouts) figurePage(figureNumber(callout.panelId)).callouts.push(callout);
+  for (const change of panelChanges) if (change.target.kind === "panel") figurePage(figureNumber(change.target.id)).changes.push(change);
+  const bounds = figureBounds(page.panels, page.callouts);
   const sectionProps = (kind: keyof typeof sheetSections) => ({
     id: `${sheetId}-${kind}`, "aria-label": sheetSections[kind], tabIndex: -1,
   });
@@ -213,7 +228,7 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
     <article aria-label={`作业指导书 · ${page.sheetName}`} data-canvas-focus={`page:${page.id}`} tabIndex={-1}
       className="@container/sheet mx-auto min-w-0 max-w-[1180px] rounded-[3px] border border-border bg-card text-[13px] leading-normal shadow-[0_1px_2px_rgb(9_9_11/0.05),0_10px_28px_-16px_rgb(9_9_11/0.16)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
       onClick={() => select(null)}>
-      <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-input px-3 py-2">
+      <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-border/80 px-3 py-2">
         <h2 className="text-base font-semibold">作业指导书</h2>
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
           {page.document.number && <code className="wrap-anywhere">{page.document.number}</code>}
@@ -221,12 +236,12 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
           <SheetIndex prefix={sheetId} />
         </div>
       </header>
-      <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)] border-b border-input @max-[640px]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)]">
+      <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)] border-b border-border/80 @max-[640px]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)]">
         {headerFields.map((field) => {
           const flag = field === "hsf" || field === "esd" || field === "keyStation";
           return (
-            <Pick key={field} target={{ kind: "header", field }} className="grid border-r border-input last:border-r-0">
-              <span className={cn("border-b border-input bg-muted/50 px-2 py-[3px] text-xs text-muted-foreground", flag && "text-center")}>
+            <Pick key={field} target={{ kind: "header", field }} className="grid border-r border-border/80 last:border-r-0">
+              <span className={cn("border-b border-border/80 bg-muted/50 px-2 py-[3px] text-xs text-muted-foreground", flag && "text-center")}>
                 {headerFieldLabels[field]}
               </span>
               <span className={cn("px-2 py-1.5 font-semibold wrap-anywhere", flag && "text-center whitespace-nowrap")}>
@@ -237,29 +252,42 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
         })}
       </div>
 
-      <section {...sectionProps("figure")} className="grid min-w-0 gap-2 border-b border-input p-3">
-        <FigureArea panels={page.panels} callouts={page.callouts} assetUrl={assetUrl} />
-        {panelChanges.map((change) => change.target.kind === "panel" && <div key={change.target.id} className="grid gap-2 border-t pt-2">
-          <span className="text-xs font-medium wrap-anywhere">配图对比 · {change.target.id}</span>
-          <PanelComparison before={change.before} after={change.after} assetUrl={assetUrl} large />
-        </div>)}
+      <section {...sectionProps("figure")} className="grid min-w-0 gap-2 border-b border-border/80 p-3">
+        {[...figures].sort(([a], [b]) => a - b).map(([number, { panels, callouts, changes }]) => (
+          <div key={number} role={figures.size > 1 ? "group" : undefined} aria-label={figures.size > 1 ? `图纸页 ${number}` : undefined}
+            className="grid min-w-0 gap-2 [&+&]:border-t [&+&]:border-border/70 [&+&]:pt-2.5">
+            {figures.size > 1 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold text-foreground/90">图纸页 {number}</h3>
+                <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground tabular-nums">
+                  {panels.length} 图{callouts.length > 0 ? ` · ${callouts.length} 标注` : ""}
+                </span>
+              </div>
+            )}
+            <FigureArea panels={panels} callouts={callouts} assetUrl={assetUrl} bounds={panels.length || callouts.length ? bounds : null} />
+            {changes.map((change) => change.target.kind === "panel" && <div key={change.target.id} className="grid gap-2 border-t pt-2">
+              <span className="text-xs font-medium wrap-anywhere">配图对比 · {change.target.id}</span>
+              <PanelComparison before={change.before} after={change.after} assetUrl={assetUrl} large />
+            </div>)}
+          </div>
+        ))}
       </section>
 
-      <section {...sectionProps("materials")} className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] border-b border-input [&>*+*]:border-l [&>*+*]:border-input @max-[640px]/sheet:grid-cols-1 @max-[640px]/sheet:[&>*+*]:border-l-0 @max-[640px]/sheet:[&>*+*]:border-t">
+      <section {...sectionProps("materials")} className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] border-b border-border/80 [&>*+*]:border-l [&>*+*]:border-border/80 @max-[640px]/sheet:grid-cols-1 @max-[640px]/sheet:[&>*+*]:border-l-0 @max-[640px]/sheet:[&>*+*]:border-t">
         <MaterialTable page={page} />
-        <div className="[&>*+*]:border-t [&>*+*]:border-input">
+        <div className="[&>*+*]:border-t [&>*+*]:border-border/80">
           <ParameterTable page={page} />
           <ToolTable page={page} />
         </div>
       </section>
 
-      <section {...sectionProps("steps")} className="grid grid-cols-1 border-b border-input [&>*+*]:border-t [&>*+*]:border-input @min-[38rem]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)] @min-[38rem]/sheet:[&>*+*]:border-t-0 @min-[38rem]/sheet:[&>*+*]:border-l">
+      <section {...sectionProps("steps")} className="grid grid-cols-1 border-b border-border/80 [&>*+*]:border-t [&>*+*]:border-border/80 @min-[38rem]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)] @min-[38rem]/sheet:[&>*+*]:border-t-0 @min-[38rem]/sheet:[&>*+*]:border-l">
         <TextBlock section="steps" items={page.steps} />
-        <div className="[&>*+*]:border-t [&>*+*]:border-input">
+        <div className="[&>*+*]:border-t [&>*+*]:border-border/80">
           <TextBlock section="mutualCheck" items={page.mutualCheck} />
           <TextBlock section="selfCheck" items={page.selfCheck} />
         </div>
-        <div className="[&>*+*]:border-t [&>*+*]:border-input">
+        <div className="[&>*+*]:border-t [&>*+*]:border-border/80">
           <TextBlock section="notes" items={page.notes} />
           <TextBlock section="technicalRequirements" items={page.technicalRequirements} />
           <div>
@@ -273,7 +301,7 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
         </div>
       </section>
 
-      <footer {...sectionProps("record")} className="grid grid-cols-1 text-xs [&>*+*]:border-t [&>*+*]:border-input @min-[32rem]/sheet:grid-cols-2 @min-[32rem]/sheet:[&>*+*]:border-l @min-[32rem]/sheet:[&>*+*]:border-t-0">
+      <footer {...sectionProps("record")} className="grid grid-cols-1 text-xs [&>*+*]:border-t [&>*+*]:border-border/80 @min-[32rem]/sheet:grid-cols-2 @min-[32rem]/sheet:[&>*+*]:border-l @min-[32rem]/sheet:[&>*+*]:border-t-0">
         <dl className="grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] content-start">
           <Pick target={{ kind: "document", field: "number" }} className={docCell}>
             <dt className={docTerm}>{documentFieldLabels.number}</dt>

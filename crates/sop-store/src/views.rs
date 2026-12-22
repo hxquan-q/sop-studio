@@ -434,9 +434,12 @@ impl Store {
     }
 }
 
-/// 两张图在同一图位且有面积重叠：同一图位的整图是 `Panel_{页}_{图位}`，分格在其后接
-/// `_{格}of{格数}`。只是边挨着不算重叠。
+/// 只撤下同一物理图页、同一图位内被覆盖的图；`pN` 与图位一起匹配，分格后缀不参与。
 fn covers(page_id: &str, a: &Panel, b: &Panel) -> bool {
+    if sop_model::panel_figure_page(page_id, &a.id) != sop_model::panel_figure_page(page_id, &b.id)
+    {
+        return false;
+    }
     let prefix = format!("{PANEL_PREFIX}{page_id}_");
     let slot = |panel: &Panel| {
         let place = panel.id.strip_prefix(&prefix)?;

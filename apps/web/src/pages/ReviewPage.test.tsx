@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Page } from "../model/Page";
 import type { ReviewState } from "../model/ReviewState";
@@ -136,4 +136,101 @@ it("历史字段差异保留两个完整连续值和准确工作表，而不是�
   expect(screen.getByText(after)).toHaveTextContent(after);
   expect(screen.getByRole("link", { name: "合成续页" })).toHaveAttribute("href", "#/operation/op-a/page-next");
   expect(screen.queryByRole("button", { name: /^签署/ })).not.toBeInTheDocument();
+});
+
+function stubClipboard(writeText: (text: string) => Promise<void>) {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  return () => {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  };
+}
+
+it("一键复制当前修订的完整 SHA-256 摘要", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const restore = stubClipboard(writeText);
+  try {
+    render(<ReviewPage {...props} revision={2} />);
+    const button = screen.getByRole("button", { name: "复制 SHA-256" });
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toHaveAttribute("data-copied", "true"));
+    expect(writeText).toHaveBeenCalledWith("2".repeat(64));
+  } finally {
+    restore();
+  }
+});
+
+it("上一修订与下一修订直接跳转到相邻版本，两端禁用", () => {
+  const { rerender } = render(<ReviewPage {...props} revision={2} />);
+  expect(screen.getByRole("link", { name: "上一修订" })).toHaveAttribute("href", "#/review/1");
+  expect(screen.getByRole("button", { name: "下一修订" })).toBeDisabled();
+  rerender(<ReviewPage {...props} revision={1} />);
+  expect(screen.getByRole("button", { name: "上一修订" })).toBeDisabled();
+  expect(screen.getByRole("link", { name: "下一修订" })).toHaveAttribute("href", "#/review/2");
+});
+
+const triage: ReviewState = {
+  history: {
+    ...review.history,
+    diffs: [{ from: 1, to: 2, changes: [
+      { kind: "field", pageId: "page-main", field: { kind: "document", field: "number" },
+        before: "BEFORE_COVERED", after: "AFTER_COVERED", covered: true },
+      { kind: "field", pageId: "page-next", field: { kind: "text", section: "standard" },
+        before: "BEFORE_UNCOVERED", after: "AFTER_UNCOVERED", covered: false },
+      { kind: "fileOnly", pageId: "old-sheet", description: "文件级差异记录" },
+    ] }],
+    audits: [{ revision: 2, verdict: "needsReview", findings: [
+      { id: "blocking-1", severity: "blocking", pageId: "page-main", target: { kind: "text", section: "steps", index: 0 },
+        message: "缺少步骤依据", sources: [], expected: "应填写步骤", actual: "文件为空" },
+      { id: "review-1", severity: "review", pageId: "page-next", target: { kind: "text", section: "standard" },
+        message: "标准措辞待复核", sources: [] },
+      { id: "review-2", severity: "review", pageId: "page-main", target: { kind: "text", section: "notes", index: 0 },
+        message: "备注措辞待复核", sources: [] },
+      { id: "review-3", severity: "review", pageId: "page-next", target: { kind: "text", section: "selfCheck", index: 0 },
+        message: "自检表述待复核", sources: [] },
+    ] }],
+  },
+  gates: [{ revision: 1, gate: "ready", unchecked: [] }, { revision: 2, gate: "blocked", unchecked: [] }],
+};
+
+it("独立复审可按阻断与待核筛选，并按页或说明查找与清除", () => {
+  render(<ReviewPage {...props} review={triage} pages={worksheets} revision={2} />);
+  const audit = within(screen.getByRole("region", { name: "独立复审" }));
+  const filters = within(audit.getByRole("group", { name: "筛选复审发现" }));
+  fireEvent.click(filters.getByRole("button", { name: "阻断 1" }));
+  expect(filters.getByRole("button", { name: "阻断 1" })).toHaveAttribute("aria-pressed", "true");
+  expect(audit.getByText("缺少步骤依据")).toBeVisible();
+  expect(audit.queryByText("标准措辞待复核")).not.toBeInTheDocument();
+  fireEvent.click(filters.getByRole("button", { name: "待核 3" }));
+  expect(audit.queryByText("缺少步骤依据")).not.toBeInTheDocument();
+  expect(audit.getByText("标准措辞待复核")).toBeVisible();
+  expect(audit.getByText("自检表述待复核")).toBeVisible();
+  fireEvent.click(filters.getByRole("button", { name: "全部 4" }));
+  expect(audit.getByText("缺少步骤依据")).toBeVisible();
+  fireEvent.change(audit.getByRole("textbox", { name: "筛选发现" }), { target: { value: "续页" } });
+  expect(audit.getByText("标准措辞待复核")).toBeVisible();
+  expect(audit.queryByText("缺少步骤依据")).not.toBeInTheDocument();
+  fireEvent.change(audit.getByRole("textbox", { name: "筛选发现" }), { target: { value: "不存在的说明" } });
+  expect(audit.getByText("无匹配发现")).toBeVisible();
+  fireEvent.click(audit.getByRole("button", { name: "清除筛选" }));
+  expect(audit.getByText("缺少步骤依据")).toBeVisible();
+});
+
+it("文件差异可仅看未覆盖项，筛选不改写也不截断完整前后值", () => {
+  render(<ReviewPage {...props} review={triage} pages={worksheets} revision={2} />);
+  const evidence = within(screen.getByRole("group", { name: "当前修订的文件证据" }));
+  expect(evidence.getByText("BEFORE_COVERED")).toBeVisible();
+  expect(evidence.getByText("BEFORE_UNCOVERED")).toBeVisible();
+  expect(evidence.getByText("AFTER_UNCOVERED")).toBeVisible();
+  expect(evidence.getByText("文件级差异记录")).toBeVisible();
+  fireEvent.click(evidence.getByRole("button", { name: "仅看未覆盖 2" }));
+  expect(evidence.getByRole("button", { name: "仅看未覆盖 2" })).toHaveAttribute("aria-pressed", "true");
+  expect(evidence.queryByText("BEFORE_COVERED")).not.toBeInTheDocument();
+  expect(evidence.queryByText("AFTER_COVERED")).not.toBeInTheDocument();
+  expect(evidence.getByText("BEFORE_UNCOVERED")).toBeVisible();
+  expect(evidence.getByText("AFTER_UNCOVERED")).toBeVisible();
+  expect(evidence.getByText("文件级差异记录")).toBeVisible();
+  fireEvent.click(evidence.getByRole("button", { name: "全部 3" }));
+  expect(evidence.getByText("BEFORE_COVERED")).toBeVisible();
 });

@@ -170,8 +170,10 @@ mod tests {
                 hidden: false,
                 path: "xl/worksheets/s.xml".into(),
                 print_area: None,
+                print_area_declared: false,
             }],
             shared: Vec::new(),
+            styles: Vec::new(),
         }
     }
 

@@ -1,5 +1,6 @@
 import { ZoomIn, ZoomOut } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
 import type { SheetPreview } from "../../model/SheetPreview";
 import { IconAction } from "./IconAction";
 import {
@@ -23,7 +24,7 @@ export type Mark = { range: string; tone: MarkTone };
 
 const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-const CELL = "absolute overflow-hidden border-r border-b px-0.5 py-px break-all whitespace-pre-wrap"
+const CELL = "absolute overflow-hidden border-r border-b border-border/75 px-0.5 py-px break-all whitespace-pre-wrap"
   + " group-data-[mode=range]/sheet:cursor-cell group-data-[mode=cell]/sheet:cursor-pointer group-data-[mode=cell]/sheet:hover:bg-primary-soft";
 const SHAPE = "absolute overflow-hidden border border-muted-foreground bg-transparent p-0 text-left text-inherit"
   + " data-[kind=group]:border-dashed data-[kind=picture]:border-transparent data-[kind=picture]:bg-primary/12"
@@ -42,7 +43,7 @@ function cellOf(target: EventTarget): string | undefined {
   return target instanceof Element ? target.closest<HTMLElement>("[data-cell]")?.dataset.cell : undefined;
 }
 
-export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal, toolbar, onCell, onRange, onShape }: {
+export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal, toolbar, status, onCell, onRange, onShape }: {
   preview: SheetPreview;
   mode: PickMode;
   marks: readonly Mark[];
@@ -52,6 +53,8 @@ export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal
   /** 要滚到可见处的区域；换一个对象就再滚一次。 */
   reveal?: { range: string };
   toolbar?: ReactNode;
+  /** 当前指认提示或取消动作。 */
+  status?: ReactNode;
   /** 点在合并区里时给合并区左上格。 */
   onCell?: (cell: string) => void;
   /** 拖选的区域已扩到盖住相交的合并区。 */
@@ -59,6 +62,7 @@ export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal
   onShape?: (id: number) => void;
 }) {
   const [zoomAt, setZoomAt] = useState(1);
+  const [hoveredCell, setHoveredCell] = useState<string>();
   const zoom = ZOOMS[zoomAt] ?? 1;
   const index = useMemo(() => indexSheet(preview), [preview]);
   const layout = useMemo(() => index.area && sheetLayout(index.area, preview.grid, zoom), [index, preview.grid, zoom]);
@@ -139,8 +143,9 @@ export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal
   }
 
   function over(event: MouseEvent) {
+    const cell = cellOf(event.target);
+    setHoveredCell(cell);
     const from = dragFrom.current;
-    const cell = from && cellOf(event.target);
     if (from && cell) drag(from, cell);
   }
 
@@ -151,16 +156,27 @@ export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal
   }
 
   const shown = dragging ? [...marks, { range: dragging, tone: "selection" as const }] : marks;
+  const activeAddress = dragging ?? hoveredCell;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-2 border-b bg-card px-3 py-1.5">
+      <div className="flex flex-wrap items-center gap-2 border-b bg-card px-3 py-1.5">
         {toolbar}
-        <span className="ml-auto inline-flex items-center gap-0.5 text-xs text-muted-foreground">
+        {status}
+        <span className="ml-auto inline-flex items-center gap-1 text-xs text-muted-foreground">
+          {activeAddress && (
+            <code aria-label="指针位置" className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground tabular-nums">
+              {activeAddress}
+            </code>
+          )}
           <IconAction label="缩小" disabled={zoomAt === 0} onClick={() => setZoomAt(zoomAt - 1)}>
             <ZoomOut className="size-3.5" />
           </IconAction>
-          <output className="min-w-10 text-center" aria-label="缩放">{Math.round(zoom * 100)}%</output>
+          <Button type="button" variant="ghost" size="xs" aria-label="重置缩放"
+            className="min-w-10 px-1.5 font-mono text-[11px] text-muted-foreground tabular-nums"
+            onClick={() => setZoomAt(2)}>
+            <output aria-label="缩放">{Math.round(zoom * 100)}%</output>
+          </Button>
           <IconAction label="放大" disabled={zoomAt === ZOOMS.length - 1} onClick={() => setZoomAt(zoomAt + 1)}>
             <ZoomIn className="size-3.5" />
           </IconAction>
@@ -168,10 +184,10 @@ export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal
       </div>
       <div className="min-h-0 flex-1 overflow-auto" ref={scroller}>
         {layout ? (
-          <div className="group/sheet relative m-4 bg-card leading-[1.2] text-foreground ring-1 ring-input select-none"
+          <div className="group/sheet relative m-4 bg-card leading-[1.2] text-foreground ring-1 ring-border select-none"
             role="group" aria-label={`工作表 ${preview.sheet}`} data-mode={mode}
             style={{ width: layout.xs.at(-1), height: layout.ys.at(-1), fontSize: 10 * zoom }}
-            onMouseDown={down} onMouseOver={over} onClick={click}>
+            onMouseDown={down} onMouseOver={over} onMouseLeave={() => setHoveredCell(undefined)} onClick={click}>
             {cells}
             {preview.shapes.map((shape) => {
               if (!shape.rect) return null;

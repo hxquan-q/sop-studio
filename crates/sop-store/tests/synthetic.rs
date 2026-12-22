@@ -894,6 +894,9 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
     use sop_model::ViewSource;
 
     let (_dir, mut store) = store()?;
+    let mut library = store.library()?;
+    library.layouts[0].map.panel_slots.push("E6:H8".into());
+    store.put_library(&library)?;
     let original = store.page(ID, "OP2")?;
     let mut view: View = serde_json::from_value(json!({
         "id": "Panel_OP2_1", "purpose": "localAssembly",
@@ -911,7 +914,13 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
     callout.id = "Callout_OP2_1_0".into();
     callout.text = "装入位置".into();
     let first_png = pixel(false);
-    let rect = original.panels[0].rect;
+    let rect = Rect {
+        x: 2_400_000,
+        ..original.panels[0].rect
+    };
+    let shift = rect.x - original.panels[0].rect.x;
+    callout.rect.x += shift;
+    callout.tip.x += shift;
     let first = store.attach_view(
         ID,
         "OP2",
@@ -2238,6 +2247,85 @@ fn check_reports_bom_findings_until_the_engineer_settles_them() -> TestResult {
 
     ask_and_answer(&mut store, "q2", AnswerChoice::Choice { index: 0 })?;
     assert!(!bom_open(&store)?);
+    Ok(())
+}
+
+#[test]
+fn garbled_draft_remains_editable_but_cannot_be_archived_or_returned() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let archived = store.generate(ID)?;
+    let original = store.revision_bytes(ID, archived.number)?.1;
+    let mut bad = recipe()?;
+    bad.callouts[0].text = "M4×12\u{fffd}\u{fffd}钉".into();
+    store.put_project(&project()?, &[bad.clone()])?;
+    let preview = store.page_worksheet(ID, &bad.id)?;
+    assert_eq!(
+        preview
+            .shapes
+            .iter()
+            .find(|shape| shape.name == "Callout_OP2_0")
+            .map(|shape| shape.text.as_str()),
+        Some("M4×12\u{fffd}\u{fffd}钉")
+    );
+    assert!(
+        store
+            .check_problems(ID, None)?
+            .problems
+            .iter()
+            .any(|p| p.contains("U+FFFD"))
+    );
+    assert!(matches!(
+        store.generate(ID),
+        Err(StoreError::Write(
+            sop_writer::WriteError::InvalidText { .. }
+        ))
+    ));
+    let layout = layout()?;
+    let returned = sop_writer::book::write_page_preview(
+        &template(&layout)?,
+        &layout,
+        BookSheetInput {
+            page: &bad,
+            hidden: false,
+        },
+        &DirMedia(store.project_dir(ID)?),
+        &Default::default(),
+    )?
+    .to_bytes()?;
+    assert!(matches!(
+        store.upload(ID, "返稿.xlsx", &returned),
+        Err(StoreError::Audit(
+            sop_audit::AuditError::ExcelReturnInvalidText { .. }
+        ))
+    ));
+    assert_eq!(store.revision_bytes(ID, archived.number)?.1, original);
+    assert!(store.revision_bytes(ID, archived.number + 1).is_err());
+
+    let mut removed = Package::from_bytes(&returned)?;
+    let sheet_path = "xl/worksheets/sheet1.xml";
+    let xml = removed.text(sheet_path)?;
+    let start = xml.find("<drawing ").ok_or("工作表缺绘图引用")?;
+    let end = start + xml[start..].find("/>").ok_or("绘图引用不完整")? + 2;
+    removed.set(
+        sheet_path,
+        format!("{}{}", &xml[..start], &xml[end..]).into_bytes(),
+    );
+    let without_drawing = removed.to_bytes()?;
+    let returned_without_drawing = store.upload(ID, "删除绘图后的返稿.xlsx", &without_drawing)?;
+    assert_eq!(returned_without_drawing.number, archived.number + 1);
+
+    bad.callouts[0].text = "M4×12螺钉".into();
+    let repaired = edited_file(&store, &bad)?;
+    let fixed = store.upload(ID, "修正的返稿.xlsx", &repaired)?;
+    assert_eq!(fixed.number, returned_without_drawing.number + 1);
+    let (_, bytes) = store.revision_bytes(ID, fixed.number)?;
+    let book = BookView::open(&bytes)?;
+    assert_eq!(
+        book.sheet("工序二")?
+            .shape("Callout_OP2_0")
+            .map(|shape| shape.text.as_str()),
+        Some("M4×12螺钉")
+    );
     Ok(())
 }
 

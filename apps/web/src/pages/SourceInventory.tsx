@@ -1,5 +1,6 @@
 import { Box, ChevronDown, File, FileSpreadsheet, ListOrdered, Search, Table2 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { cn } from "@/lib/utils";
 import { WorkbenchState, WorkbenchStatus } from "@/components/workbench";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Button } from "@/components/ui/button";
@@ -206,16 +207,42 @@ export function SourceInventory({ state, folder, locked, referenceDecision, feed
     focusFilter();
   }
 
+  const requiredEntries = requiredSources.map((group) => ({
+    group,
+    entry: sourceStatus(state, group.roles),
+  }));
+  const readinessBarColor = (status: SourceStatus) => {
+    if (folder.error) return "bg-muted";
+    if (status === "current") return "bg-success";
+    if (status === "recognized") return "bg-primary/60";
+    if (status === "changed" || status === "duplicated" || status === "missing") return "bg-warning/70";
+    return "bg-muted";
+  };
+
   return (
     <>
       {feedback(reviewFiles)}
+      <div aria-hidden="true" className="grid grid-cols-3 gap-1 border-t bg-muted/20 px-4 py-1.5">
+        {requiredEntries.map(({ group, entry }) => (
+          <span key={group.label} className={cn("h-1 rounded-full transition-colors", readinessBarColor(entry.status))} />
+        ))}
+      </div>
       <ul aria-label="所需原件" className="grid min-w-0 gap-px border-t bg-border @min-[46rem]/canvas:grid-cols-3">
-        {requiredSources.map((group, index) => {
+        {requiredEntries.map(({ group, entry }, index) => {
           const { label, roles } = group;
-          const entry = sourceStatus(state, roles);
           const [text, tone] = SOURCE_STATUS[entry.status];
           const Icon = SOURCE_ICONS[index] ?? File;
-          return <li key={label} className="flex min-w-0 flex-col gap-1.5 [background-color:color-mix(in_srgb,var(--muted)_25%,var(--card))] px-4 py-2.5">
+          const activeScope = open && scope === group;
+          return <li key={label} className={cn(
+            "flex min-w-0 flex-col gap-1.5 border-l-2 px-4 py-2.5 transition-colors",
+            activeScope
+              ? "border-l-primary bg-primary-soft/35"
+              : folder.error ? "border-l-transparent [background-color:color-mix(in_srgb,var(--muted)_25%,var(--card))]"
+              : entry.status === "current" ? "border-l-success [background-color:color-mix(in_srgb,var(--muted)_25%,var(--card))]"
+              : entry.status === "recognized" ? "border-l-primary/50 [background-color:color-mix(in_srgb,var(--muted)_25%,var(--card))]"
+              : entry.status === "unlisted" ? "border-l-transparent [background-color:color-mix(in_srgb,var(--muted)_25%,var(--card))]"
+              : "border-l-warning/70 [background-color:color-mix(in_srgb,var(--muted)_25%,var(--card))]",
+          )}>
             <div className="flex flex-wrap items-center gap-2">
               <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
               <span className="mr-auto text-sm font-semibold">{label}</span><WorkbenchStatus tone={folder.error ? "neutral" : tone}>{folder.error ? `上次：${text}` : text}</WorkbenchStatus>
@@ -223,7 +250,7 @@ export function SourceInventory({ state, folder, locked, referenceDecision, feed
             {entry.files[0] ? <button type="button"
               className="truncate rounded-sm text-left text-xs text-primary underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring"
               aria-label={`查看原件：${label}`} title={entry.files.map((file) => file.path).join("、")}
-              aria-controls={inventoryId} aria-expanded={open && scope === group}
+              aria-controls={inventoryId} aria-expanded={activeScope}
               onClick={() => reveal(group)}>
               <code>{entry.files[0].path}</code>{entry.files.length > 1 && ` 等 ${entry.files.length} 份`}
             </button> : <p className="text-xs text-muted-foreground">{roles.map((role) => roleLabels[role]).join(" / ")}</p>}
@@ -235,10 +262,11 @@ export function SourceInventory({ state, folder, locked, referenceDecision, feed
       {queue(reviewFiles)}
       <Collapsible open={open} onOpenChange={setOpen} className="group/files border-t">
         <CollapsibleTrigger asChild>
-          <Button ref={disclosure} variant="ghost" className="w-full justify-start rounded-none px-4" aria-controls={inventoryId}>
-            项目文件 <span className="text-xs text-muted-foreground">{files.length}</span>
+          <Button ref={disclosure} variant="ghost" className="w-full justify-start gap-2 rounded-none px-4" aria-controls={inventoryId}>
+            <span>项目文件</span>
+            <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{files.length}</span>
             {attention.size > 0 && <WorkbenchStatus tone="warning">待核对 {attention.size}</WorkbenchStatus>}
-            <ChevronDown className="ml-auto group-data-[state=open]/files:rotate-180" data-icon="inline-end" />
+            <ChevronDown className="ml-auto transition-transform duration-150 group-data-[state=open]/files:rotate-180" data-icon="inline-end" />
           </Button>
         </CollapsibleTrigger>
         <CollapsibleContent id={inventoryId}>
@@ -248,13 +276,34 @@ export function SourceInventory({ state, folder, locked, referenceDecision, feed
               <InputGroupInput ref={searchInput} aria-label="按文件名或路径查找" placeholder="按文件名或路径查找" value={search}
                 onChange={(event) => { setSearch(event.target.value); setLimit(PAGE_SIZE); }} />
             </InputGroup>
+            <div role="group" aria-label="按原件类别筛选" className="flex min-w-0 flex-wrap items-center gap-1">
+              {requiredSources.map((group) => {
+                const active = scope === group;
+                return (
+                  <Button key={group.label} type="button" size="xs" variant="outline"
+                    aria-pressed={active}
+                    className="rounded-full aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary"
+                    onClick={() => { setScope(active ? null : group); setLimit(PAGE_SIZE); }}>
+                    {group.label}
+                  </Button>
+                );
+              })}
+              {references > 0 && (
+                <Button type="button" size="xs" variant="outline"
+                  aria-pressed={scope === REFERENCE}
+                  className="rounded-full aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary"
+                  onClick={() => { setScope(scope === REFERENCE ? null : REFERENCE); setLimit(PAGE_SIZE); }}>
+                  {REFERENCE.label}
+                </Button>
+              )}
+            </div>
             {scope && <Button variant="secondary" size="sm" onClick={() => { setScope(null); setLimit(PAGE_SIZE); focusFilter(); }}
               aria-label={`清除类别筛选：${scope.label}`}>{scope.label} ×</Button>}
             {(attention.size > 0 || attentionOnly) && <Button variant={attentionOnly ? "secondary" : "outline"} size="sm"
               aria-pressed={attentionOnly} onClick={() => { setAttentionOnly(!attentionOnly); setLimit(PAGE_SIZE); }}>
               只看待核对
             </Button>}
-            <span role="status" aria-atomic="true" className="ml-auto text-xs text-muted-foreground">
+            <span role="status" aria-atomic="true" className="ml-auto text-xs text-muted-foreground tabular-nums">
               <span aria-hidden="true">{matches.length} / {files.length} 个文件</span>
               <span className="sr-only">匹配 {matches.length} 个文件，共 {files.length} 个。已显示 {Math.min(matches.length, limit)} 个。</span>
             </span>

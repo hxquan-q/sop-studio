@@ -141,3 +141,20 @@ it("换表保存失败时不显示旧表为新选择，保留工作簿并允许�
   expect(await screen.findByRole("group", { name: "工作表 S2" })).toBeInTheDocument();
   expect(vi.mocked(saveLayoutDraft).mock.calls.map(([, update]) => update.sheet)).toEqual(["S2", "S2"]);
 });
+
+it("指认状态条显示当前目标并支持 Escape 取消，缩放支持一键重置到 100%", async () => {
+  render(<TooltipProvider><LayoutPage draftId="d1" /></TooltipProvider>);
+  const pick = await screen.findByRole("button", { name: "指认 工序名称" });
+  fireEvent.click(pick);
+  expect(screen.getByText("点格指认 · 工序名称")).toBeVisible();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByText("点格指认 · 工序名称")).not.toBeInTheDocument();
+  expect(pick).toHaveAttribute("aria-pressed", "false");
+
+  const zoomOut = screen.getByRole("button", { name: "缩小" });
+  fireEvent.click(zoomOut);
+  expect(screen.getByLabelText("缩放")).toHaveTextContent("50%");
+  fireEvent.click(screen.getByRole("button", { name: "重置缩放" }));
+  expect(screen.getByLabelText("缩放")).toHaveTextContent("100%");
+});
+

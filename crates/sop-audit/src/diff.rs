@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sop_model::{
-    CompanyLibrary, FieldRef, FileChange, FileDiff, Layout, MaterialAttr, Page, SheetField, Source,
-    SourceKind, TableColumn,
+    CompanyLibrary, FieldRef, FileChange, FileDiff, Layout, MaterialAttr, Page, PhysicalSheet,
+    PhysicalSheetKind, SheetField, Source, SourceKind, TableColumn,
 };
 
 use crate::cellref::{CellRef, col_letters};
@@ -12,7 +12,8 @@ use crate::error::Result;
 use crate::expect::{self, field_cell, managed_cells};
 use crate::read;
 use crate::rules::{
-    SIGNOFF, TEXT_SECTIONS, extra_label, header_flag, history_row, layout, tool_text,
+    SIGNOFF, TEXT_SECTIONS, extra_label, header_flag, history_row, layout, project_sheets,
+    tool_text,
 };
 use crate::workbook::{ColumnWidth, Shape, ShapeKind, Sheet, Workbook};
 
@@ -32,17 +33,32 @@ pub fn diff(
 ) -> Result<FileDiff> {
     let from = Workbook::open(from_bytes)?;
     let to = Workbook::open(to_bytes)?;
+    let sheets = project_sheets(library, pages)?;
     let mut changes = Vec::new();
-    for page in pages {
-        if !(from.has_sheet(&page.sheet_name) && to.has_sheet(&page.sheet_name)) {
+    for sheet in &sheets {
+        let page = &*sheet.page;
+        let name = &page.sheet_name;
+        let present = (from.has_sheet(name), to.has_sheet(name));
+        if present == (false, false)
+            || (sheet.kind == PhysicalSheetKind::Primary && present != (true, true))
+        {
             continue;
         }
         let layout = layout(library, &page.layout_id)?;
-        let a = facts(layout, page, &from.sheet(&page.sheet_name)?)?;
-        let b = facts(layout, page, &to.sheet(&page.sheet_name)?)?;
-        changes.extend(field_changes(page, a, b));
+        let read = |book: &Workbook, exists| {
+            if exists {
+                facts(layout, page, &book.sheet(name)?)
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        changes.extend(field_changes(
+            sheet,
+            read(&from, present.0)?,
+            read(&to, present.1)?,
+        ));
     }
-    changes.extend(file_changes(library, pages, &from, &to)?);
+    changes.extend(file_changes(library, &sheets, &from, &to)?);
     Ok(FileDiff {
         from: from_no,
         to: to_no,
@@ -50,7 +66,8 @@ pub fn diff(
     })
 }
 
-fn field_changes(page: &Page, from: Vec<Fact>, to: Vec<Fact>) -> Vec<FileChange> {
+fn field_changes(sheet: &PhysicalSheet<'_>, from: Vec<Fact>, to: Vec<Fact>) -> Vec<FileChange> {
+    let page = &*sheet.page;
     let mut order: Vec<FieldRef> = to.iter().map(|f| f.field.clone()).collect();
     for f in &from {
         if !order.contains(&f.field) {
@@ -87,11 +104,17 @@ fn field_changes(page: &Page, from: Vec<Fact>, to: Vec<Fact>) -> Vec<FileChange>
             field,
             before: before_value,
             after: after_value,
-            source: after_cell.or(before_cell).map(|at| Source {
-                kind: SourceKind::ControlledSop,
-                reference: format!("{}!{at}", page.sheet_name),
-                note: None,
-            }),
+            source: after_cell
+                .or(before_cell)
+                .map(|at| format!("{}!{at}", page.sheet_name))
+                .or_else(|| {
+                    (sheet.kind != PhysicalSheetKind::Primary).then(|| page.sheet_name.clone())
+                })
+                .map(|reference| Source {
+                    kind: SourceKind::ControlledSop,
+                    reference,
+                    note: None,
+                }),
             covered: true,
         });
     }
@@ -259,17 +282,17 @@ fn facts(layout: &Layout, page: &Page, sheet: &Sheet) -> Result<Vec<Fact>> {
 /// 字段之外的改动：工作表、未受管单元格、行高列宽、合并区、形状和图片。
 fn file_changes(
     library: &CompanyLibrary,
-    pages: &[Page],
+    sheets: &[PhysicalSheet<'_>],
     from: &Workbook,
     to: &Workbook,
 ) -> Result<Vec<FileChange>> {
     let mut out = Vec::new();
     let from_names = from.sheet_names();
     let to_names = to.sheet_names();
-    let page_of = |name: &str| pages.iter().find(|p| p.sheet_name == name);
+    let sheet_of = |name: &str| sheets.iter().find(|s| s.page.sheet_name == name);
     let note = |out: &mut Vec<FileChange>, name: &str, description: String| {
         out.push(FileChange::FileOnly {
-            page_id: page_of(name).map(|p| p.id.clone()),
+            page_id: sheet_of(name).map(|s| s.page.id.clone()),
             description,
         });
     };
@@ -288,7 +311,11 @@ fn file_changes(
     let after = to_names.iter().filter(|name| from_names.contains(name));
     if let Some((i, (was, now))) = before.zip(after).enumerate().find(|(_, (a, b))| a != b) {
         out.push(FileChange::FileOnly {
-            page_id: None,
+            page_id: [*now, *was]
+                .into_iter()
+                .filter_map(sheet_of)
+                .find(|s| s.kind != PhysicalSheetKind::Primary)
+                .map(|s| s.page.id.clone()),
             description: format!(
                 "调整工作表装订顺序：保留表第 {} 位由「{was}」变为「{now}」",
                 i + 1
@@ -298,11 +325,12 @@ fn file_changes(
     for name in to_names.iter().filter(|n| from_names.contains(n)) {
         let a = from.sheet(name)?;
         let b = to.sheet(name)?;
-        let page = page_of(name);
-        // 工序页的说明挂在页面上，其他工作表在说明里写出表名。
-        let at = |text: String| match page {
-            Some(_) => text,
-            None => format!("{name}：{text}"),
+        let projected = sheet_of(name);
+        let page = projected.map(|s| &*s.page);
+        // 逻辑页和自动续页在界面共用一个页面 ID，续页说明仍须带物理表名。
+        let at = |text: String| match projected {
+            Some(s) if s.kind == PhysicalSheetKind::Primary => text,
+            _ => format!("{name}：{text}"),
         };
         let shape_note = |text| FileChange::FileOnly {
             page_id: page.map(|p| p.id.clone()),
@@ -323,9 +351,21 @@ fn file_changes(
         }
 
         let managed: BTreeSet<CellRef> = match page {
-            Some(p) => managed_cells(layout(library, &p.layout_id)?)?
-                .into_iter()
-                .collect(),
+            Some(p) => {
+                let layout = layout(library, &p.layout_id)?;
+                if let Some(at_cell) = field_cell(layout, SheetField::Steps)?
+                    && a.cells.contains_key(&at_cell)
+                    && b.cells.contains_key(&at_cell)
+                    && a.step_style_changed(&b, at_cell)
+                {
+                    note(
+                        &mut out,
+                        name,
+                        at(format!("步骤格 {at_cell} 的字号、折行或排版有变化")),
+                    );
+                }
+                managed_cells(layout)?.into_iter().collect()
+            }
             None => BTreeSet::new(),
         };
         let keys: BTreeSet<&CellRef> = a.cells.keys().chain(b.cells.keys()).collect();

@@ -72,44 +72,82 @@ function StateOverview({
   );
 }
 
-function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; assetUrl: (path: string) => string }) {
+function ViewList({ views, pages, route, assetUrl }: {
+  views: View[]; pages: Page[]; route: Project["route"]; assetUrl: (path: string) => string;
+}) {
+  const [operationFilter, setOperationFilter] = useState<string>("all");
   if (views.length === 0) return <WorkbenchState kind="empty" title="无视图" />;
+  const opById = new Map(route.map((op) => [op.id, op]));
+  const items = views.map((view) => {
+    const uses = pages.flatMap((page) =>
+      page.panels.filter((panel) => panel.viewId === view.id).map((panel) => ({ page, panel })),
+    );
+    const opIds = new Set(uses.map(({ page }) => page.operationId));
+    return { view, uses, opIds };
+  });
+  const usedOperations = route.filter((op) => items.some((item) => item.opIds.has(op.id)));
+  const activeFilter = operationFilter !== "all" && usedOperations.some((op) => op.id === operationFilter)
+    ? operationFilter : "all";
+  const visible = activeFilter === "all" ? items : items.filter((item) => item.opIds.has(activeFilter));
   return (
-    <ul className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))] gap-3">
-      {views.map((view) => {
-        const uses = pages.flatMap((page) =>
-          page.panels.filter((panel) => panel.viewId === view.id).map((panel) => ({ page, panel })),
-        );
-        const asset =
-          view.source.kind === "historical" || view.source.kind === "fixedAsset" ? view.source.asset : uses[0]?.panel.image;
-        return (
-          <li key={view.id} className="grid gap-2.5 rounded-lg border border-border bg-card p-3">
-            <div className="grid h-35 place-items-center rounded-md bg-muted">
-              {asset ? <img className="max-h-35 max-w-full object-contain" src={assetUrl(asset)} alt="" loading="lazy" /> : <span className="text-xs text-muted-foreground">无预览图</span>}
-            </div>
-            <div className="grid gap-1.5 text-sm">
-              <div className="flex flex-wrap items-baseline gap-2">
-                <code className="font-mono text-xs font-semibold">{view.id}</code>
-                <span>{viewPurposeLabels[view.purpose]}</span>
-                <Badge variant="outline" className={view.source.kind === "historical" ? "bg-warning-soft text-warning" : "text-muted-foreground"}>
-                  {viewSourceLabels[view.source.kind]}
-                </Badge>
+    <div className="grid gap-3">
+      {usedOperations.length > 1 && (
+        <div role="group" aria-label="按工序筛选视图" className="flex flex-wrap items-center gap-1">
+          <Button type="button" size="xs" variant="outline" aria-pressed={activeFilter === "all"}
+            className="rounded-full aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary"
+            onClick={() => setOperationFilter("all")}>
+            全部 {views.length}
+          </Button>
+          {usedOperations.map((op) => {
+            const count = items.filter((item) => item.opIds.has(op.id)).length;
+            return (
+              <Button key={op.id} type="button" size="xs" variant="outline" aria-pressed={activeFilter === op.id}
+                className="rounded-full aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary"
+                onClick={() => setOperationFilter(activeFilter === op.id ? "all" : op.id)}>
+                <code className="font-mono text-[11px]">{op.code}</code>
+                <span>{op.name}</span>
+                <span className="text-muted-foreground tabular-nums">{count}</span>
+              </Button>
+            );
+          })}
+        </div>
+      )}
+      <ul className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))] gap-3">
+        {visible.map(({ view, uses }) => {
+          const asset =
+            view.source.kind === "historical" || view.source.kind === "fixedAsset" ? view.source.asset : uses[0]?.panel.image;
+          return (
+            <li key={view.id} className="grid gap-2.5 rounded-lg border border-border bg-card p-3">
+              <div className="grid h-35 place-items-center rounded-md bg-muted">
+                {asset ? <img className="max-h-35 max-w-full object-contain" src={assetUrl(asset)} alt="" loading="lazy" /> : <span className="text-xs text-muted-foreground">无预览图</span>}
               </div>
-              {view.source.kind === "historical" && <p className="text-muted-foreground">{view.source.reason}</p>}
-              {uses.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {uses.map(({ page, panel }) => (
-                    <a key={panel.id} className="text-primary hover:underline" href={routeHref({ page: "operation", operationId: page.operationId, pageId: page.id })}>
-                      {page.sheetName}
-                    </a>
-                  ))}
+              <div className="grid gap-1.5 text-sm">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <code className="font-mono text-xs font-semibold">{view.id}</code>
+                  <span>{viewPurposeLabels[view.purpose]}</span>
+                  <Badge variant="outline" className={view.source.kind === "historical" ? "bg-warning-soft text-warning" : "text-muted-foreground"}>
+                    {viewSourceLabels[view.source.kind]}
+                  </Badge>
                 </div>
-              )}
-            </div>
-          </li>
-        );
-      })}
-    </ul>
+                {view.source.kind === "historical" && <p className="text-muted-foreground">{view.source.reason}</p>}
+                {uses.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {uses.map(({ page, panel }) => {
+                      const op = opById.get(page.operationId);
+                      return (
+                        <a key={panel.id} className="text-primary hover:underline" href={routeHref({ page: "operation", operationId: page.operationId, pageId: page.id })}>
+                          {op ? `${op.code} · ` : ""}{page.sheetName}
+                        </a>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
@@ -159,13 +197,13 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
       {sources && <SourceWorkbench {...sources} project={project} />}
       <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-2">
         <TabsList variant="line" aria-label="项目内容" className="max-w-full">
-          <TabsTrigger value="route">工艺路线 <span>{project.route.length}</span></TabsTrigger>
-          <TabsTrigger value="book">工作簿 <span className="tabular-nums">{project.book.length}</span></TabsTrigger>
-          <TabsTrigger value="views">视图 <span className="tabular-nums">{project.views.length}</span></TabsTrigger>
+          <TabsTrigger value="route">工艺路线 <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{project.route.length}</span></TabsTrigger>
+          <TabsTrigger value="book">工作簿 <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{project.book.length}</span></TabsTrigger>
+          <TabsTrigger value="views">视图 <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{project.views.length}</span></TabsTrigger>
         </TabsList>
         <TabsContent value="route" className="overflow-hidden rounded-lg border border-border bg-card">
           {activeRoute ? <>
-          <div className="flex flex-wrap items-center justify-between gap-1 px-2 py-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 bg-muted/20 px-2 py-1.5">
             <div className="min-w-0"><StateOverview project={project} filter={selectedState} onFilter={setFilter} allRef={allFilter} /></div>
             <InputGroup className="mx-1 my-0.5 w-full @min-[40rem]/canvas:w-52">
               <InputGroupAddon><Search aria-hidden="true" /></InputGroupAddon>
@@ -241,16 +279,20 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
             <TableBody>
               {project.book.map((sheet, index) => {
                 const page = sheet.operationId ? pages.find((item) => item.sheetName === sheet.sheetName && item.operationId === sheet.operationId) : undefined;
-                return <TableRow key={sheet.sheetName} className={sheet.hidden ? "text-muted-foreground" : undefined}>
+                const op = sheet.operationId ? project.route.find((item) => item.id === sheet.operationId) : undefined;
+                return <TableRow key={`${sheet.operationId ?? ""}:${sheet.sheetName}:${index}`} className={sheet.hidden ? "text-muted-foreground" : undefined}>
                   <TableCell className="w-12 text-center text-muted-foreground tabular-nums">{index + 1}</TableCell>
                   <TableCell>
-                    {page ? (
-                      <a className="hover:text-primary hover:underline" href={routeHref({ page: "operation", operationId: page.operationId, pageId: page.id })}>
-                        {sheet.sheetName}
-                      </a>
-                    ) : (
-                      sheet.sheetName
-                    )}
+                    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      {op && <code className="shrink-0 font-mono text-xs text-muted-foreground">{op.code}</code>}
+                      {page ? (
+                        <a className="hover:text-primary hover:underline" href={routeHref({ page: "operation", operationId: page.operationId, pageId: page.id })}>
+                          {sheet.sheetName}
+                        </a>
+                      ) : (
+                        sheet.sheetName
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell className="text-muted-foreground">{sheetKindLabels[sheet.kind]}</TableCell>
                   <TableCell className="w-12 text-center text-muted-foreground">
@@ -264,7 +306,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
           )}
         </TabsContent>
         <TabsContent value="views">
-          <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
+          <ViewList views={project.views} pages={pages} route={project.route} assetUrl={assetUrl} />
         </TabsContent>
       </Tabs>
     </div>

@@ -74,3 +74,20 @@ it("键盘扫描期间保留同一触发点，但只触发一次读取，不调�
   expect(view.reload).toHaveBeenCalledOnce();
   expect(view.importNow).not.toHaveBeenCalled();
 });
+
+it("展开项目文件后可按原件类别胶囊筛选并再次点击清除", () => {
+  render(workbench(folder()));
+  fireEvent.click(screen.getByRole("button", { name: /^项目文件/ }));
+  const filterGroup = screen.getByRole("group", { name: "按原件类别筛选" });
+  const bomPill = within(filterGroup).getByRole("button", { name: "生产 BOM" });
+  const table = within(screen.getByRole("table", { name: "项目文件" }));
+  fireEvent.click(bomPill);
+  expect(bomPill).toHaveAttribute("aria-pressed", "true");
+  expect(table.getByText("BOM.xlsx")).toBeVisible();
+  expect(table.queryByText("合成图.step")).not.toBeInTheDocument();
+
+  fireEvent.click(bomPill);
+  expect(bomPill).toHaveAttribute("aria-pressed", "false");
+  expect(table.getByText("合成图.step")).toBeVisible();
+});
+

@@ -306,13 +306,22 @@ async fn page(
         .map(Json)
 }
 
+#[derive(Deserialize)]
+struct WorksheetQuery {
+    part: Option<usize>,
+}
+
 async fn page_worksheet(
     State(state): State<AppState>,
     Path((id, page)): Path<(String, String)>,
-) -> ApiResult<Json<sop_model::SheetPreview>> {
-    with_store(&state, move |s| s.page_worksheet(&id, &page))
-        .await
-        .map(Json)
+    Query(query): Query<WorksheetQuery>,
+) -> ApiResult<Response> {
+    let part = query.part.unwrap_or(1);
+    let (preview, count) =
+        with_store(&state, move |s| s.page_worksheet_part(&id, &page, part)).await?;
+    let count = HeaderValue::from_str(&count.to_string())
+        .map_err(|_| ApiError::internal("无法返回工作表页数"))?;
+    Ok(([("x-sop-worksheet-parts", count)], Json(preview)).into_response())
 }
 
 async fn review(

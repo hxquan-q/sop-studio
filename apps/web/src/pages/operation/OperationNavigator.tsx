@@ -5,10 +5,21 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { navigate, routeHref } from "../../lib/route";
+import { stateLabels, type StateKind } from "../../lib/labels";
 import type { Comment } from "../../model/Comment";
 import type { Operation } from "../../model/Operation";
 import type { Page } from "../../model/Page";
 import { CommentCount, openCount } from "./CommentSection";
+
+const stateDot: Record<StateKind, string> = {
+  generating: "bg-primary",
+  failed: "bg-destructive",
+  conflict: "bg-conflict",
+  needsConfirmation: "bg-warning",
+  readyForReview: "bg-review",
+  signed: "bg-success",
+  draft: "bg-muted-foreground/50",
+};
 
 function RouteArrow({ operation, previous }: { operation?: Operation; previous?: boolean }) {
   const label = previous ? "上一道工序" : "下一道工序";
@@ -46,6 +57,8 @@ export function OperationNavigator({ route, active }: { route: Operation[]; acti
                   if (item.id !== active.id) navigate({ page: "operation", operationId: item.id });
                 }}>
                 <code className="shrink-0 font-mono text-xs">{item.code}</code>
+                <span aria-hidden="true" title={stateLabels[item.state.kind]}
+                  className={`size-1.5 shrink-0 rounded-full ${stateDot[item.state.kind]}`} />
                 <span className="min-w-0 truncate">{item.name}</span>
               </CommandItem>)}
             </CommandGroup>
@@ -61,8 +74,8 @@ export function OperationNavigator({ route, active }: { route: Operation[]; acti
 /** 跳页走真实工作表链接，保留后退、复制和新标签页。 */
 export function SheetNavigation({ pages, page, comments }: { pages: Page[]; page?: Page; comments: Comment[] }) {
   if (!pages.length) return null;
-  return <nav aria-label="工作表" data-slot="sheet-navigation" className="flex min-w-0 max-w-full items-center shrink-0 gap-px overflow-x-auto border-t bg-muted/50 px-2 py-1">
-    {pages.map((item) => <Button asChild size="sm" className="shrink-0 rounded-none border-b-2 border-transparent aria-[current=page]:border-primary aria-[current=page]:bg-card" key={item.id} variant={page?.id === item.id ? "secondary" : "ghost"}>
+  return <nav aria-label="工作表" data-slot="sheet-navigation" className="flex min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto border-t border-border bg-sidebar/70 px-2 py-1.5 [mask-image:linear-gradient(to_right,transparent,black_0.5rem,black_calc(100%_-_0.5rem),transparent)]">
+    {pages.map((item) => <Button asChild size="sm" className="shrink-0 rounded-md border-0 aria-[current=page]:bg-background aria-[current=page]:font-medium aria-[current=page]:text-foreground aria-[current=page]:shadow-xs" key={item.id} variant={page?.id === item.id ? "secondary" : "ghost"}>
       <a href={routeHref({ page: "operation", operationId: item.operationId, pageId: item.id })}
         aria-current={page?.id === item.id ? "page" : undefined}
         data-canvas-focus={page?.id === item.id ? `sheet:${item.id}` : undefined}>

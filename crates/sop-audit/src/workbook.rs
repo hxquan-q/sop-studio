@@ -23,7 +23,14 @@ const RECEIPT_PICTURES: usize = 512;
 pub struct Workbook {
     parts: BTreeMap<String, Vec<u8>>,
     sheets: Vec<SheetEntry>,
-    shared: Vec<String>,
+    shared: Vec<RichText>,
+    styles: Vec<StepStyle>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RichText {
+    text: String,
+    line_fonts: BTreeMap<usize, f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +39,7 @@ struct SheetEntry {
     hidden: bool,
     path: String,
     print_area: Option<PrintArea>,
+    print_area_declared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -50,16 +58,42 @@ pub struct Sheet {
     pub cells: BTreeMap<CellRef, String>,
     /// 有 `ht` 的行，单位磅。
     pub row_heights: BTreeMap<u32, f64>,
+    default_row_height: f64,
+    default_col_width: Option<f64>,
+    base_col_width: f64,
+    text_styles: BTreeMap<CellRef, StepStyle>,
     hidden_rows: BTreeSet<u32>,
     hidden_columns: Vec<std::ops::RangeInclusive<u32>>,
     formula_cells: BTreeSet<CellRef>,
     formula_ranges: Vec<(CellRef, CellRef)>,
     print_area: Option<PrintArea>,
+    print_area_declared: bool,
     /// 登记了宽度的列，相邻同宽的合成一段；写法不同而宽度相同的文件读出来一样。
     pub columns: Vec<ColumnWidth>,
     /// 合并区，按文字排序。
     pub merges: Vec<String>,
     pub shapes: Vec<Shape>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StepStyle {
+    font_pt: f64,
+    line_fonts: BTreeMap<usize, f64>,
+    wrap: bool,
+    indent: u32,
+    rotation: u32,
+}
+
+impl Default for StepStyle {
+    fn default() -> Self {
+        Self {
+            font_pt: 11.0,
+            line_fonts: BTreeMap::new(),
+            wrap: false,
+            indent: 0,
+            rotation: 0,
+        }
+    }
 }
 
 /// `<col>` 登记的列宽。
@@ -204,6 +238,7 @@ impl Workbook {
             parts,
             sheets: Vec::new(),
             shared: Vec::new(),
+            styles: Vec::new(),
         };
         let book_path = book
             .rels("")?
@@ -235,6 +270,7 @@ impl Workbook {
                 hidden: matches!(s.attr("state"), Some("hidden" | "veryHidden")),
                 path,
                 print_area: None,
+                print_area_declared: false,
             });
         }
         if let Some(names) = root.child("definedNames") {
@@ -250,6 +286,7 @@ impl Workbook {
                     continue;
                 };
                 if let Some(sheet) = book.sheets.get_mut(index) {
+                    sheet.print_area_declared = true;
                     sheet.print_area = if seen.insert(index) {
                         PrintArea::parse(&sheet.name, &name.text())
                     } else {
@@ -261,6 +298,9 @@ impl Workbook {
         if let Some(rel) = rels.iter().find(|r| r.kind.ends_with("/sharedStrings")) {
             let sst = Element::parse(book.require(&rel.target)?)?;
             book.shared = sst.children_named("si").map(rich_text).collect();
+        }
+        if let Some(rel) = rels.iter().find(|r| r.kind.ends_with("/styles")) {
+            book.styles = read_step_styles(&Element::parse(book.require(&rel.target)?)?);
         }
         Ok(book)
     }
@@ -363,6 +403,50 @@ impl Workbook {
         self.read_sheet(name, true)
     }
 
+    pub(crate) fn check_return_text(&self) -> Result<()> {
+        for entry in &self.sheets {
+            let invalid = |location| AuditError::ExcelReturnInvalidText {
+                sheet: entry.name.clone(),
+                location,
+            };
+            let sheet = self.table(&entry.name)?;
+            if let Some((at, _)) = sheet
+                .cells
+                .iter()
+                .find(|(_, text)| text.contains('\u{fffd}'))
+            {
+                return Err(invalid(format!("单元格 {at}")));
+            }
+            let root = Element::parse(self.require(&entry.path)?)?;
+            if let Some(path) = self.sheet_drawing(&entry.name, &entry.path, &root)? {
+                let drawing = Element::parse(self.require(&path)?)?;
+                let mut bodies = Vec::new();
+                drawing.descendants("txBody", &mut bodies);
+                if bodies
+                    .iter()
+                    .any(|body| shape_text(body).contains('\u{fffd}'))
+                {
+                    return Err(invalid("绘图文字".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sheet_drawing(&self, name: &str, path: &str, sheet: &Element) -> Result<Option<String>> {
+        let Some(rid) = sheet
+            .child("drawing")
+            .and_then(|drawing| drawing.attr("id"))
+        else {
+            return Ok(None);
+        };
+        self.rels(path)?
+            .into_iter()
+            .find(|rel| rel.id == rid)
+            .map(|rel| Some(rel.target))
+            .ok_or_else(|| AuditError::MissingPart(format!("{name} 的绘图关系 {rid}")))
+    }
+
     fn read_sheet(&self, name: &str, drawings: bool) -> Result<Sheet> {
         let entry = self
             .sheets
@@ -372,6 +456,13 @@ impl Workbook {
         let root = Element::parse(self.require(&entry.path)?)?;
 
         let mut cells = BTreeMap::new();
+        let mut text_styles = BTreeMap::new();
+        let defaults = root.child("sheetFormatPr");
+        let metric = |name| {
+            defaults
+                .and_then(|node| node.attr(name))
+                .and_then(|v| v.parse::<f64>().ok())
+        };
         let mut row_heights = BTreeMap::new();
         let mut hidden_rows = BTreeSet::new();
         let mut formula_cells = BTreeSet::new();
@@ -386,11 +477,15 @@ impl Workbook {
                 next_row = r
                     .checked_add(1)
                     .ok_or_else(|| AuditError::Xml("行号超出范围".into()))?;
-                if matches!(row.attr("hidden"), Some("1" | "true")) {
+                let height = row
+                    .attr("ht")
+                    .map(|ht| parse_num::<f64>(ht, "行高"))
+                    .transpose()?;
+                if matches!(row.attr("hidden"), Some("1" | "true")) || height == Some(0.0) {
                     hidden_rows.insert(r);
                 }
-                if let Some(ht) = row.attr("ht") {
-                    row_heights.insert(r, parse_num::<f64>(ht, "行高")?);
+                if let Some(height) = height {
+                    row_heights.insert(r, height);
                 }
                 let mut next_col = 0;
                 for c in row.children_named("c") {
@@ -410,7 +505,14 @@ impl Workbook {
                         }
                     }
                     if let Some(text) = self.cell_text(c)? {
-                        cells.insert(at, text);
+                        let style = c
+                            .attr("s")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let mut style = self.styles.get(style).cloned().unwrap_or_default();
+                        style.line_fonts = text.line_fonts;
+                        text_styles.insert(at, style);
+                        cells.insert(at, text.text);
                     }
                 }
             }
@@ -454,26 +556,27 @@ impl Workbook {
             .unwrap_or_default();
         merges.sort();
 
-        let mut shapes = Vec::new();
-        if drawings && let Some(rid) = root.child("drawing").and_then(|d| d.attr("id")) {
-            let rels = self.rels(&entry.path)?;
-            let drawing = rels
-                .iter()
-                .find(|r| r.id == rid)
-                .ok_or_else(|| AuditError::MissingPart(format!("{name} 的绘图关系 {rid}")))?;
-            shapes = self.shapes(&drawing.target)?;
-        }
+        let shapes = if drawings && let Some(path) = self.sheet_drawing(name, &entry.path, &root)? {
+            self.shapes(&path)?
+        } else {
+            Vec::new()
+        };
 
         Ok(Sheet {
             name: entry.name.clone(),
             hidden: entry.hidden,
             cells,
             row_heights,
+            default_row_height: metric("defaultRowHeight").unwrap_or(15.0),
+            default_col_width: metric("defaultColWidth"),
+            base_col_width: metric("baseColWidth").unwrap_or(8.0),
+            text_styles,
             hidden_rows,
             hidden_columns,
             formula_cells,
             formula_ranges,
             print_area: entry.print_area.clone(),
+            print_area_declared: entry.print_area_declared,
             columns,
             merges,
             shapes,
@@ -564,34 +667,44 @@ impl Workbook {
             .collect())
     }
 
-    fn cell_text(&self, c: &Element) -> Result<Option<String>> {
+    fn cell_text(&self, c: &Element) -> Result<Option<RichText>> {
         let value = || c.child("v").map(Element::text);
         let raw = match c.attr("t") {
-            Some("s") => match value() {
-                Some(v) => {
+            Some("s") => value()
+                .map(|v| {
                     let idx: usize = parse_num(&v, "共享字符串序号")?;
                     self.shared
                         .get(idx)
                         .cloned()
-                        .ok_or_else(|| AuditError::Xml(format!("共享字符串序号 {idx} 超出范围")))?
-                }
-                None => String::new(),
-            },
+                        .ok_or_else(|| AuditError::Xml(format!("共享字符串序号 {idx} 超出范围")))
+                })
+                .transpose()?
+                .unwrap_or_default(),
             Some("inlineStr") => c.child("is").map(rich_text).unwrap_or_default(),
             // 逻辑值的 0/1 是包内写法，不是工作表上的数字。
-            Some("b") => match value().as_deref().map(str::trim) {
-                None | Some("") => String::new(),
-                Some("1" | "true") => "TRUE".to_owned(),
-                Some("0" | "false") => "FALSE".to_owned(),
-                Some(_) => return Err(AuditError::Xml("工作表包含无效的逻辑值".to_owned())),
-            },
-            Some("str" | "e") => value().unwrap_or_default(),
-            _ => value().map(|v| number_text(&v)).unwrap_or_default(),
+            kind => {
+                let text = match kind {
+                    Some("b") => match value().as_deref().map(str::trim) {
+                        None | Some("") => String::new(),
+                        Some("1" | "true") => "TRUE".to_owned(),
+                        Some("0" | "false") => "FALSE".to_owned(),
+                        Some(_) => {
+                            return Err(AuditError::Xml("工作表包含无效的逻辑值".to_owned()));
+                        }
+                    },
+                    Some("str" | "e") => value().unwrap_or_default(),
+                    _ => value().map(|v| number_text(&v)).unwrap_or_default(),
+                };
+                RichText {
+                    text,
+                    line_fonts: BTreeMap::new(),
+                }
+            }
         };
-        let text = decode_escapes(&raw)
+        let text = decode_escapes(&raw.text)
             .replace("\r\n", "\n")
             .replace('\r', "\n");
-        Ok((!text.trim().is_empty()).then_some(text))
+        Ok((!text.trim().is_empty()).then_some(RichText { text, ..raw }))
     }
 
     fn shapes(&self, path: &str) -> Result<Vec<Shape>> {
@@ -615,7 +728,128 @@ impl Workbook {
     }
 }
 
+fn font_size(format: &Element) -> Option<f64> {
+    format
+        .child("sz")?
+        .attr("val")?
+        .parse::<f64>()
+        .ok()
+        .filter(|pt| pt.is_finite() && *pt > 0.0)
+}
+
+fn read_step_styles(root: &Element) -> Vec<StepStyle> {
+    let fonts: Vec<_> = root
+        .child("fonts")
+        .into_iter()
+        .flat_map(|node| node.children_named("font"))
+        .map(|font| font_size(font).unwrap_or(11.0))
+        .collect();
+    let inherited: Vec<_> = root
+        .child("cellStyleXfs")
+        .into_iter()
+        .flat_map(|node| node.children_named("xf"))
+        .collect();
+    root.child("cellXfs")
+        .into_iter()
+        .flat_map(|node| node.children_named("xf"))
+        .map(|xf| {
+            let base = xf
+                .attr("xfId")
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| inherited.get(i))
+                .copied();
+            let index = |xf: &Element| xf.attr("fontId").and_then(|v| v.parse::<usize>().ok());
+            let font = index(xf)
+                .filter(|_| !matches!(xf.attr("applyFont"), Some("0" | "false")))
+                .or_else(|| base.and_then(index))
+                .unwrap_or(0);
+            let align = xf
+                .child("alignment")
+                .filter(|_| !matches!(xf.attr("applyAlignment"), Some("0" | "false")))
+                .or_else(|| base.and_then(|base| base.child("alignment")));
+            let number = |name| {
+                align
+                    .and_then(|a| a.attr(name))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0)
+            };
+            StepStyle {
+                font_pt: fonts.get(font).copied().unwrap_or(11.0),
+                wrap: align.is_some_and(|a| matches!(a.attr("wrapText"), Some("1" | "true"))),
+                indent: number("indent"),
+                rotation: number("textRotation"),
+                line_fonts: BTreeMap::new(),
+            }
+        })
+        .collect()
+}
+
 impl Sheet {
+    pub(crate) fn step_style_changed(&self, other: &Self, at: CellRef) -> bool {
+        let default = StepStyle::default();
+        self.text_styles.get(&at).unwrap_or(&default)
+            != other.text_styles.get(&at).unwrap_or(&default)
+    }
+
+    pub(crate) fn steps_fit(
+        &self,
+        at: CellRef,
+        end: CellRef,
+        digit_width_px: u32,
+        text: &str,
+    ) -> bool {
+        let default = StepStyle::default();
+        let style = self.text_styles.get(&at).unwrap_or(&default);
+        if style.rotation != 0 {
+            return false;
+        }
+        let digit = f64::from(digit_width_px.max(1));
+        let width_px =
+            |width: f64| (((256.0 * width + (128.0 / digit).trunc()) / 256.0) * digit).trunc();
+        let default_width = self.default_col_width.map_or_else(
+            || (((self.base_col_width * digit).trunc() + 5.0) / 8.0).ceil() * 8.0,
+            width_px,
+        );
+        let width: f64 = (at.col..=end.col)
+            .filter(|col| !self.column_hidden(*col))
+            .map(|i| {
+                self.columns
+                    .iter()
+                    .find(|col| (col.min..=col.max).contains(&(i + 1)))
+                    .and_then(|col| col.width)
+                    .map_or(default_width, width_px)
+            })
+            .sum::<f64>()
+            - f64::from(style.indent) * 3.0 * digit;
+        let height: f64 = (at.row..=end.row)
+            .filter(|row| !self.row_hidden(*row))
+            .map(|row| {
+                self.row_heights
+                    .get(&row)
+                    .copied()
+                    .unwrap_or(self.default_row_height)
+            })
+            .sum();
+        let (width, height) = (width * 9_525.0, height * 12_700.0);
+        sop_model::StepCapacity::from_geometry(String::new(), width, height, style.font_pt)
+            .fits_text(text, style.wrap)
+            && (style.line_fonts.is_empty()
+                || sop_model::StepCapacity::fits_with_line_sizes(
+                    text,
+                    style.wrap,
+                    width,
+                    height,
+                    |line| {
+                        style
+                            .line_fonts
+                            .get(&line)
+                            .copied()
+                            .unwrap_or(style.font_pt)
+                            .max(style.font_pt)
+                    },
+                ))
+    }
+
     pub fn row_hidden(&self, row: u32) -> bool {
         self.hidden_rows.contains(&row)
     }
@@ -646,7 +880,15 @@ impl Sheet {
             .is_some_and(|area| area.excludes(at, self.cell_area_end(at)))
     }
 
-    fn cell_area_end(&self, at: CellRef) -> CellRef {
+    pub(crate) fn print_area_clips(&self, start: CellRef, end: CellRef) -> bool {
+        self.print_area_declared
+            && !self
+                .print_area
+                .as_ref()
+                .is_some_and(|area| area.includes(start, end))
+    }
+
+    pub(crate) fn cell_area_end(&self, at: CellRef) -> CellRef {
         self.merges
             .iter()
             .filter_map(|area| parse_range(area).ok())
@@ -711,6 +953,29 @@ impl Grid {
         ))
     }
 
+    pub(crate) fn cells_covering(&self, bounds: &Bounds) -> Option<(CellRef, CellRef)> {
+        let cell = |starts: &[i64], point: i64| {
+            starts
+                .partition_point(|start| *start <= point)
+                .checked_sub(1)
+                .filter(|i| *i + 1 < starts.len())
+                .map(|i| i as u32)
+        };
+        if bounds.cx <= 0 || bounds.cy <= 0 {
+            return None;
+        }
+        Some((
+            CellRef {
+                col: cell(&self.col_starts, bounds.x)?,
+                row: cell(&self.row_starts, bounds.y)? + 1,
+            },
+            CellRef {
+                col: cell(&self.col_starts, bounds.x.saturating_add(bounds.cx) - 1)?,
+                row: cell(&self.row_starts, bounds.y.saturating_add(bounds.cy) - 1)? + 1,
+            },
+        ))
+    }
+
     /// 锚点的绝对位置。超出网格的列、行按最后一条边界算。
     pub fn point(&self, m: &Marker) -> (i64, i64) {
         let at = |starts: &[i64], i: u32| {
@@ -758,18 +1023,35 @@ pub fn resolve_target(source: &str, target: &str) -> String {
 }
 
 /// `si`、`is` 这类富文本：直接的 `t` 加各 `r/t`，跳过注音。
-fn rich_text(el: &Element) -> String {
-    let mut out = String::new();
+fn rich_text(el: &Element) -> RichText {
+    let mut out = RichText::default();
+    let mut line = 0;
+    let mut after_cr = false;
     for c in el.children() {
-        match c.name.as_str() {
-            "t" => out.push_str(&c.text()),
-            "r" => {
-                if let Some(t) = c.child("t") {
-                    out.push_str(&t.text());
+        let (text, size) = match c.name.as_str() {
+            "t" => (c, None),
+            "r" => match c.child("t") {
+                Some(t) => (t, c.child("rPr").and_then(font_size)),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let text = text.text();
+        for ch in decode_escapes(&text).chars() {
+            match ch {
+                '\r' => line += 1,
+                '\n' if !after_cr => line += 1,
+                '\n' => (),
+                _ => {
+                    if let Some(size) = size {
+                        let largest = out.line_fonts.entry(line).or_insert(size);
+                        *largest = largest.max(size);
+                    }
                 }
             }
-            _ => {}
+            after_cr = ch == '\r';
         }
+        out.text.push_str(&text);
     }
     out
 }

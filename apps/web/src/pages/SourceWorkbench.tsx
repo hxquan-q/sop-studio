@@ -118,13 +118,20 @@ export function SourceWorkbench({ folder, project, archived, referenceDecision, 
 
   return (
     <div onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}
-      className={cn(dragging && !locked && "rounded-lg outline-2 outline-primary")}>
+      className={cn("relative rounded-lg transition-shadow", dragging && !locked && "ring-2 ring-primary ring-offset-2 ring-offset-background")}>
       {project?.folder && folder ? (
         <SourceReferenceReview key={JSON.stringify([project.id, project.folder])}
           projectId={project.id}
           snapshot={reviewScope && available && state?.import.kind === "failed" && !state.truncated && !folder.error ? state : undefined}
           locked={locked} approve={folder.omitReference} reScan={folder.reload} renderPanel={section} />
       ) : section()}
+      {dragging && !locked && (
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-lg border-2 border-dashed border-primary bg-primary-soft/85 backdrop-blur-[1px]">
+          <span className="inline-flex items-center gap-2 rounded-full bg-card px-4 py-2 text-sm font-medium text-primary shadow-sm ring-1 ring-primary/30">
+            <Upload className="size-4" />松开以加入待上传批次
+          </span>
+        </div>
+      )}
     </div>
   );
 }

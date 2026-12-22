@@ -89,7 +89,7 @@ function PickButton({ active, label, onClick, children }: {
 
 export function LayoutForm({
   layout, checkboxes, shapes, texts, regions, pending, selection, disabled,
-  pick, editLayout, editCheckboxes, removeGroup, clearTable,
+  pick, onReveal, editLayout, editCheckboxes, removeGroup, clearTable,
 }: {
   layout: Layout;
   checkboxes: readonly DraftCheckbox[];
@@ -101,6 +101,8 @@ export function LayoutForm({
   disabled: boolean;
   /** 开始一项指认，传空取消。 */
   pick: (pending?: Pending) => void;
+  /** 滚动工作表到已映射单元格或区域。 */
+  onReveal?: (range: string) => void;
   editLayout: (change: (layout: Layout) => Layout) => void;
   editCheckboxes: (change: (list: DraftCheckbox[]) => DraftCheckbox[]) => void;
   removeGroup: (table: TableKey, group: number) => void;
@@ -115,6 +117,8 @@ export function LayoutForm({
     editCheckboxes((list) => list.map((box, index) => index === at ? { ...box, ...patch } : box));
   const pickingBoxes = pending?.kind === "checkbox";
   const pickingSlot = pending?.kind === "slot";
+  const mappedFields = fieldOrder.filter((field) => map.fields.some((item) => item.field === field)).length;
+  const mappedTables = tableOrder.filter((key) => map[key].rows > 0 && map[key].groups.length > 0).length;
 
   return (
     <div className="grid gap-4">
@@ -176,7 +180,12 @@ export function LayoutForm({
       </FieldSet>
 
       <FieldSet className={fieldSetClass} disabled={disabled}>
-        <FieldLegend variant="label" className={legendClass}>字段</FieldLegend>
+        <FieldLegend variant="label" className="flex items-center gap-2 font-semibold">
+          <span>字段</span>
+          <span className="inline-flex min-w-8 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 font-normal text-muted-foreground tabular-nums">
+            {mappedFields}/{fieldOrder.length}
+          </span>
+        </FieldLegend>
         <Table>
           <TableBody>
             {fieldOrder.map((field) => {
@@ -186,7 +195,15 @@ export function LayoutForm({
               return (
                 <TableRow key={field} className="aria-[current=true]:bg-primary-soft" aria-current={active ? "true" : undefined}>
                   <TableHead scope="row" className="h-auto px-1 py-0.5 font-normal text-muted-foreground">{label}</TableHead>
-                  <TableCell className="px-1 py-0.5"><code className="font-mono text-xs">{cell}</code></TableCell>
+                  <TableCell className="px-1 py-0.5">
+                    {cell && onReveal ? (
+                      <button type="button" aria-label={`定位 ${label} ${cell}`}
+                        className="rounded px-1 py-0.5 font-mono text-xs text-primary hover:bg-primary-soft hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                        onClick={() => onReveal(cell)}>
+                        {cell}
+                      </button>
+                    ) : <code className="font-mono text-xs">{cell}</code>}
+                  </TableCell>
                   <TableCell className="max-w-30 truncate px-1 py-0.5 text-muted-foreground">{cell && texts.get(cell)}</TableCell>
                   <TableCell className="px-1 py-0.5">
                     <div className="flex items-center justify-end gap-1">
@@ -208,7 +225,12 @@ export function LayoutForm({
       </FieldSet>
 
       <FieldSet className={fieldSetClass} disabled={disabled}>
-        <FieldLegend variant="label" className={legendClass}>表格</FieldLegend>
+        <FieldLegend variant="label" className="flex items-center gap-2 font-semibold">
+          <span>表格</span>
+          <span className="inline-flex min-w-8 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 font-normal text-muted-foreground tabular-nums">
+            {mappedTables}/{tableOrder.length}
+          </span>
+        </FieldLegend>
         {tableOrder.map((key) => (
           <TableEditor key={key} name={key} table={map[key]} regions={regions[key]} pending={pending} disabled={disabled} pick={pick}
             edit={(change) => editMap((current) => withTable(current, key, change(current[key])))}
@@ -266,12 +288,23 @@ export function LayoutForm({
       </FieldSet>
 
       <FieldSet className={fieldSetClass} disabled={disabled}>
-        <FieldLegend variant="label" className={legendClass}>放图区域</FieldLegend>
+        <FieldLegend variant="label" className="flex items-center gap-2 font-semibold">
+          <span>放图区域</span>
+          <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 font-normal text-muted-foreground tabular-nums">
+            {map.panelSlots.length}
+          </span>
+        </FieldLegend>
         {map.panelSlots.length > 0 && (
           <ul className="grid gap-1">
             {map.panelSlots.map((slot, at) => (
               <li key={`${at}:${slot}`} className="flex items-center justify-between gap-2">
-                <code className="font-mono text-xs">{slot}</code>
+                {onReveal ? (
+                  <button type="button" aria-label={`定位放图区域 ${slot}`}
+                    className="rounded px-1 py-0.5 font-mono text-xs text-primary hover:bg-primary-soft hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                    onClick={() => onReveal(slot)}>
+                    {slot}
+                  </button>
+                ) : <code className="font-mono text-xs">{slot}</code>}
                 <IconAction label={`删除放图区域 ${slot}`}
                   onClick={() => editMap((current) => ({ ...current, panelSlots: current.panelSlots.filter((_, index) => index !== at) }))}>
                   <Trash2 className="size-3.5" />

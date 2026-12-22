@@ -5,18 +5,6 @@ import { toPercent } from "../lib/emu";
 import type { PageWrite } from "../model/PageWrite";
 import type { Workspace } from "./labels";
 
-// 图位可以留空或分格，不能把已有面板的排列顺序当作版式图位。
-export function panelPosition(pageId: string, id: string) {
-  const prefix = `Panel_${pageId}_`;
-  if (!id.startsWith(prefix)) return;
-  const match = /^(0|[1-9]\d{0,5})(?:_([0-3])of([2-4]))?$/.exec(id.slice(prefix.length));
-  if (!match) return;
-  const slot = Number(match[1]) + 1;
-  if (!match[2]) return { slot };
-  const index = Number(match[2]), count = Number(match[3]);
-  if (index < count) return { slot, cell: `第 ${index + 1}/${count} 格` };
-}
-
 export function previewCad(ws: Workspace, write: PageWrite) {
   const target = write.target;
   if (target.kind !== "panel" || write.projectId !== ws.projectId || write.state.kind === "reverted") return;

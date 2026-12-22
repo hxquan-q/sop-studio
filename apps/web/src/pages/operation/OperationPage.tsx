@@ -1,5 +1,5 @@
 import { FileText, GitCompare, ImagePlus, PanelRightClose, PanelRightOpen, PencilLine, Star } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { WorkbenchPageHeader, WorkbenchState } from "@/components/workbench";
@@ -31,7 +31,7 @@ import { OperationStatus } from "./OperationStatus";
 import { PreviewProvider } from "./preview";
 import { ProposalSection, usePageProposals } from "./ProposalSection";
 import { RecipeEditor } from "./RecipeEditor";
-import { ModelViewer, WorkbenchModelDialog } from "./ModelViewer";
+import { LazyModelViewer, ModelViewerFallback, WorkbenchModelDialog } from "./WorkbenchModelDialog";
 import type { Vec3 } from "./modelFrame";
 import { focusGroups, pickedFocus, RenderForm, type FocusFill } from "./RenderForm";
 import { RenderStatus } from "./RenderStatus";
@@ -106,11 +106,11 @@ function OperationList({ route, activeId, pageOps, openOn }: {
             key={operation.id}
             ref={active ? activeRef : undefined}
             href={routeHref({ page: "operation", operationId: operation.id })}
-            className="grid gap-0.5 rounded-md border-0 px-2 py-1.5 outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=page]:bg-sidebar-accent"
+            className="grid gap-0.5 rounded-md border-0 px-2 py-1.5 outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=page]:bg-sidebar-accent aria-[current=page]:shadow-[inset_2px_0_0_var(--primary)]"
             aria-current={active ? "page" : undefined}
           >
             <span className="flex items-center gap-1.5 *:last:ml-auto">
-              <code className="w-6 font-mono text-[11px] font-medium text-muted-foreground">{operation.code}</code>
+              <code className="shrink-0 whitespace-nowrap font-mono text-[11px] font-medium text-muted-foreground">{operation.code}</code>
               {operation.keyStation && <Star className="size-3 fill-current text-warning" aria-label="关键工位" />}
               {pageOps.has(operation.id) && <FileText className="size-3 text-muted-foreground" aria-label="有页面" />}
               <CommentCount count={openOn(operation.id)} />
@@ -125,6 +125,23 @@ function OperationList({ route, activeId, pageOps, openOn }: {
 }
 
 type Dock = { kind: "recipe" | "render" | "inspect" } | { kind: "field" | "artifact"; target: FieldRef };
+
+function revealPanel(sheet: HTMLElement, id: string, focus = false) {
+  const matches = Array.from(sheet.querySelectorAll<HTMLElement>("[data-sheet-panel]"))
+    .filter(panel => panel.dataset.sheetPanel === id);
+  const panel = matches.length === 1 ? matches[0] : undefined;
+  if (!panel) return false;
+  if (focus) {
+    panel.focus({ preventScroll: true });
+    if (document.activeElement !== panel) return false;
+  }
+  const bounds = panel.getBoundingClientRect();
+  const top = bounds.top - sheet.getBoundingClientRect().top - sheet.clientTop;
+  if (sheet.clientHeight > 0 && (top < 0 || top + bounds.height > sheet.clientHeight)) {
+    sheet.scrollBy({ top: top + (bounds.height - sheet.clientHeight) / 2, behavior: "instant" });
+  }
+  return true;
+}
 
 function PageWorkspace({
   operation, page, pages, project, library, review, assetUrl, authoring, render, drafts,
@@ -181,8 +198,10 @@ function PageWorkspace({
   const commentDraft = useCommentDraft();
 
   useEffect(() => {
-    if (panelFocus) setDock({ kind: "artifact", target: { kind: "panel", id: panelFocus.id } });
-    else setDock((current) => current?.kind === "artifact" ? null : current);
+    if (panelFocus) {
+      setPaperMode(true);
+      setDock({ kind: "artifact", target: { kind: "panel", id: panelFocus.id } });
+    } else setDock((current) => current?.kind === "artifact" ? null : current);
   }, [panelFocus]);
 
   const leaveArtifact = useCallback(() => {
@@ -211,21 +230,7 @@ function PageWorkspace({
         sheet.scrollTop = saved.top;
         sheet.scrollLeft = saved.left;
       }
-      if (linkedPanel && sheet?.isConnected && window.location.hash === paperHref) {
-        // 只在同一张已校验的纸面返回同一个图位，不滚动画布或相邻栏。
-        const matches = Array.from(sheet.querySelectorAll<HTMLElement>("[data-sheet-panel]"))
-          .filter((panel) => panel.dataset.sheetPanel === linkedPanel);
-        const panel = matches.length === 1 ? matches[0] : undefined;
-        panel?.focus({ preventScroll: true });
-        if (panel && document.activeElement === panel) {
-          const bounds = panel.getBoundingClientRect();
-          const top = bounds.top - sheet.getBoundingClientRect().top - sheet.clientTop;
-          if (sheet.clientHeight > 0 && (top < 0 || top + bounds.height > sheet.clientHeight)) {
-            sheet.scrollBy({ top: top + (bounds.height - sheet.clientHeight) / 2, behavior: "instant" });
-          }
-          return;
-        }
-      }
+      if (linkedPanel && sheet?.isConnected && window.location.hash === paperHref && revealPanel(sheet, linkedPanel, true)) return;
       const trigger = opener.current;
       (trigger?.isConnected ? trigger : inspectButton.current)?.focus({ preventScroll: true });
     });
@@ -237,7 +242,8 @@ function PageWorkspace({
   }
   useEffect(() => {
     if (dock) aside.current?.focus({ preventScroll: true });
-  }, [dock]);
+    if (dock?.kind === "artifact" && panelFocus && paper.current) revealPanel(paper.current, panelFocus.id);
+  }, [dock, panelFocus]);
 
   const tabs: InspectorTab[] = [{ value: "page", label: "页面", content: <PageSection page={page} cells={cells} /> }];
   if (cells.length) tabs.push({ value: "changes", label: "改动", count: cells.length,
@@ -253,11 +259,12 @@ function PageWorkspace({
     content: commentSection });
 
   const summary = stateSummary(operation.state);
+  const pending = cells.length + findings.length + openCount(comments);
 
   return <PreviewProvider value={{ selected, select, flagged, drafts: cells, compare }}>
     <div className="flex min-w-0 shrink-0 flex-col border-b border-border bg-background">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-1.5 @min-[42rem]/opmain:px-4">
-        {(liveWorksheet || area) && <Button size="sm" variant="outline" disabled={compare || editing} aria-pressed={paperMode}
+        {(liveWorksheet || area) && <Button size="sm" variant="outline" disabled={compare || editing || Boolean(panelFocus)} aria-pressed={paperMode}
           onClick={() => setPaperMode(value => !value)}>{paperMode ? "工作表视图" : "纸面预览"}</Button>}
         <div role="group" aria-label="工序操作" className="flex min-w-0 flex-wrap items-center gap-1.5">
           {authoring && <>
@@ -271,12 +278,14 @@ function PageWorkspace({
             </Button> : <Badge variant="outline" className="text-muted-foreground">{render ? "未配置图位" : "工序图不可用"}</Badge>}
             {render && <WorkbenchModelDialog projectId={project.id} disabled={editing || authoring.locked} />}
           </>}
-          <Button ref={inspectButton} type="button" variant="ghost" size="sm" aria-expanded={dock?.kind === "inspect"}
+          <Button ref={inspectButton} type="button" variant="ghost" size="sm" aria-label="检查器" aria-expanded={dock?.kind === "inspect"}
             aria-controls={dock ? dockId : undefined} disabled={editing} onClick={(event) => {
               if (dock?.kind === "inspect") closeDock();
               else openDock({ kind: "inspect" }, event.currentTarget);
             }}>
             <PanelRightOpen data-icon="inline-start" />检查器
+            {pending > 0 && <span aria-hidden="true"
+              className="ml-0.5 inline-flex min-w-4 items-center justify-center rounded-full bg-muted px-1 text-[11px] leading-4 text-muted-foreground tabular-nums">{pending}</span>}
           </Button>
         </div>
       </div>
@@ -298,10 +307,12 @@ function PageWorkspace({
         className={cn("min-w-0 overflow-auto overscroll-contain bg-canvas p-2 pb-6 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring @min-[32rem]/opmain:p-4 @min-[56rem]/opmain:p-6",
           gridMode && "overflow-hidden p-0 pb-0 @min-[32rem]/opmain:p-0 @min-[56rem]/opmain:p-0", dock && "@max-[54rem]/opmain:hidden")}>
         {dock?.kind === "render" && authoring && render && (
-          <ModelViewer projectId={project.id}
-            focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
-            onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))}
-            onView={onView} />
+          <Suspense fallback={<ModelViewerFallback />}>
+            <LazyModelViewer projectId={project.id}
+              focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
+              onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))}
+              onView={onView} />
+          </Suspense>
         )}
         {gridMode && liveWorksheet ? <LiveWorksheet projectId={project.id} page={page} assetUrl={assetUrl} cell={cell} visit={visit} /> :
           gridMode && map && area ? <Worksheet page={page} map={map} area={area} assetUrl={assetUrl} /> :
@@ -385,7 +396,7 @@ export function OperationPage({ project, library, review, pages, operationId, pa
       openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
     <div className="@container/opmain flex min-h-0 min-w-0 flex-col">
       <WorkbenchPageHeader focusKey={`operation:${operation.id}`} className="shrink-0 border-b border-border bg-background px-4 py-2.5 @min-[42rem]/opmain:px-5" title={operation.name} meta={<>
-        <code className="w-6 font-mono text-[11px] text-muted-foreground">{operation.code}</code>
+        <code className="shrink-0 whitespace-nowrap font-mono text-[11px] text-muted-foreground">{operation.code}</code>
         <span>{operationKindLabels[operation.kind]}</span>
         <StateBadge state={operation.state} />
       </>} actions={project.route.length > 1 ? <OperationNavigator route={project.route} active={operation} /> : undefined} />

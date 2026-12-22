@@ -32,6 +32,7 @@ fn check_rows(record: &IngestRecord, registrations: &mut HashMap<String, Registr
 pub(in crate::mcp) struct Route {
     pub operations: Vec<sop_model::Operation>,
     pub registrations: std::collections::BTreeMap<String, Registration>,
+    pub paths_by_operation: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub summary: Value,
 }
 
@@ -59,6 +60,8 @@ pub(in crate::mcp) fn check(
         .collect();
     let record = ingest(store, pid)?;
     let mut registrations = HashMap::new();
+    let mut paths_by_operation =
+        std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
     for page in store.pages(pid)? {
         let Some(&position) = positions.get(page.operation_id.as_str()) else {
             continue;
@@ -81,6 +84,10 @@ pub(in crate::mcp) fn check(
                 .and_then(|r| archived_material(r, material))
                 .map(|line| line.row);
             for path in registered_paths(material) {
+                paths_by_operation
+                    .entry(page.operation_id.clone())
+                    .or_default()
+                    .insert(path.clone());
                 registrations
                     .entry(path)
                     .and_modify(|r| *r = Registration::Conflict)
@@ -116,6 +123,7 @@ pub(in crate::mcp) fn check(
     Ok(Route {
         operations: route.into_iter().cloned().collect(),
         registrations: registrations.into_iter().collect(),
+        paths_by_operation,
         summary,
     })
 }

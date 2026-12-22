@@ -114,9 +114,9 @@ export function Changed({ target, children }: { target: FieldRef; children: Reac
   const cell = compare ? cellFor(drafts, target) : undefined;
   if (!cell) return children;
   return (
-    <span>
-      {cell.before && <s className="mr-1.5 text-muted-foreground">{cell.before}</s>}
-      {cell.after && <ins className="font-semibold text-review no-underline">{cell.after}</ins>}
+    <span className="inline-flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
+      {cell.before && <s className="rounded-xs bg-destructive-soft/60 px-1 line-through text-muted-foreground">{cell.before}</s>}
+      {cell.after && <ins className="rounded-xs bg-review-soft px-1 font-semibold text-review no-underline">{cell.after}</ins>}
     </span>
   );
 }

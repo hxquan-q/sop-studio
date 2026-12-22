@@ -344,10 +344,10 @@ pub fn builtin_layout(template_sheet: &str) -> Result<(Layout, Vec<u8>)> {
             issues.join("；")
         )));
     }
-    let (layout, mapping) = register_checkboxes(&layout, &checkboxes);
-    let bytes = extract_template_removing(&book, template_sheet, &layout, &mapping, &[])?
-        .to_package(template_sheet, &layout)?
-        .to_bytes()?;
+    let (mut layout, mapping) = register_checkboxes(&layout, &checkboxes);
+    let template = extract_template_removing(&book, template_sheet, &layout, &mapping, &[])?;
+    layout.map.steps_capacity = template.step_capacity(&layout)?;
+    let bytes = template.to_package(template_sheet, &layout)?.to_bytes()?;
     Template::open(&bytes)?;
     Ok((layout, bytes))
 }

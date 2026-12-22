@@ -1053,7 +1053,17 @@ impl Renderer {
                 tip: shot.orbit.project(point, size[0], size[1]),
                 anchored: hit.is_some(),
             };
-            instances.push((name, join(&part.path), mark));
+            instances.push(CalloutInstance {
+                name,
+                path: join(&part.path),
+                label_definition: match part.definitions.as_slice() {
+                    [definition] if explicit_label(target, request.style).is_some() => {
+                        Some(definition.id)
+                    }
+                    _ => None,
+                },
+                mark,
+            });
         }
         let occlusions = shot
             .sights
@@ -1078,10 +1088,19 @@ impl Renderer {
             let found = occlusions.iter().find(|item| item.focus == path)?;
             Some(found.blockers.join("、"))
         };
-        let (mut marks, mut missed) = callout_marks(&instances, false, &blocked_by);
+        let grouping = match request.purpose {
+            ViewPurpose::LocalAssembly => CalloutGrouping::Explicit,
+            _ => CalloutGrouping::None,
+        };
+        let (mut marks, mut missed) = callout_marks(&instances, grouping, &blocked_by);
         let mut layout = plan::layout(request.rect, size, &request.view_id, &marks);
-        if layout.crowded {
-            (marks, missed) = callout_marks(&instances, true, &blocked_by);
+        if layout.crowded
+            && !matches!(
+                request.purpose,
+                ViewPurpose::LocalAssembly | ViewPurpose::PerHole
+            )
+        {
+            (marks, missed) = callout_marks(&instances, CalloutGrouping::ByName, &blocked_by);
             layout = plan::layout(request.rect, size, &request.view_id, &marks);
         }
         findings.extend(missed);
@@ -1725,6 +1744,19 @@ fn image_size(rect: Rect) -> [u32; 2] {
     [side(width), side(height)]
 }
 
+fn explicit_label(target: &crate::FocusTarget, style: Option<RenderStyle>) -> Option<&str> {
+    let text = target.label.as_deref()?;
+    let text = if style == Some(RenderStyle::AccentModel) {
+        LABEL_GROUP_COLORS
+            .iter()
+            .find_map(|(prefix, _)| text.strip_prefix(prefix))
+            .unwrap_or(text)
+    } else {
+        text
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn callout_labels(
     parts: &[Part],
     targets: &[crate::FocusTarget],
@@ -1734,20 +1766,7 @@ fn callout_labels(
         .iter()
         .zip(targets)
         .map(|(part, target)| {
-            let label = target
-                .label
-                .as_deref()
-                .map(|text| {
-                    if style == Some(RenderStyle::AccentModel) {
-                        LABEL_GROUP_COLORS
-                            .iter()
-                            .find_map(|(prefix, _)| text.strip_prefix(prefix))
-                            .unwrap_or(text)
-                    } else {
-                        text
-                    }
-                })
-                .filter(|text| !text.trim().is_empty());
+            let label = explicit_label(target, style);
             (
                 part,
                 label.is_some(),
@@ -1771,33 +1790,70 @@ fn callout_labels(
         .collect()
 }
 
-/// 每个焦点件一个标注；`merge` 时同名焦点件合成一个标注，指向其中拾取命中、标注 ID 最小的
-/// 一件，与焦点顺序无关。另返回未命中焦点件的待核项。
+struct CalloutInstance {
+    name: String,
+    path: String,
+    label_definition: Option<u64>,
+    mark: Mark,
+}
+
+enum CalloutGrouping {
+    None,
+    Explicit,
+    ByName,
+}
+
+struct CalloutGroup<'a> {
+    key: Option<(&'a str, Option<u64>)>,
+    representative: &'a Mark,
+    count: usize,
+    missed: Vec<&'a str>,
+}
+
+/// 合并组指向拾取命中、标注 ID 最小的一件，与焦点顺序无关。
 fn callout_marks(
-    instances: &[(String, String, Mark)],
-    merge: bool,
+    instances: &[CalloutInstance],
+    grouping: CalloutGrouping,
     blocked_by: &dyn Fn(&str) -> Option<String>,
 ) -> (Vec<Mark>, Vec<Finding>) {
-    // (件名, 指向的那一件, 件数, 未命中的实例路径)
-    let mut groups: Vec<(&str, &Mark, usize, Vec<&str>)> = Vec::new();
-    for (name, path, mark) in instances {
-        let missed: Vec<&str> = if mark.anchored { vec![] } else { vec![path] };
-        match groups.iter().position(|group| merge && group.0 == name) {
-            Some(index) => {
-                let (_, kept, count, missing) = &mut groups[index];
-                *count += 1;
-                missing.extend(missed);
-                if (mark.anchored, Reverse(&mark.id)) > (kept.anchored, Reverse(&kept.id)) {
-                    *kept = mark;
-                }
+    let mut groups: Vec<CalloutGroup<'_>> = Vec::new();
+    for CalloutInstance {
+        name,
+        path,
+        label_definition,
+        mark,
+    } in instances
+    {
+        let key = match grouping {
+            CalloutGrouping::None => None,
+            CalloutGrouping::Explicit => label_definition.map(|id| (name.as_str(), Some(id))),
+            CalloutGrouping::ByName => Some((name.as_str(), None)),
+        };
+        let missed = if mark.anchored {
+            vec![]
+        } else {
+            vec![path.as_str()]
+        };
+        if let Some(group) = key.and_then(|key| groups.iter_mut().find(|g| g.key == Some(key))) {
+            group.count += 1;
+            group.missed.extend(missed);
+            let kept = group.representative;
+            if (mark.anchored, Reverse(&mark.id)) > (kept.anchored, Reverse(&kept.id)) {
+                group.representative = mark;
             }
-            None => groups.push((name, mark, 1, missed)),
+        } else {
+            groups.push(CalloutGroup {
+                key,
+                representative: mark,
+                count: 1,
+                missed,
+            });
         }
     }
     let mut findings = Vec::new();
     let marks = groups
         .into_iter()
-        .map(|(name, kept, count, missed)| {
+        .map(|CalloutGroup { key, representative: kept, count, missed }| {
             if !missed.is_empty() {
                 let blockers: Vec<String> = missed
                     .iter()
@@ -1837,7 +1893,11 @@ fn callout_marks(
             }
             let mut mark = kept.clone();
             if count > 1 {
-                mark.text = format!("{name} ×{count}");
+                let label = match grouping {
+                    CalloutGrouping::Explicit => &kept.text,
+                    _ => key.map(|(name, _)| name).unwrap_or(&kept.text),
+                };
+                mark.text = format!("{label} ×{count}");
             }
             mark
         })
@@ -2772,8 +2832,46 @@ mod tests {
     }
 
     #[test]
+    fn local_assembly_groups_explicit_labels_but_per_hole_keeps_them() -> TestResult {
+        let mut order = request(None, None);
+        order.context.clear();
+        order.focus = (0..2)
+            .map(|index| crate::FocusTarget {
+                occurrence: format!("1/{}", SPREAD_FROM + index),
+                label: Some("M4×12螺钉".into()),
+            })
+            .collect();
+        order.purpose = ViewPurpose::LocalAssembly;
+        let (distinct, _, _) = render_with(nearest_spread, &order)?;
+        assert_eq!(distinct.callouts.len(), 2, "同名但不同组件不能合并");
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut fake = Fake::new(&world, png(true)?, nearest_spread);
+        fake.shared_component = Some(10);
+        let mut renderer = fake.renderer(dir.path());
+        let assembly = renderer.render(&order)?;
+        assert_eq!(assembly.view.anchors.len(), 2);
+        assert_eq!(assembly.callouts.len(), 1);
+        assert_eq!(assembly.callouts[0].text, "M4×12螺钉 ×2");
+
+        order.purpose = ViewPurpose::PerHole;
+        let per_hole = renderer.render(&order)?;
+        assert_eq!(per_hole.view.anchors, assembly.view.anchors);
+        assert_eq!(per_hole.callouts.len(), 2);
+        assert!(per_hole.callouts.iter().all(|c| c.text == "M4×12螺钉"));
+        order.purpose = ViewPurpose::LocalAssembly;
+        order.style = Some(RenderStyle::AccentModel);
+        for target in &mut order.focus {
+            target.label = Some("1:".into());
+        }
+        assert_eq!(renderer.render(&order)?.callouts.len(), 2, "空标签不能合并");
+        Ok(())
+    }
+
+    #[test]
     fn many_focus_parts_pick_in_batches_and_share_one_callout() -> TestResult {
         let mut many = request(None, None);
+        many.purpose = ViewPurpose::Foolproof;
         many.context.clear();
         many.focus = (0..SPREAD_COUNT)
             .map(|index| crate::FocusTarget {

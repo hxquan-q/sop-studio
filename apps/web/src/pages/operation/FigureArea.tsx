@@ -16,9 +16,10 @@ function boxStyle(rect: Rect, bounds: Rect) {
   return { left: `${box.left}%`, top: `${box.top}%`, width: `${box.width}%`, height: `${box.height}%` };
 }
 
-export function FigureArea({ panels, callouts, assetUrl = fixtureUrl }: { panels: Panel[]; callouts: Callout[]; assetUrl?: (path: string) => string }) {
+export function FigureArea({ panels, callouts, assetUrl = fixtureUrl, bounds = figureBounds(panels, callouts) }: {
+  panels: Panel[]; callouts: Callout[]; assetUrl?: (path: string) => string; bounds?: Rect | null;
+}) {
   const { selected, drafts } = usePreview();
-  const bounds = figureBounds(panels, callouts);
   if (!bounds) {
     return (
       <div className="grid place-items-center rounded-xs border border-dashed border-input bg-muted/30 px-4 py-10 text-xs text-muted-foreground">

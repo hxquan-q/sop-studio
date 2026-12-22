@@ -103,10 +103,39 @@ impl Store {
             .db
             .query_row("SELECT body FROM library WHERE id = 1", [], |r| r.get(0))
             .optional()?;
-        match body {
-            Some(b) => from_json(&b),
-            None => Err(StoreError::NotFound("公司库".into())),
+        let body = body.ok_or_else(|| StoreError::NotFound("公司库".into()))?;
+        let mut library: CompanyLibrary = from_json(&body)?;
+        for layout in &mut library.layouts {
+            if layout.map.steps_capacity.is_none() {
+                layout.map.steps_capacity = self.archived_step_capacity(layout);
+            }
         }
+        Ok(library)
+    }
+
+    /// 旧库（含原装 A3）从已归档且仍匹配摘要的母版恢复步骤容量，不改写历史库或工作簿。
+    fn archived_step_capacity(
+        &self,
+        layout: &sop_model::Layout,
+    ) -> Option<sop_model::StepCapacity> {
+        let filename = layout
+            .template_file
+            .strip_prefix("templates/")?
+            .strip_suffix(".xlsx")?;
+        let (_, digest) = filename.rsplit_once('-')?;
+        if digest.len() != 12 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let path = self.library_file(&layout.template_file).ok()?;
+        let bytes = fs::read(path).ok()?;
+        if crate::layout_draft::template_rel(&layout.id, &bytes) != layout.template_file {
+            return None;
+        }
+        sop_writer::Template::open(&bytes)
+            .ok()?
+            .step_capacity(layout)
+            .ok()
+            .flatten()
     }
 
     pub fn put_library(&self, library: &CompanyLibrary) -> Result<()> {

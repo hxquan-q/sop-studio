@@ -299,6 +299,9 @@ impl Store {
         let template =
             sop_writer::extract_template_removing(book, sheet_name, layout, mapping, &removed)
                 .map_err(|e| StoreError::Invalid(format!("抽取母版失败：{e}")))?;
+        layout.map.steps_capacity = template
+            .step_capacity(layout)
+            .map_err(|e| StoreError::Invalid(format!("登记步骤区容量失败：{e}")))?;
         let bytes = template
             .to_package(TEMPLATE_SHEET, layout)
             .and_then(|pkg| pkg.to_bytes())

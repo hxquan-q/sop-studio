@@ -17,7 +17,9 @@ pub enum WriteError {
     Template(String),
     #[error("单元格引用无效：{0}")]
     CellRef(String),
-    #[error("工序页 {page} 的{table}第 {seq} 行超出模板容量 {capacity} 行，请合并或删减后重新生成")]
+    #[error(
+        "工序页 {page} 的{table}第 {seq} 行超出模板容量 {capacity} 行，请核对版式和表格内容后重新生成"
+    )]
     TableOverflow {
         page: String,
         table: &'static str,
@@ -33,6 +35,10 @@ pub enum WriteError {
         limit: usize,
         kind: &'static str,
     },
+    #[error("工序页 {page} 的版式不能容纳第 {step} 步，请调整步骤区版式")]
+    NoStepSpace { page: String, step: usize },
+    #[error("工序页 {page} 的{location}含有乱码替换字符（U+FFFD），请核对原文后重新生成")]
+    InvalidText { page: String, location: String },
     #[error("页面数据无法写入：{0}")]
     InvalidPage(String),
     #[error("读取图片 {path} 失败：{source}")]
@@ -43,6 +49,23 @@ pub enum WriteError {
 }
 
 pub type Result<T> = std::result::Result<T, WriteError>;
+
+impl From<sop_model::PaginationError> for WriteError {
+    fn from(err: sop_model::PaginationError) -> Self {
+        match err {
+            sop_model::PaginationError::NoMaterialSlots { page_id, seq } => Self::TableOverflow {
+                page: page_id,
+                table: "物料",
+                seq,
+                capacity: 0,
+            },
+            sop_model::PaginationError::NoStepSpace { page_id, step } => Self::NoStepSpace {
+                page: page_id,
+                step,
+            },
+        }
+    }
+}
 
 impl From<quick_xml::Error> for WriteError {
     fn from(e: quick_xml::Error) -> Self {

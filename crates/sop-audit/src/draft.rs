@@ -1,13 +1,14 @@
 //! 导入项目的结构缺项，以及从实际工作表读到的草稿标识。
 
 use sop_model::{
-    DRAFT_LABEL, FieldRef, Finding, HeaderField, HeaderFlag, Layout, Page, Project, Severity,
-    SheetField, SourceKind, TextSection,
+    DRAFT_LABEL, FieldRef, Finding, HeaderField, HeaderFlag, Layout, Page, PhysicalSheetKind,
+    Project, Severity, SheetField, Source, SourceKind, TextSection,
 };
 
 use crate::error::Result;
 use crate::expect::field_cell;
 use crate::read;
+use crate::rules::issue_id;
 use crate::workbook::Sheet;
 
 const STEPS: FieldRef = FieldRef::Text {
@@ -102,6 +103,7 @@ pub(crate) fn sheet_findings(
     page: &Page,
     sheet: &Sheet,
     ingested: bool,
+    kind: PhysicalSheetKind,
 ) -> Result<Vec<Finding>> {
     let mut out = Vec::new();
     if let Some(at) = field_cell(layout, SheetField::OperationName)?
@@ -116,9 +118,17 @@ pub(crate) fn sheet_findings(
             "工作表标有草稿，不得放行",
         );
         finding.actual = Some(DRAFT_LABEL.to_owned());
+        if kind != PhysicalSheetKind::Primary {
+            finding.id = issue_id(page, kind, "draft:marker");
+            finding.sources.push(Source {
+                kind: SourceKind::ControlledSop,
+                reference: format!("{}!{at}", page.sheet_name),
+                note: None,
+            });
+        }
         out.push(finding);
     }
-    if ingested {
+    if ingested && kind == PhysicalSheetKind::Primary {
         match field_cell(layout, SheetField::Steps)? {
             None => out.push(missing(
                 page,
