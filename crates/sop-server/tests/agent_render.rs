@@ -2442,7 +2442,13 @@ async fn assembly_sequence_scans_once_and_exports_the_solved_order() -> Result {
         .await?;
     assert_ne!(fresh["graphId"], graph["graphId"]);
     export["graphId"] = fresh["graphId"].clone();
-    studio.tool("cad_route_draft", export, false).await?;
+    let refused = studio.tool("cad_route_draft", export, false).await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|text| text.contains("装配图已重查")),
+        "{refused}"
+    );
     studio
         .tool("cad_route_draft", json!({"graphId":fresh["graphId"]}), true)
         .await?;

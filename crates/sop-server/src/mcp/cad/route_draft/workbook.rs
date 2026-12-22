@@ -352,6 +352,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "件数",
         "杆头通道",
         "须先于这些后装件",
+        "已在位的遮挡件",
         "整体装入的子装配编号",
         "已登记工序 ID",
         "登记顺序不符处数",
@@ -670,6 +671,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                     r["memberCount"],
                     label(&r["access"]),
                     joined(&r["mustPrecede"]),
+                    joined(&r["coveredBy"]),
                     r["subassembly"],
                     operations,
                     r["routeIssueCount"],
@@ -793,6 +795,11 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
             "未归组的实例",
             order["unassignedInstances"],
             "不知道紧固对象或身份有冲突，未排入装配顺序"
+        ]));
+        summary.push(json!([
+            "被在位零件遮住的紧固步骤",
+            order["fastenStepsCovered"],
+            "所列时点够不着，须与拆不开的零件一起核对"
         ]));
         summary.push(json!([
             "未查杆头通道的紧固步骤",

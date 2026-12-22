@@ -51,19 +51,19 @@ pub(super) struct Step {
     pub inner: Option<usize>,
     /// 装入后才能安装的零件，来自所选方向的阻挡或对紧固件的遮挡。
     pub later: BTreeSet<usize>,
+    /// 此时已在位、仍遮住该紧固件的零件。
+    pub hidden: BTreeSet<usize>,
 }
 
-pub(super) fn solve(mut p: Problem) -> Vec<Step> {
+pub(super) fn solve(p: Problem) -> Vec<Step> {
     let mut steps = Vec::new();
     let mut next = 1;
     let (all, unseen): (BTreeSet<_>, BTreeSet<_>) =
         (0..p.size.len()).partition(|&n| p.observed.iter().any(|d| d[n]));
-    for joint in &mut p.joints {
-        joint.hosts.retain(|n| all.contains(n));
-    }
     let p = &p;
-    let (joints, orphans): (BTreeSet<_>, BTreeSet<_>) =
-        (0..p.joints.len()).partition(|&j| !p.joints[j].hosts.is_empty());
+    // 有宿主未取到检查线时，不知道该宿主何时就位，紧固件随它一起待核。
+    let (joints, pending): (BTreeSet<_>, BTreeSet<_>) =
+        (0..p.joints.len()).partition(|&j| p.joints[j].hosts.is_subset(&all));
     // 子装配的内部步骤须排在其整体装入之前。
     let mut stack = vec![(all, joints, 0)];
     let mut blocks = Vec::new();
@@ -77,12 +77,13 @@ pub(super) fn solve(mut p: Problem) -> Vec<Step> {
     let rest = (!unseen.is_empty()).then(|| Action::Unsampled(unseen.into_iter().collect()));
     steps.extend(
         rest.into_iter()
-            .chain(orphans.into_iter().map(Action::Tighten))
+            .chain(pending.into_iter().map(Action::Tighten))
             .map(|action| Step {
                 action,
                 assembly: 0,
                 inner: None,
                 later: BTreeSet::new(),
+                hidden: BTreeSet::new(),
             }),
     );
     steps
@@ -102,11 +103,19 @@ fn peel(
         assembly: id,
         inner,
         later,
+        hidden: BTreeSet::new(),
     };
-    // 只列已移出的遮挡件，它们在装配时排在后面。
-    let covered = |j: usize, left: &BTreeSet<usize>| -> BTreeSet<usize> {
-        let covers = p.joints[j].covers.intersection(&whole);
-        covers.filter(|n| !left.contains(n)).copied().collect()
+    // 已移出的遮挡件在装配时排在后面，仍在位的已经先装好。
+    let fasten = |action, j: usize, left: &BTreeSet<usize>| {
+        let covers = p.joints[j].covers.intersection(&whole).copied();
+        let (hidden, later) = covers.partition(|n| left.contains(n));
+        Step {
+            action,
+            assembly: id,
+            inner: None,
+            later,
+            hidden,
+        }
     };
     let mut removed = Vec::new();
     while left.len() > 1 {
@@ -133,7 +142,7 @@ fn peel(
         }
         for j in before {
             joints.remove(&j);
-            removed.push(step(Action::Tighten(j), None, covered(j, &left)));
+            removed.push(fasten(Action::Tighten(j), j, &left));
         }
         let later = parts
             .iter()
@@ -165,11 +174,11 @@ fn peel(
         ));
         for j in after {
             joints.remove(&j);
-            removed.push(step(Action::Prefit(j), None, covered(j, &left)));
+            removed.push(fasten(Action::Prefit(j), j, &left));
         }
     }
     for j in joints {
-        removed.push(step(Action::Tighten(j), None, covered(j, &left)));
+        removed.push(fasten(Action::Tighten(j), j, &left));
     }
     let rest: Vec<_> = left.into_iter().collect();
     match rest.as_slice() {
@@ -397,6 +406,34 @@ mod tests {
         let tighten = at(&|a| *a == Action::Tighten(0));
         let cover = at(&|a| matches!(a, Action::Place { parts, exit: 1, .. } if parts == &[2]));
         assert!(tighten.is_some() && tighten < cover);
+    }
+
+    #[test]
+    fn joint_with_an_unsampled_host_is_not_fitted_to_the_other_host() {
+        let joint = Joint {
+            hosts: BTreeSet::from([1, 2]),
+            covers: BTreeSet::from([0]),
+        };
+        let mut p = problem(3, &[(0, 1)], vec![joint]);
+        for d in &mut p.observed {
+            d[2] = false;
+        }
+        let steps = solve(p);
+        assert_eq!(placed(&steps), [vec![0], vec![1]]);
+        assert_eq!(steps[2].action, Action::Unsampled(vec![2]));
+        assert_eq!(steps[3].action, Action::Tighten(0));
+    }
+
+    #[test]
+    fn fastener_hidden_inside_a_locked_set_names_its_cover() {
+        let joint = Joint {
+            hosts: BTreeSet::from([0]),
+            covers: BTreeSet::from([1]),
+        };
+        let steps = solve(problem(2, &[(0, 1), (1, 0)], vec![joint]));
+        assert_eq!(steps[0].action, Action::Locked(vec![0, 1]));
+        assert_eq!(steps[1].hidden, BTreeSet::from([1]));
+        assert!(steps[1].later.is_empty());
     }
 
     #[test]

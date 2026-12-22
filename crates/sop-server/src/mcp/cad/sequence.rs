@@ -92,11 +92,12 @@ impl Relations {
         }
     }
 
-    /// `spans` 是一条线上各实例首末表面沿轴的位置。
-    fn add(&mut self, axis: usize, spans: &[(Item, [f64; 2])]) {
+    /// `spans` 是一条线上各实例首末表面沿轴的位置。只对两件取的线看不到其他实例，
+    /// 不计入命中线数，否则会被当成整机未见阻挡的依据。
+    fn add(&mut self, axis: usize, spans: &[(Item, [f64; 2])], whole: bool) {
         for (i, &(item, a)) in spans.iter().enumerate() {
             let Item::Part(p) = item else { continue };
-            self.lines[axis][p] += 1;
+            self.lines[axis][p] += usize::from(whole);
             for (j, &(other, b)) in spans.iter().enumerate() {
                 if i == j {
                     continue;
@@ -226,8 +227,8 @@ fn scan(renderer: &mut Renderer, graph: &Value) -> Result<Scan, RenderError> {
     };
     let mut frames = Vec::new();
     for (k, &axis) in result.axes.clone().iter().enumerate() {
-        let mut frame = Frame::new(k, axis, &result.parts);
-        trace(renderer, &mut result, &index, &mut frame)?;
+        let frame = Frame::new(k, axis, &result.parts);
+        trace(renderer, &mut result, &index, &frame)?;
         frames.push(frame);
     }
     (result.joints, result.joint_groups) = joints(graph, &result.parts)?;
@@ -334,8 +335,6 @@ struct Frame {
     across: [[f64; 3]; 2],
     areas: Vec<[[f64; 2]; 2]>,
     along: Vec<[f64; 2]>,
-    /// 命中全部实体的检查线位置。只对两件取的线不计入。
-    points: Vec<[f64; 2]>,
 }
 
 impl Frame {
@@ -354,7 +353,6 @@ impl Frame {
             across,
             areas: parts.iter().map(|p| across.map(|d| extent(p, d))).collect(),
             along: parts.iter().map(|p| extent(p, axis)).collect(),
-            points: Vec::new(),
         }
     }
 
@@ -387,7 +385,7 @@ fn trace(
     renderer: &mut Renderer,
     scan: &mut Scan,
     index: &HashMap<String, Item>,
-    frame: &mut Frame,
+    frame: &Frame,
 ) -> Result<(), RenderError> {
     let size = |i: usize| -> f64 { frame.areas[i].iter().map(|[lo, hi]| hi - lo).product() };
     let mut queue: Vec<_> = (0..frame.areas.len()).collect();
@@ -408,7 +406,6 @@ fn trace(
             return Ok(());
         }
         cast(renderer, scan, index, frame, &points, None)?;
-        frame.points.extend(points);
     }
 }
 
@@ -454,9 +451,8 @@ fn refine(
             return Ok(());
         }
         for (frame, a, b, area) in pending {
-            let inside = |p: &&[f64; 2]| (0..2).all(|i| p[i] >= area[i][0] && p[i] <= area[i][1]);
-            let known = frame.points.iter().filter(inside).count();
-            let points: Vec<_> = (known + 1..=PAIR_LINES).map(|n| sample(area, n)).collect();
+            // 整机线多挤在小件的位置上，不能抵作这一对的均匀取线。
+            let points: Vec<_> = (1..=PAIR_LINES).map(|n| sample(area, n)).collect();
             let bodies: Vec<_> = [a, b]
                 .iter()
                 .flat_map(|&n| scene.direct_bodies(&scan.parts[n].path))
@@ -517,7 +513,7 @@ fn cast(
             .into_iter()
             .filter_map(|(path, span)| Some((*index.get(path)?, span)))
             .collect();
-        scan.relations.add(frame.k, &spans);
+        scan.relations.add(frame.k, &spans, bodies.is_none());
     }
     Ok(())
 }
@@ -559,6 +555,7 @@ pub(super) fn report(scan: &Scan, checked: &graph::Checked) -> ApiResult<Report>
     let mut largest_locked = 0;
     let mut unchecked_access = 0;
     let mut unsampled = 0;
+    let mut covered = 0;
     for (i, step) in steps.iter().enumerate() {
         let mut row = json!({"kind":"sequenceStep","step":i+1,"assembly":step.assembly,"mustPrecede":paths(&mut step.later.iter().copied())});
         let (kind, members) = match &step.action {
@@ -630,6 +627,10 @@ pub(super) fn report(scan: &Scan, checked: &graph::Checked) -> ApiResult<Report>
         };
         *counts.entry(kind).or_default() += 1;
         row["action"] = json!(kind);
+        if !step.hidden.is_empty() {
+            row["coveredBy"] = json!(paths(&mut step.hidden.iter().copied()));
+            covered += usize::from(kind != "prefit");
+        }
         if let Some(inner) = step.inner {
             row["subassembly"] = json!(inner);
         }
@@ -685,7 +686,7 @@ pub(super) fn report(scan: &Scan, checked: &graph::Checked) -> ApiResult<Report>
         sparse += usize::from(relations.lines.iter().any(|l| l[n] < OWN_LINES));
         rows.push(json!({"kind":"partPath","occurrence":part.path,"name":part.name,"openDirections":open,"directions":directions}));
     }
-    let summary = json!({"parts":scan.parts.len(),"axes":scan.axes,"skippedAxes":scan.skipped_axes,"rays":scan.rays,"kernelWarnings":scan.warnings,"unmappedHits":scan.unmapped,"partsBelowLineTarget":sparse,"partsWithoutOpenDirection":enclosed,"steps":steps.len(),"actions":counts,"lockedParts":locked_parts,"unsampledParts":unsampled,"largestLockedSet":largest_locked,"shallowOverlaps":relations.overlaps.len(),"pairsRechecked":scan.pairs,"groupsWithoutHostPart":groups.len()-joint_groups.len(),"fastenStepsWithoutAccessCheck":unchecked_access,"unassignedInstances":scan.loose,"routeStatus":statuses});
+    let summary = json!({"parts":scan.parts.len(),"axes":scan.axes,"skippedAxes":scan.skipped_axes,"rays":scan.rays,"kernelWarnings":scan.warnings,"unmappedHits":scan.unmapped,"partsBelowLineTarget":sparse,"partsWithoutOpenDirection":enclosed,"steps":steps.len(),"actions":counts,"lockedParts":locked_parts,"unsampledParts":unsampled,"largestLockedSet":largest_locked,"shallowOverlaps":relations.overlaps.len(),"pairsRechecked":scan.pairs,"groupsWithoutHostPart":groups.len()-joint_groups.len(),"fastenStepsWithoutAccessCheck":unchecked_access,"fastenStepsCovered":covered,"unassignedInstances":scan.loose,"routeStatus":statuses});
     let digest = serde_json::to_vec(&(&checked.id, &summary, &rows))
         .map_err(|_| ApiError::internal("不能标识装配顺序"))?;
     Ok(Report {
@@ -772,7 +773,9 @@ mod tests {
                 (Item::Part(2), [6., 6.2]),
                 (Item::Fastener(7), [9., 12.]),
             ],
+            true,
         );
+        r.add(0, &[(Item::Part(0), [0., 5.])], false);
         assert_eq!(r.blockers[0][0], BTreeSet::from([1, 2]));
         assert!(r.blockers[1][0].is_empty());
         assert_eq!(r.blockers[1][1], BTreeSet::from([0, 2]));
