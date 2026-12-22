@@ -799,7 +799,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         summary.push(json!([
             "被在位零件遮住的紧固步骤",
             order["fastenStepsCovered"],
-            "所列时点够不着，须与拆不开的零件一起核对"
+            "所列时点够不着，见「整机装配顺序」表的「已在位的遮挡件」列"
         ]));
         summary.push(json!([
             "未查杆头通道的紧固步骤",
