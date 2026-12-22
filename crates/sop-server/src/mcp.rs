@@ -429,7 +429,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_assembly_sequence",
         access: Access::Main,
-        description: "用含非紧固件的 graphId 批量检查全机零件沿实测轴退出的阻挡，反向拆解求整机装配顺序、装入方向、子装配与紧固时点，对照工序登记列出倒置。大装配首次运行可能超过二十分钟，按 next 传 offset 翻页。locked 是所查方向都拆不开的零件集，须另核。结果为几何候选，不证明路径可通过。用 sequenceId 带入 cad_route_draft 导出 Excel。",
+        description: "用含非紧固件的 graphId 批量检查全机零件沿实测轴退出的阻挡，反向拆解求整机装配顺序、装入方向、子装配与紧固时点，对照工序登记列出倒置。大装配首次运行可能超过二十分钟，按 next 传 offset 翻页。locked 是所查方向都拆不开的零件集，带 narrowContacts 的步骤要越过过盈或擦边才能装入，都须另核。结果为几何候选，不证明路径可通过。用 sequenceId 带入 cad_route_draft 导出 Excel。",
     },
     ToolDef {
         name: "cad_tool_access",
