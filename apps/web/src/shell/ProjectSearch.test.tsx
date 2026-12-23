@@ -95,3 +95,30 @@ it("命令面板支持跳转设置分区、切换主题和防抖搜索消息正�
   fireEvent.click(snippet);
   await waitFor(() => expect(onOpenConversation).toHaveBeenCalledWith(sampleOverview));
 });
+
+it("命令面板为同名项目展示路径提示并支持按路径筛选", async () => {
+  const onSelectProject = vi.fn();
+  const base = { model: "", revision: "", route: [], book: [], views: [], datums: [], substitutions: [] };
+  const first = { ...base, id: "dup-1", name: "同名总成", folder: "/data/north/assembly" };
+  const second = { ...base, id: "dup-2", name: "同名总成", folder: "/data/south/assembly" };
+  render(
+    <TooltipProvider>
+      <ProjectSearch
+        project={first}
+        projects={[first, second]}
+        onOperation={vi.fn()}
+        onRevision={vi.fn()}
+        onSelectProject={onSelectProject}
+      />
+    </TooltipProvider>,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "查找工序或修订" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("/data/north/assembly")).toBeVisible();
+  expect(within(dialog).getByText("/data/south/assembly")).toBeVisible();
+  fireEvent.change(within(dialog).getByPlaceholderText("工序、修订、消息或设置"), { target: { value: "south" } });
+  await waitFor(() => expect(within(dialog).queryByText("/data/north/assembly")).not.toBeInTheDocument());
+  fireEvent.click(within(dialog).getByText("/data/south/assembly"));
+  expect(onSelectProject).toHaveBeenCalledWith("dup-2");
+});

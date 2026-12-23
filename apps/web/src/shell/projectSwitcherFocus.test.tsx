@@ -66,3 +66,29 @@ it("recovers an unknown project without auto-focusing the switcher", async () =>
   expect(await screen.findByRole("heading", { name: alpha.name })).toBeVisible();
   expect(screen.getByRole("button", { name: "切换项目" })).not.toHaveFocus();
 });
+
+it("disambiguates duplicate-name projects with their folder path in the switcher menu", async () => {
+  const first: Project = { ...alpha, id: "dup-1", name: "同名总成", folder: "/data/line-a/assembly" };
+  const second: Project = { ...alpha, id: "dup-2", name: "同名总成", folder: "/data/line-b/assembly" };
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url === "/api/projects") return Response.json([first, second]);
+    if (url.startsWith("/api/render?")) return Response.json({ available: false });
+    const [, id, endpoint] = url.match(/^\/api\/projects\/(dup-1|dup-2)(?:\/(.*))?$/) ?? [];
+    if (id) {
+      if (!endpoint) return Response.json(id === "dup-1" ? first : second);
+      if (endpoint === "pages" || endpoint === "comments") return Response.json([]);
+      if (endpoint === "review") return Response.json({
+        history: { subject: id, revisions: [], diffs: [], audits: [], confirmations: [], signatures: [] },
+        gates: [],
+      });
+    }
+    return new Response(null, { status: 404 });
+  }));
+  window.history.replaceState(null, "", "/?project=dup-1#project");
+  render(<App />);
+  await screen.findByRole("heading", { name: first.name });
+  fireEvent.keyDown(screen.getByRole("button", { name: "切换项目" }), { key: "Enter" });
+  const menu = await screen.findByRole("menu");
+  expect(within(menu).getByText("/data/line-a/assembly")).toBeVisible();
+  expect(within(menu).getByText("/data/line-b/assembly")).toBeVisible();
+});

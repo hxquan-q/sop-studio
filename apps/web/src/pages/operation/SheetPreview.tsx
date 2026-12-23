@@ -236,11 +236,11 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
           <SheetIndex prefix={sheetId} />
         </div>
       </header>
-      <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)] border-b border-border/80 @max-[640px]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)]">
+      <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)] border-b border-border/80 @max-[640px]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)] @max-[640px]/sheet:[&>*:nth-child(-n+3)]:border-b @max-[640px]/sheet:[&>*:nth-child(-n+3)]:border-border/80 @max-[640px]/sheet:[&>*:nth-child(3n)]:border-r-0">
         {headerFields.map((field) => {
           const flag = field === "hsf" || field === "esd" || field === "keyStation";
           return (
-            <Pick key={field} target={{ kind: "header", field }} className="grid border-r border-border/80 last:border-r-0">
+            <Pick key={field} target={{ kind: "header", field }} className="grid grid-rows-[auto_1fr] border-r border-border/80 last:border-r-0">
               <span className={cn("border-b border-border/80 bg-muted/50 px-2 py-[3px] text-xs text-muted-foreground", flag && "text-center")}>
                 {headerFieldLabels[field]}
               </span>

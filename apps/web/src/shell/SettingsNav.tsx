@@ -99,8 +99,8 @@ export function SettingsNav({ route, project, folder, folderStatusUnknown, revis
           <LayoutTemplate /><span className="min-w-0 truncate">版式</span>
         </Row>}
         <Row to={{ page: "settings" }} current={route.page === "settings"} label="模型与设置">
-          <Settings /><span className="min-w-0 flex-1 truncate">模型与设置</span>
-          <span className="hidden min-w-0 truncate text-xs text-muted-foreground @min-[44rem]/frame:inline" title={model}>{model}</span>
+          <Settings /><span className="shrink-0">模型与设置</span>
+          <span className="hidden min-w-0 flex-1 truncate text-right text-xs text-muted-foreground @min-[44rem]/frame:inline" title={model}>{model}</span>
         </Row>
       </Group>
     </nav>

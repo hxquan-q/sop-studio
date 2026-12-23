@@ -35,11 +35,13 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
   const version = [project.model, project.revision].filter(Boolean).join(" · ");
   const infoTrigger = useRef<HTMLButtonElement>(null);
   const launchingFocus = useRef(false);
+  const nameCounts = new Map<string, number>();
+  for (const item of projects) nameCounts.set(item.name, (nameCounts.get(item.name) ?? 0) + 1);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild ref={infoTrigger}>
         <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目"
-          className="h-auto min-h-8 min-w-0 max-w-[min(20rem,calc(100vw-10rem))] gap-1.5 rounded-md px-1.5 py-1 text-left">
+          className="h-auto min-h-8 min-w-0 max-w-full shrink gap-1.5 rounded-md px-1.5 py-1 text-left sm:max-w-[20rem]">
           <FolderKanban data-icon="inline-start" className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="flex min-w-0 flex-1 flex-col items-start gap-0">
             <span className="w-full truncate text-[13px] font-medium leading-4">{project.name}</span>
@@ -59,14 +61,23 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
         <DropdownMenuLabel className="shrink-0">项目</DropdownMenuLabel>
         {projects.length > 0 && <DropdownMenuGroup aria-label="项目列表"
           className="min-h-7 min-w-0 overflow-y-auto overscroll-contain [@media(max-height:11rem)]:overflow-visible">
-          {projects.map((item) => <DropdownMenuItem key={item.id} onSelect={() => {
-            if (item.id !== project.id) launchingFocus.current = true;
-            onSelect(item.id);
-          }}>
-            <FolderKanban />
-            <span className="min-w-0 flex-1 truncate">{item.name}</span>
-            {item.id === project.id && <Check aria-label="当前项目" />}
-          </DropdownMenuItem>)}
+          {projects.map((item) => {
+            const duplicated = (nameCounts.get(item.name) ?? 0) > 1;
+            const hint = duplicated ? (item.folder || [item.model, item.revision].filter(Boolean).join(" · ") || item.id) : undefined;
+            return (
+              <DropdownMenuItem key={item.id} onSelect={() => {
+                if (item.id !== project.id) launchingFocus.current = true;
+                onSelect(item.id);
+              }} className="items-start">
+                <FolderKanban className="mt-0.5 shrink-0" />
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="truncate">{item.name}</span>
+                  {hint && <span className="truncate font-mono text-[11px] text-muted-foreground" title={hint}>{hint}</span>}
+                </span>
+                {item.id === project.id && <Check aria-label="当前项目" className="mt-0.5 shrink-0" />}
+              </DropdownMenuItem>
+            );
+          })}
         </DropdownMenuGroup>}
         {(onEditProject || onOpenFolder || onNewProduct) && <>
           <DropdownMenuSeparator className="shrink-0" />
@@ -147,7 +158,7 @@ export function WorkbenchToolbar({
           <TooltipContent>切换侧栏 <Kbd>Ctrl B</Kbd></TooltipContent>
         </Tooltip>
       )}
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
         <BrandMark className="size-6 shrink-0 rounded-md [&_svg]:size-3.5" />
         <span className={project || onOpenFolder ? "hidden whitespace-nowrap text-[13px] font-semibold tracking-[-0.01em] sm:inline" : "truncate text-[13px] font-semibold tracking-[-0.01em]"}>SOP Studio</span>
         {!project && onOpenFolder && <Button size="sm" variant="outline" onClick={onOpenFolder} aria-label="打开项目文件夹">

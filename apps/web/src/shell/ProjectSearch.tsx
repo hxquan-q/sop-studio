@@ -196,14 +196,25 @@ export function ProjectSearch({
               })}
             </CommandGroup>}
             {projects.length > 1 && <CommandGroup heading="切换项目">
-              {projects.map((item) => (
-                <CommandItem key={item.id} value={`project:${item.id}`} keywords={[item.name]}
-                  onSelect={() => { setOpen(false); onSelectProject?.(item.id); }}>
-                  <FolderKanban aria-hidden="true" className="text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate">{item.name}</span>
-                  {item.id === project?.id && <CommandShortcut>当前</CommandShortcut>}
-                </CommandItem>
-              ))}
+              {(() => {
+                const counts = new Map<string, number>();
+                for (const item of projects) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
+                return projects.map((item) => {
+                  const duplicated = (counts.get(item.name) ?? 0) > 1;
+                  const hint = duplicated ? (item.folder || [item.model, item.revision].filter(Boolean).join(" · ") || item.id) : undefined;
+                  return (
+                    <CommandItem key={item.id} value={`project:${item.id}`} keywords={[item.name, item.folder ?? "", item.model]}
+                      onSelect={() => { setOpen(false); onSelectProject?.(item.id); }}>
+                      <FolderKanban aria-hidden="true" className="shrink-0 text-muted-foreground" />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate">{item.name}</span>
+                        {hint && <span className="truncate font-mono text-[11px] text-muted-foreground">{hint}</span>}
+                      </span>
+                      {item.id === project?.id && <CommandShortcut>当前</CommandShortcut>}
+                    </CommandItem>
+                  );
+                });
+              })()}
             </CommandGroup>}
             {onOpenSettingsSection && <CommandGroup heading="设置">
               {SETTINGS_SECTIONS.map((section) => (
