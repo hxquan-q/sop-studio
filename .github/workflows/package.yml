@@ -1,0 +1,71 @@
+name: Package
+
+# 产出 Windows 安装包和免安装 zip，两者都在本次运行的 artifacts 里。
+on:
+  workflow_dispatch:
+  push:
+    branches: ['build/**']
+
+jobs:
+  windows:
+    name: Windows package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/setup@v3
+        with:
+          runtime: node@24
+          cache: true
+          require-lockfile: true
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-tauri/src-tauri
+
+      - uses: actions/cache@v4
+        with:
+          path: .cache/sidecars
+          key: sidecars-${{ hashFiles('scripts/sidecars.json') }}
+
+      - name: Stage engines
+        run: pnpm stage:sidecars
+
+      - name: Build installer
+        run: pnpm --filter @sop-studio/desktop-tauri tauri build --bundles nsis -- --locked
+
+      # BUILD-COMMIT 记最后一个改过程序内容的提交，只改 .github 的提交不算。
+      - name: Assemble portable
+        shell: pwsh
+        run: |
+          $commit = git log -1 --format=%h --abbrev=7 -- . ':(exclude).github'
+          $src = 'apps/desktop-tauri/src-tauri'
+          $name = "SOP-Studio-$commit"
+          $dir = "out/$name-portable"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item "$src/target/release/sop-studio-desktop.exe" $dir
+          Copy-Item "$src/binaries/rebon-x86_64-pc-windows-msvc.exe" "$dir/rebon.exe"
+          Copy-Item "$src/binaries/solidcraft-cli-x86_64-pc-windows-msvc.exe" "$dir/solidcraft-cli.exe"
+          Copy-Item "$src/binaries/licenses" "$dir/licenses" -Recurse
+          Set-Content "$dir/BUILD-COMMIT.txt" $commit -NoNewline
+          Compress-Archive $dir "out/$name-portable.zip"
+          Copy-Item "$src/target/release/bundle/nsis/*-setup.exe" "out/$name-setup.exe"
+          Get-FileHash out/*.zip, out/*.exe | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content out/SHA256SUMS.txt
+          Get-Content out/SHA256SUMS.txt
+          "NAME=$name" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            out/*.zip
+            out/*.exe
+            out/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
