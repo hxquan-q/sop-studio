@@ -24,10 +24,10 @@ import {
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { ApiError, errorText, projectFileUrl } from "../../lib/api";
-import { getViewer, getViewerJob, pickInstance, prepareViewer } from "../../lib/viewer";
+import { pickInstance } from "../../lib/viewer";
 import type { PickHit } from "../../model/PickHit";
-import type { ViewerStatus } from "../../model/ViewerStatus";
 import { assemblyTree, glbToSolidCraft, solidCraftRay, toNdc, viewDirection, type TreeNode, type Vec3 } from "./modelFrame";
+import { useViewerStatus } from "./useViewerStatus";
 import "./viewer.css";
 
 /** 和出图默认视角一致。 */
@@ -45,83 +45,6 @@ type SceneOptions = {
 } | {
   mode: "inspect"; bounds?: SceneBounds;
 };
-
-function useViewerStatus(projectId: string) {
-  const [status, setStatus] = useState<ViewerStatus>();
-  const [error, setError] = useState("");
-  const [version, setVersion] = useState(0);
-  const [preparing, setPreparing] = useState(false);
-  const [explicitlyOpened, setExplicitlyOpened] = useState(false);
-  const preparingNow = useRef(false);
-  const running = status?.job?.state.kind === "running" ? status.job.id : undefined;
-
-  useEffect(() => {
-    const controller = new AbortController();
-    getViewer(projectId, controller.signal).then(
-      (next) => { if (!controller.signal.aborted) setStatus(next); },
-      (failure: unknown) => { if (!controller.signal.aborted) setError(errorText(failure)); },
-    );
-    return () => controller.abort();
-  }, [projectId, version]);
-
-  useEffect(() => {
-    if (!running) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const job = await getViewerJob(running, controller.signal);
-        if (controller.signal.aborted) return;
-        if (job.state.kind === "running") {
-          setStatus((current) => current && { ...current, job });
-          timer = setTimeout(poll, 1500);
-        } else {
-          setVersion((value) => value + 1);
-        }
-      } catch (failure) {
-        if (!controller.signal.aborted) setError(errorText(failure));
-      }
-    };
-    timer = setTimeout(poll, 1500);
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [running]);
-
-  // 会话被出图占着时隔一会儿再查，出图结束后自动变为可拾取或待打开。
-  const busy = !running && status?.session === "busy";
-  useEffect(() => {
-    if (!busy) return;
-    const timer = setTimeout(() => setVersion((value) => value + 1), 3000);
-    return () => clearTimeout(timer);
-  }, [busy, version]);
-
-  async function prepare() {
-    if (!status || busy || running || preparingNow.current) return;
-    preparingNow.current = true;
-    setPreparing(true);
-    setExplicitlyOpened(true);
-    setError("");
-    try {
-      const job = await prepareViewer(projectId);
-      setStatus((current) => current && { ...current, job });
-      if (job.state.kind === "done") setVersion((value) => value + 1);
-    } catch (failure) {
-      setError(errorText(failure));
-    } finally {
-      preparingNow.current = false;
-      setPreparing(false);
-    }
-  }
-
-  function reload() {
-    setError("");
-    setVersion((value) => value + 1);
-  }
-
-  return { status, error, running: Boolean(running), busy, preparing, explicitlyOpened, prepare, reload };
-}
 
 /** 载入 GLB；选件位置预览复用场景，但不启用任何拾取或选择处理。 */
 function useModelScene(url: string | undefined, options: SceneOptions, onView?: OnView) {
@@ -177,16 +100,26 @@ function useModelScene(url: string | undefined, options: SceneOptions, onView?: 
     world.add(outline);
 
     const controls = new OrbitControls(camera, renderer.domElement);
+    let assembly: Box3 | undefined;
+    let nearest = camera.near;
+    // 近裁面贴着所看的范围：定位实例时裁掉前面的外壳，否则腔体里的件只剩一个框；看整机时避免深度精度不足。
+    const clipFront = () => {
+      const box = outline.visible ? outline.box : assembly;
+      if (mode !== "inspect" || !box) return;
+      const front = camera.position.distanceTo(box.getCenter(new Vector3())) - box.getSize(new Vector3()).length() * 0.55;
+      camera.near = Math.max(nearest, front);
+      camera.updateProjectionMatrix();
+    };
     let frame = 0;
     const render = () => {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
+        clipFront();
         renderer.render(world, camera);
       });
     };
     controls.addEventListener("change", render);
-    let assembly: Box3 | undefined;
     const frameBox = (box: Box3) => {
       const center = box.getCenter(new Vector3());
       const size = box.getSize(new Vector3()).length() || 1;
@@ -234,7 +167,8 @@ function useModelScene(url: string | undefined, options: SceneOptions, onView?: 
         root.add(gltf.scene);
         assembly = new Box3().setFromObject(root);
         const size = assembly.getSize(new Vector3()).length() || 1;
-        camera.near = size / (mode === "inspect" ? 1e6 : 1000);
+        nearest = size / (mode === "inspect" ? 1e6 : 1000);
+        camera.near = nearest;
         camera.far = size * 100;
         camera.updateProjectionMatrix();
         pin.scale.setScalar(size * 0.006);

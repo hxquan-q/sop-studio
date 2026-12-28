@@ -394,7 +394,7 @@ function LiveProject({
                   </>} />
               ) : (
                 <ProjectPage project={project} pages={pages} assetUrl={assetUrl} comments={comments}
-                  sources={{ folder: project.folder ? folder : undefined, archived: Boolean(ingest),
+                  sources={{ folder: project.folder ? folder : undefined, archived: Boolean(ingest), ingest: ingest ?? undefined,
                     referenceDecision: ingest?.referenceAssessment?.decision,
                     onRelocate: () => setDialog("relocate"), disabled: Boolean(mutation) || Boolean(decision) }} />
               )}

@@ -223,6 +223,7 @@ impl AppState {
                 get(crate::viewer::status).post(crate::viewer::prepare),
             )
             .route("/projects/{id}/viewer/pick", post(crate::viewer::pick))
+            .route("/projects/{id}/viewer/bounds", post(crate::viewer::bounds))
             .route("/viewer-jobs/{id}", get(crate::viewer::job))
             .merge(chat_api::routes())
             .fallback(|| async { ApiError::not_found("没有这个接口") });

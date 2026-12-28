@@ -1687,6 +1687,13 @@ async fn preview_current_cad_question_from_existing_viewer_without_writes() -> R
             assert!((candidate.bounds.min[i] - min[i]).abs() < 1e-6);
             assert!((candidate.bounds.max[i] - max[i]).abs() < 1e-6);
         }
+        let bounds = studio
+            .api(
+                "viewer/bounds",
+                Some(json!({"step":preview.step,"occurrence":path})),
+            )
+            .await?;
+        assert_eq!(bounds, serde_json::to_value(candidate.bounds)?);
         let hit = studio
             .api(
                 "viewer/pick",
