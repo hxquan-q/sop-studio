@@ -1,10 +1,13 @@
-//! `sop` 命令行：抽取版式模板、独立复审文件，以及对本机存储新建项目、导入、生成、回收、署名和启动服务。
+//! `sop` 命令行：抽取版式模板、独立复审文件，以及对本机存储新建项目、导入、按 BOM 查件出图、
+//! 生成、回收、署名和启动服务。
 
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+
+mod bom;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
@@ -85,6 +88,16 @@ enum Command {
         /// 项目已存在且内容不同时，以导入内容替换
         #[arg(long)]
         replace: bool,
+    },
+    /// 列出存储里的项目
+    Projects {
+        #[command(flatten)]
+        store: StoreArg,
+    },
+    /// 按 BOM 行在图纸里找零件和出图
+    Bom {
+        #[command(subcommand)]
+        command: bom::BomCommand,
     },
     /// 按当前配方生成工作簿修订并复审
     Generate {
@@ -318,6 +331,12 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             let report = store.open()?.import(&dir, replace)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Command::Projects { store } => {
+            for project in store.open()?.projects()? {
+                println!("{}  {}", project.id, project.name);
+            }
+        }
+        Command::Bom { command } => return bom::run(command),
         Command::Generate { store, project } => {
             let mut store = store.open()?;
             let revision = store.generate(&project)?;

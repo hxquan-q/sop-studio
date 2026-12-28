@@ -1,0 +1,269 @@
+//! `sop bom`：查 BOM 各行在图纸里对不对得上，把对得上的行画出来。确认和否认只在界面上做。
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use sop_model::{BomLineReview, BomMatchState};
+use sop_server::{BomFigures, bom_difference_text, draw_bom_rows};
+
+use crate::StoreArg;
+
+#[derive(Subcommand)]
+pub enum BomCommand {
+    /// 列出 BOM 各行的判定，以及和图纸对不上的地方
+    List {
+        #[command(flatten)]
+        store: StoreArg,
+        /// 项目编号，见 `sop projects`
+        project: String,
+        /// 只列料号、图号、名称或规格里含有它的行
+        #[arg(long)]
+        find: Option<String>,
+        /// 只列这种状态的行
+        #[arg(long, value_enum)]
+        state: Option<StateFilter>,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 画出指定行的整机定位图和局部放大图；有行没画出来时退出码为 1
+    Render {
+        #[command(flatten)]
+        store: StoreArg,
+        /// 项目编号，见 `sop projects`
+        project: String,
+        /// BOM 行号，用逗号分隔，一次最多 8 行；对不上的行只列差异
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required_unless_present = "candidate",
+            conflicts_with = "candidate"
+        )]
+        rows: Vec<u32>,
+        /// 只看这一行待复核的候选长什么样
+        #[arg(long)]
+        candidate: Option<u32>,
+        /// 作白模参照的实例路径，用逗号分隔；不给则用整机里最大的零件
+        #[arg(long, value_delimiter = ',')]
+        context: Vec<String>,
+        /// 图片写到这个目录
+        #[arg(long)]
+        out: PathBuf,
+        /// SolidCraft 命令行程序；不给则用本程序旁边的那一个
+        #[arg(long)]
+        solidcraft: Option<PathBuf>,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum StateFilter {
+    /// 对上，含工程师确认过的
+    Matched,
+    /// 待复核
+    Review,
+    /// 没找到
+    Missing,
+}
+
+impl StateFilter {
+    fn accepts(self, state: BomMatchState) -> bool {
+        match self {
+            Self::Matched => state.is_settled(),
+            Self::Review => state == BomMatchState::NeedsReview,
+            Self::Missing => state == BomMatchState::NotFound,
+        }
+    }
+}
+
+pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
+    match command {
+        BomCommand::List {
+            store,
+            project,
+            find,
+            state,
+            json,
+        } => {
+            let mut report = store.open()?.bom_review_report(&project)?;
+            let total = report.rows.len();
+            report.rows.retain(|row| {
+                state.is_none_or(|state| state.accepts(row.state))
+                    && find.as_deref().is_none_or(|text| mentions(row, text))
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            for row in &report.rows {
+                print_row(row);
+            }
+            let count = |filter: StateFilter| {
+                let accepted = report.rows.iter().filter(|row| filter.accepts(row.state));
+                accepted.count()
+            };
+            println!(
+                "共 {total} 行，列出 {} 行：对上 {}，待复核 {}，没找到 {}",
+                report.rows.len(),
+                count(StateFilter::Matched),
+                count(StateFilter::Review),
+                count(StateFilter::Missing)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        BomCommand::Render {
+            store,
+            project,
+            rows,
+            candidate,
+            context,
+            out,
+            solidcraft,
+            json,
+        } => {
+            let store = store.open()?;
+            let exe = solidcraft.map_or_else(bundled_solidcraft, Ok)?;
+            let BomFigures {
+                rows: judged,
+                mut summary,
+                figures,
+            } = draw_bom_rows(&store, &exe, &project, rows, candidate, context, &|stage| {
+                eprintln!("{stage}……");
+            })?;
+            save(&mut summary, &figures, candidate.is_some(), &out)?;
+            let drawn = summary["rows"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .all(|row| candidate.is_some() || !row["drawn"].is_null())
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                for row in &judged {
+                    print_row(row);
+                }
+                print_figures(&summary);
+                if !drawn {
+                    println!("待复核和没找到的行没有出图。复核在「项目设置 → 资料」里做。");
+                }
+            }
+            Ok(if drawn {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+    }
+}
+
+fn mentions(row: &BomLineReview, text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    [
+        Some(&row.part_no),
+        Some(&row.name),
+        row.drawing_no.as_ref(),
+        row.specification.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|field| field.to_lowercase().contains(&text))
+}
+
+fn print_row(row: &BomLineReview) {
+    let state = match row.state {
+        BomMatchState::Matched => "对上",
+        BomMatchState::Confirmed => "对上（工程师确认）",
+        BomMatchState::NeedsReview => "待复核",
+        BomMatchState::NotFound => "没找到",
+    };
+    let drawing = row.drawing_no.as_deref().unwrap_or(&row.part_no);
+    println!("第{}行  {state}  {}  {drawing}", row.bom_row, row.name);
+    if !row.differences.is_empty() {
+        println!("    差异：{}", bom_difference_text(row));
+    }
+    for group in &row.candidates {
+        println!(
+            "    {}：{}，{} 件，{}",
+            if row.state.is_settled() {
+                "图纸"
+            } else {
+                "候选"
+            },
+            group.component,
+            group.count,
+            group.reason
+        );
+    }
+    if row.expired {
+        println!("    以前的裁定因图纸或 BOM 变化已失效");
+    }
+}
+
+/// 写出图片，并把路径补进对应的 `views`。
+fn save(
+    summary: &mut Value,
+    figures: &[(sop_model::StudioArtifact, Vec<u8>)],
+    candidate: bool,
+    out: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let views = summary["views"]
+        .as_array_mut()
+        .ok_or("出图结果缺少 views")?;
+    if figures.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(out)?;
+    for (n, (view, (artifact, png))) in views.iter_mut().zip(figures).enumerate() {
+        let rows: Vec<String> = view["bomRows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(Value::to_string)
+            .collect();
+        let kind = if view["role"] == "location" {
+            "整机定位".to_owned()
+        } else {
+            format!("局部放大{n}")
+        };
+        let flag = if candidate { "候选待复核-" } else { "" };
+        let path = out.join(format!("{flag}第{}行-{kind}.png", rows.join("-")));
+        fs::write(&path, png)?;
+        view["file"] = json!(path);
+        view["title"] = json!(artifact.title);
+    }
+    Ok(())
+}
+
+fn print_figures(summary: &Value) {
+    for view in summary["views"].as_array().into_iter().flatten() {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        println!("{}\n    {}", text(&view["file"]), text(&view["title"]));
+        for warning in view["warnings"].as_array().into_iter().flatten() {
+            println!("    注意：{}", text(warning));
+        }
+    }
+    let omitted: Vec<String> = summary["detailOmittedRows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(Value::to_string)
+        .collect();
+    if !omitted.is_empty() {
+        println!("第 {} 行没有局部放大图", omitted.join("、"));
+    }
+}
+
+fn bundled_solidcraft() -> Result<PathBuf, Box<dyn Error>> {
+    let exe = std::env::current_exe()?
+        .with_file_name(format!("solidcraft-cli{}", std::env::consts::EXE_SUFFIX));
+    if exe.is_file() {
+        Ok(exe)
+    } else {
+        Err("本程序旁边没有 solidcraft-cli，用 --solidcraft 指定它的位置".into())
+    }
+}

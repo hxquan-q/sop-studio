@@ -5210,6 +5210,42 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
         Some(2)
     );
     assert!(mixed["reviewNote"].is_string());
+    // 命令行出图和对话里是同一套判定、同一张图。
+    let draw = |rows: &[u32], candidate| {
+        sop_server::draw_bom_rows(
+            &Store::open(studio.dir.path().join("studio"))?,
+            &studio.exe,
+            PROJECT,
+            rows.to_vec(),
+            candidate,
+            Vec::new(),
+            &|_| {},
+        )
+    };
+    let direct = draw(&[11, 10, 12], None)?;
+    for key in ["rows", "views", "context", "stepSha256"] {
+        assert_eq!(direct.summary[key], mixed[key]);
+    }
+    assert_eq!(
+        direct.figures.len(),
+        direct.summary["views"].as_array().map_or(0, Vec::len)
+    );
+    for ((_, png), view) in direct
+        .figures
+        .iter()
+        .zip(direct.summary["views"].as_array().ok_or("views")?)
+    {
+        assert_eq!(json!(sop_store::sha256_hex(png)), view["sha256"]);
+    }
+    let waiting = draw(&[11, 12], None)?;
+    assert!(waiting.figures.is_empty(), "没对上的行不能出图");
+    assert!(
+        draw(&[], Some(11))?
+            .figures
+            .iter()
+            .all(|(artifact, _)| artifact.title.starts_with("候选，待复核"))
+    );
+    assert!(draw(&[], None).is_err() && draw(&[], Some(10)).is_err());
     assert_eq!(
         mixed["context"],
         json!({"source": "auto", "occurrences": ["1"]})

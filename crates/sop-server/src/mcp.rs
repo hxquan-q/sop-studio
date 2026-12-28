@@ -51,7 +51,7 @@ pub(crate) mod cad_choice;
 mod cad_group;
 mod cad_inspect;
 mod cad_placements;
-mod cad_preview;
+pub(crate) mod cad_preview;
 mod cad_query;
 mod cad_tree;
 mod designation;

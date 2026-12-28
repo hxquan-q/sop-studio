@@ -1,6 +1,6 @@
 [package]
 name = "sop-cli"
-description = "SOP Studio 命令行：抽取版式模板、导入项目、生成和复审工作簿、署名、启动本机服务。"
+description = "SOP Studio 命令行：抽取版式模板、导入项目、按 BOM 查件出图、生成和复审工作簿、署名、启动本机服务。"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
