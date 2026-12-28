@@ -1,6 +1,7 @@
 //! 只读列出工序页各物料的实例依据：已登记路径、可靠候选、争用、关联草稿和待指认状态。
 
 use super::*;
+use sop_ingest::unsettled_claim;
 use sop_model::{BomLineReview, BomMatchState, FieldRef, MaterialAttr, Quantity};
 
 pub(super) mod graph_route;
@@ -83,7 +84,7 @@ pub(super) fn allocation(
             continue;
         }
         for m in &page.materials {
-            let source = archived_material(&record, m).map(|l| l.row);
+            let source = record.material_line(m).map(|l| l.row);
             let registered = registered_paths(m);
             let current = registered
                 .iter()
@@ -197,16 +198,23 @@ fn insufficient(reason: &'static str) -> Resolution {
     }
 }
 
+/// `registered` 为假表示页上登记的实例有的已不被 BOM 判定认可。
 fn resolution(
-    registered: bool,
+    registered: Option<bool>,
     step_available: bool,
     has_line: bool,
     qty: &Quantity,
     (match_state, reliable): (Option<BomMatchState>, &[String]),
-    has_proposal: bool,
     designated: bool,
 ) -> Resolution {
-    if registered {
+    if match_state == Some(BomMatchState::NeedsReview) {
+        return Resolution {
+            status: "needsReview",
+            pending: true,
+            reason: None,
+        };
+    }
+    if registered == Some(true) {
         return Resolution {
             status: "registered",
             pending: false,
@@ -224,14 +232,6 @@ fn resolution(
         Quantity::Count { value } if *value > 0 => Some(*value),
         _ => None,
     };
-    // 草稿即使只有一个实例或正好全量分配，也要等工程师指认，不能按已选处理。
-    if has_proposal {
-        return Resolution {
-            status: "draft",
-            pending: count.is_some(),
-            reason: None,
-        };
-    }
     if !step_available {
         return insufficient("stepUnavailable");
     }
@@ -245,16 +245,14 @@ fn resolution(
             "notCounted"
         });
     };
-    if match_state == Some(BomMatchState::NeedsReview) {
-        return Resolution {
-            status: "needsReview",
-            pending: true,
-            reason: None,
-        };
-    }
     match reliable.len() {
         0 => insufficient("noCandidates"),
         n if n < count as usize => insufficient("tooFewReliableInstances"),
+        _ if registered == Some(false) => Resolution {
+            status: "needsDesignation",
+            pending: true,
+            reason: None,
+        },
         1 => Resolution {
             status: "uniqueReliable",
             pending: false,
@@ -301,10 +299,16 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
         let registered = registered_paths(material);
         let line = record
             .as_ref()
-            .and_then(|record| archived_material(record, material));
+            .and_then(|record| record.material_line(material));
         let proposal =
             line.and_then(|line| proposals.iter().find(|draft| draft.bom_row == line.row));
-        let review = line.and_then(|line| rows.iter().find(|row| row.bom_row == line.row));
+        // 没有自己的 BOM 行时，登记的实例可能还是未对上行的候选。
+        let review = match line {
+            Some(line) => rows.iter().find(|row| row.bom_row == line.row),
+            None => registered
+                .iter()
+                .find_map(|path| unsettled_claim(&rows, path)),
+        };
         let drafted =
             designation_draft(drafts.iter().map(|draft| &draft.target), &material.part_no);
         let lists = match (step_available, record.as_ref(), line) {
@@ -313,7 +317,7 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
         };
         let scope = match (step_available, record.as_ref(), line) {
             (true, Some(record), Some(_)) => {
-                cad_choice::scope(store, pid, page, record, material.seq, (&rows, &proposals))?
+                cad_choice::scope(store, pid, page, record, material.seq, &rows)?
             }
             _ => None,
         };
@@ -322,12 +326,13 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
             None => None,
         };
         let state = resolution(
-            !cad_choice::registered(material, line.map(|line| line.row), drafted, &rows).is_empty(),
+            (!registered.is_empty()).then(|| {
+                cad_choice::registered(material, line.map(|line| line.row), &rows) == registered
+            }),
             step_available,
             line.is_some(),
             &material.qty_page,
             (review.map(|review| review.state), &lists.reliable),
-            proposal.is_some(),
             confirmed.is_some(),
         );
         let CandidateLists {
@@ -345,6 +350,7 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
             "qtyPage": &material.qty_page,
             "qtyProduct": &material.qty_product,
             "bomRow": line.map(|line| line.row),
+            "reviewRow": review.map(|review| review.bom_row),
             "drawingNo": line.and_then(|line| line.drawing_no.as_deref()),
             "specification": line.and_then(|line| line.specification.as_deref()),
             "matchState": review.map(|review| review.state),
@@ -595,25 +601,41 @@ mod tests {
         };
         let none: &[&str] = &[];
 
-        // 已登记、已由工程师选件和关联草稿先于判定。
-        for (registered, proposal, designated, wanted) in [
-            (true, true, true, at("registered", false)),
-            (false, false, true, at("designated", false)),
-            (false, true, false, at("draft", true)),
-        ] {
+        let resolve = |registered, state, reliable: &[&str], designated| {
+            resolution(
+                registered,
+                true,
+                true,
+                &count(1),
+                (Some(state), &paths(reliable)),
+                designated,
+            )
+        };
+        // 判定先于页上的登记和对话里的选件。
+        for state in [Matched, Confirmed] {
             assert_eq!(
-                resolution(
-                    registered,
-                    true,
-                    true,
-                    &count(1),
-                    (Some(NeedsReview), &[]),
-                    proposal,
-                    designated
-                ),
-                wanted
+                resolve(Some(true), state, &["2/4"], false),
+                at("registered", false)
+            );
+            assert_eq!(
+                resolve(None, state, &["2/4", "2/5"], true),
+                at("designated", false)
+            );
+            assert_eq!(
+                resolve(Some(false), state, &["2/4"], false),
+                at("needsDesignation", true)
             );
         }
+        for registered in [None, Some(true), Some(false)] {
+            assert_eq!(
+                resolve(registered, NeedsReview, none, true),
+                at("needsReview", true)
+            );
+        }
+        assert_eq!(
+            resolve(Some(false), NotFound, none, false),
+            insufficient("noCandidates")
+        );
         for (step, line, qty, state, reliable, wanted) in [
             (
                 false,
@@ -690,15 +712,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                resolution(
-                    false,
-                    step,
-                    line,
-                    &qty,
-                    (state, &paths(reliable)),
-                    false,
-                    false
-                ),
+                resolution(None, step, line, &qty, (state, &paths(reliable)), false),
                 wanted,
                 "{state:?} {qty:?}"
             );

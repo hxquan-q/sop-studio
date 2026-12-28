@@ -263,7 +263,7 @@ pub(in crate::mcp) fn attach(
         for m in &page.materials {
             let row = record
                 .as_ref()
-                .and_then(|r| archived_material(r, m))
+                .and_then(|r| r.material_line(m))
                 .map(|l| l.row);
             lines.entry(&page.operation_id).or_default().push(Line {
                 page: &page.id,

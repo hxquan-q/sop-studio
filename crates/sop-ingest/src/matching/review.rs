@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use sop_model::{
-    BomCandidateGroup, BomDifference, BomDifferenceField, BomMatchState, BomReview,
+    BomCandidateGroup, BomDifference, BomDifferenceField, BomLineReview, BomMatchState, BomReview,
     BomReviewDecision, BomReviewVerdict, MaterialProposal, UnassignedComponent,
 };
 
@@ -636,6 +636,21 @@ pub fn judge_bom(
 ) -> Vec<Judgement> {
     let judge = Judge::new(bom, report, proposals);
     bom.iter().map(|line| judge.judge(line, reviews)).collect()
+}
+
+/// 从实例往上找最近一级有 BOM 行列为候选的节点，那些行都没对上时返回其中一行。
+/// 有对上的行认定它，或没有任何行提到它时为空。
+pub fn unsettled_claim<'a>(rows: &'a [BomLineReview], path: &str) -> Option<&'a BomLineReview> {
+    let mut claims = std::iter::successors(Some(path), |at| Some(at.rsplit_once('/')?.0))
+        .map(|at| {
+            rows.iter()
+                .filter(|row| row.occurrences().any(|own| own == at))
+                .collect::<Vec<_>>()
+        })
+        .find(|claims| !claims.is_empty())?
+        .into_iter();
+    let first = claims.next()?;
+    (!first.state.is_settled() && claims.all(|row| !row.state.is_settled())).then_some(first)
 }
 
 /// 没有归到任何 BOM 行的组件定义和件数。

@@ -1541,6 +1541,103 @@ impl Studio {
         Ok(())
     }
 
+    /// 图号一致、图纸 2 件而 BOM 写 3 件：第 2 行停在待复核。
+    async fn with_unsettled_row() -> Result<Self> {
+        let studio = Self::new(None)?;
+        studio.recipe(TARGET, 2).await?;
+        studio.archive(|record| {
+            record["bom"][0]["qtyProduct"] = json!({"kind":"count","value":3});
+        })?;
+        Ok(studio)
+    }
+
+    fn store(&self) -> Result<Store> {
+        Ok(Store::open(self.dir.path().join("studio"))?)
+    }
+
+    fn archive(&self, change: impl FnOnce(&mut Value)) -> Result {
+        let path = self.store()?.project_file(PROJECT, "ingest.json")?;
+        let mut record = serde_json::from_slice(&fs::read(&path)?)?;
+        change(&mut record);
+        fs::write(path, serde_json::to_vec(&record)?)?;
+        Ok(())
+    }
+
+    /// 绕过写入校验直接改页，复现升级前留下的数据。
+    fn edit_target(&self, change: impl FnOnce(&mut sop_model::MaterialLine)) -> Result {
+        let mut store = self.store()?;
+        let project = store.project(PROJECT)?;
+        let mut page = store.page(PROJECT, TARGET)?;
+        change(page.materials.first_mut().ok_or("物料行")?);
+        store.put_project(&project, &[page])?;
+        Ok(())
+    }
+
+    /// 工程师在资料页的裁定。
+    async fn review_row(&self, row: u32, verdict: &str, occurrences: &[&str]) -> Result {
+        let table = self.api("bom-reviews", None).await?;
+        let line = table["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|line| line["bomRow"] == row))
+            .ok_or("复核表没有这一行")?;
+        let body = json!({"verdict":verdict,"occurrences":occurrences,"by":"王工",
+            "stepSha256":table["stepSha256"],"bomEvidenceSha256":line["bomEvidenceSha256"]});
+        self.api(&format!("bom-reviews/{row}"), Some(&body)).await?;
+        Ok(())
+    }
+
+    async fn write_materials(&self, cells: &[(&str, &str, &str)], ok: bool) -> Result<Value> {
+        let version = self.targets(TARGET).await?["version"].clone();
+        let cells: Vec<_> = cells
+            .iter()
+            .map(|(part_no, attr, value)| {
+                json!({"target":{"kind":"material","partNo":part_no,"attr":attr},"value":value,
+                    "rationale":"按工艺路线核对","sources":[{"kind":"cad","reference":"2/6"}]})
+            })
+            .collect();
+        self.tool(
+            "write_page",
+            json!({"pageId":TARGET,"baseVersion":version,"cells":cells}),
+            ok,
+        )
+        .await
+    }
+
+    async fn draft_operation(&self, page: &str, change: Value) -> Result {
+        let mut args = json!({"pageId":page,"baseVersion":self.targets(page).await?["version"],
+            "rationale":"按工艺路线分料","sources":[{"kind":"routing","reference":"合成工艺路线"}]});
+        for (key, value) in change.as_object().ok_or("分料")? {
+            args[key] = value.clone();
+        }
+        self.tool("draft_operation", args, true).await?;
+        Ok(())
+    }
+
+    async fn material(&self) -> Result<Value> {
+        let page = self
+            .tool("assembly_materials", json!({"pageId":TARGET}), true)
+            .await?;
+        Ok(page["materials"]["items"][0].clone())
+    }
+
+    async fn render_both(&self) -> Result {
+        let queued = self
+            .tool("render", order(TARGET, &["2/6", "3/6"]), true)
+            .await?;
+        let job = self.finish(&queued["jobId"], 60).await?;
+        assert_eq!(job["state"]["kind"], "done", "{job}");
+        Ok(())
+    }
+
+    /// 正式出图被拒，理由指向 BOM 复核。
+    async fn render_waits_for_review(&self) -> Result {
+        let refused = self
+            .tool("render", order(TARGET, &["2/6", "3/6"]), false)
+            .await?;
+        assert_waits_for_review(&refused);
+        Ok(())
+    }
+
     async fn finish(&self, job_id: &Value, seconds: u64) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(seconds), async {
             loop {
@@ -1782,6 +1879,294 @@ async fn a_row_that_does_not_match_waits_for_the_engineer_before_designation_and
     studio
         .tool("render", order(TARGET, &["2/6", "3/6"]), false)
         .await?;
+    Ok(())
+}
+
+fn assert_waits_for_review(refused: &Value) {
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|reason| reason.contains("BOM 第 2 行和 STEP 还没对上")),
+        "{refused}"
+    );
+}
+
+/// 物料行属于哪一行 BOM 由分料来源决定，改料号、重新分料和换序都不能让登记过的实例脱离判定。
+#[tokio::test]
+async fn renaming_or_redrafting_a_material_does_not_detach_it_from_its_bom_row() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    studio
+        .write_materials(&[("PART-1", "occurrences", "2/6\n3/6")], true)
+        .await?;
+    let refused = studio
+        .write_materials(&[("PART-1", "partNo", "RENAMED-1")], false)
+        .await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|reason| reason.contains("不能改料号")),
+        "{refused}"
+    );
+    studio.render_both().await?;
+
+    // 升级前已经改过料号的页。
+    studio.edit_target(|line| line.part_no = "RENAMED-1".into())?;
+    assert_eq!(studio.material().await?["bomRow"], 2);
+    studio.render_both().await?;
+    studio.review_row(2, "withdrawn", &[]).await?;
+    studio.render_waits_for_review().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["bomRow"], 2);
+    assert_eq!(material["matchState"], "needsReview");
+    assert_eq!(material["status"], "needsReview");
+    studio.review_row(2, "rejected", &["2/6", "3/6"]).await?;
+    studio.render_waits_for_review().await?;
+    assert_eq!(studio.material().await?["matchState"], "notFound");
+
+    studio.review_row(2, "withdrawn", &[]).await?;
+    let basis = json!({"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"});
+    studio
+        .draft_operation(
+            TARGET,
+            json!({"materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":2},"basis":basis}]}),
+        )
+        .await?;
+    studio.render_waits_for_review().await?;
+    studio
+        .write_materials(&[("PART-1", "partNo", "RENAMED-2")], true)
+        .await?;
+    assert_waits_for_review(
+        &studio
+            .write_materials(&[("RENAMED-2", "occurrences", "2/6\n3/6")], false)
+            .await?,
+    );
+    Ok(())
+}
+
+/// 同一次写入里先对调料号再指认，按改名后的那一行校验。
+#[tokio::test]
+async fn swapping_part_numbers_in_one_write_cannot_borrow_another_rows_instances() -> Result {
+    let studio = Studio::new(None)?;
+    studio.archive(|record| {
+        let mut second = record["bom"][0].clone();
+        second["row"] = json!(3);
+        second["sequence"] = json!("2");
+        second["partNo"] = json!("PART-2");
+        second["name"] = json!("压板");
+        second["drawingNo"] = json!("PL-7700");
+        second["source"]["reference"] = json!("第3行");
+        if let Some(lines) = record["bom"].as_array_mut() {
+            lines.push(second);
+        }
+    })?;
+    let line = |row: u32| {
+        json!({"kind":"bom","bomRow":row,"quantity":{"kind":"count","value":2},
+            "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}})
+    };
+    studio
+        .draft_operation(
+            TARGET,
+            json!({"kind":"assembly","materials":[line(2), line(3)]}),
+        )
+        .await?;
+    let refused = studio
+        .write_materials(
+            &[
+                ("PART-1", "partNo", "SPARE"),
+                ("PART-2", "partNo", "PART-1"),
+                ("PART-1", "occurrences", "2/6\n3/6"),
+            ],
+            false,
+        )
+        .await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|reason| reason.contains("BOM 第 3 行")),
+        "{refused}"
+    );
+    studio
+        .write_materials(&[("PART-1", "occurrences", "2/6\n3/6")], true)
+        .await?;
+    studio.render_both().await?;
+    Ok(())
+}
+
+/// 复述的预制件没有自己的 BOM 行，但它的实例仍是未对上行的候选。
+#[tokio::test]
+async fn a_restated_prefab_cannot_use_candidates_of_an_unsettled_row() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio
+        .draft_operation(OTHER, json!({"kind":"prefabrication"}))
+        .await?;
+    studio
+        .draft_operation(
+            TARGET,
+            json!({"materials":[{"kind":"restated","operationId":OTHER,"name":"支架预制件","count":2,
+                "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02"}}]}),
+        )
+        .await?;
+    let designate = async |value: &str, ok: bool| {
+        studio
+            .write_materials(&[(OTHER, "occurrences", value)], ok)
+            .await
+    };
+    assert_waits_for_review(&designate("2/6\n3/6", false).await?);
+    // 不在任何行候选里的子装配照常指认。
+    designate("2\n3", true).await?;
+    studio
+        .tool("render", order(TARGET, &["2", "3"]), true)
+        .await?;
+
+    studio.edit_target(|line| line.occurrences = vec!["2/6".into(), "3/6".into()])?;
+    studio.render_waits_for_review().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["status"], "needsReview", "{material}");
+    assert_eq!(material["matchState"], "needsReview");
+    assert_eq!(material["pending"], true);
+
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    designate("2/6\n3/6", true).await?;
+    studio.render_both().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["status"], "registered", "{material}");
+    assert_eq!(material["pending"], false);
+    Ok(())
+}
+
+/// 工程师确认页面草稿不等于确认 BOM 行；裁定撤回、否认、改归别的行后都不能按旧指认出图。
+#[tokio::test]
+async fn confirming_the_page_does_not_settle_the_bom_row() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    // 升级前写入、从未对上的指认。
+    studio.edit_target(|line| line.occurrences = vec!["2/6".into(), "3/6".into()])?;
+    studio.render_waits_for_review().await?;
+    studio.edit_target(|line| line.occurrences.clear())?;
+
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    studio
+        .write_materials(&[("PART-1", "occurrences", "2/6\n3/6")], true)
+        .await?;
+    studio
+        .store()?
+        .confirm_page_drafts(PROJECT, TARGET, "王工")?;
+    studio.render_both().await?;
+    assert_eq!(studio.material().await?["status"], "registered");
+
+    studio.review_row(2, "withdrawn", &[]).await?;
+    studio.render_waits_for_review().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["matchState"], "needsReview", "{material}");
+    assert_eq!(material["status"], "needsReview");
+    assert_eq!(material["pending"], true);
+
+    studio.review_row(2, "rejected", &["2/6", "3/6"]).await?;
+    studio.render_waits_for_review().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["matchState"], "notFound", "{material}");
+    assert_eq!(material["status"], "insufficient");
+    assert_eq!(material["reason"], "noCandidates");
+
+    // 同一批实例改由另一行认定。
+    studio.archive(|record| {
+        let mut second = record["bom"][0].clone();
+        second["row"] = json!(3);
+        second["sequence"] = json!("2");
+        second["partNo"] = json!("PART-2");
+        second["source"]["reference"] = json!("第3行");
+        if let Some(lines) = record["bom"].as_array_mut() {
+            lines.push(second);
+        }
+        let mut candidates = record["matches"]["lines"][0].clone();
+        candidates["row"] = json!(3);
+        if let Some(lines) = record["matches"]["lines"].as_array_mut() {
+            lines.push(candidates);
+        }
+    })?;
+    studio.review_row(3, "confirmed", &["2/6", "3/6"]).await?;
+    studio.render_waits_for_review().await?;
+    Ok(())
+}
+
+/// Agent 的关联草稿不能靠对话里点选变成出图焦点。
+#[tokio::test]
+async fn a_material_draft_is_not_a_render_choice() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.recipe(TARGET, 1).await?;
+    studio.archive(|record| {
+        record["bom"][0]["drawingNo"] = json!("ZZ-9999-A");
+        record["bom"][0]["name"] = json!("压板");
+        let candidates = record["matches"]["lines"][0]["candidates"].take();
+        record["matches"]["lines"][0]["candidates"] = json!([]);
+        record["matches"]["unmatchedOccurrences"] = candidates
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                json!({"occurrenceId":c["occurrenceId"],"path":c["path"],"componentName":"BR-1200",
+                    "bodies":["Bracket"],"subtreeBodyCount":1})
+            })
+            .collect();
+    })?;
+    let step = studio.api("bom-reviews", None).await?["stepSha256"].clone();
+    studio
+        .tool(
+            "propose_material",
+            json!({"bomRow":2,"stepSha256":step,"occurrences":["2/6"],"reason":"位置与工艺路线相符"}),
+            true,
+        )
+        .await?;
+    let material = studio.material().await?;
+    assert_eq!(material["status"], "needsReview", "{material}");
+    assert_eq!(material["materialProposal"]["occurrences"], json!(["2/6"]));
+    for refused in [
+        studio
+            .tool(
+                "ask",
+                json!({"cadSelection":{"pageId":TARGET,"materialSeq":1}}),
+                false,
+            )
+            .await?,
+        studio
+            .tool("render", order(TARGET, &["2/6"]), false)
+            .await?,
+    ] {
+        assert_waits_for_review(&refused);
+        assert!(refused.to_string().contains("ZZ-9999-A"), "{refused}");
+    }
+
+    studio.review_row(2, "confirmed", &["2/6"]).await?;
+    let queued = studio.tool("render", order(TARGET, &["2/6"]), true).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"], 60).await?["state"]["kind"],
+        "done"
+    );
+    Ok(())
+}
+
+/// 检查的提示和出图的结论一致：没对上的行请工程师复核，对上了才催出图。
+#[tokio::test]
+async fn check_asks_for_review_where_render_would_refuse() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    let hints = async || -> Result<String> {
+        let checked = studio
+            .tool("check", json!({"operationIds":[TARGET]}), true)
+            .await?;
+        Ok(checked.to_string())
+    };
+    for occurrences in [vec![], vec!["2/6".to_owned(), "3/6".to_owned()]] {
+        studio.edit_target(|line| line.occurrences = occurrences)?;
+        studio.render_waits_for_review().await?;
+        let found = hints().await?;
+        assert!(found.contains("BOM 第 2 行和 STEP 还没对上"), "{found}");
+        assert!(!found.contains("按 cad-illustration 出图"), "{found}");
+    }
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    let found = hints().await?;
+    assert!(!found.contains("还没对上"), "{found}");
+    assert!(found.contains("按 cad-illustration 出图"), "{found}");
+    studio.render_both().await?;
     Ok(())
 }
 

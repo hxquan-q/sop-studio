@@ -81,7 +81,7 @@ pub(in crate::mcp) fn check(
             }
             let row = record
                 .as_ref()
-                .and_then(|r| archived_material(r, material))
+                .and_then(|r| r.material_line(material))
                 .map(|line| line.row);
             for path in registered_paths(material) {
                 paths_by_operation

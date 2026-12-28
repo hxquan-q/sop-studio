@@ -1496,6 +1496,21 @@ impl Store {
             let Some(before) = field_value(&page, &cell.target, &f) else {
                 return Err(StoreError::Invalid("这个位置不能用文字修改".into()));
             };
+            // 指认草稿按料号登记，改了料号就对不上是给哪行物料写的。
+            if let FieldRef::Material {
+                part_no,
+                attr: MaterialAttr::PartNo,
+            } = &cell.target
+                && cell.after.trim() != before.trim()
+                && page
+                    .materials
+                    .iter()
+                    .any(|m| m.part_no == *part_no && !m.occurrences.is_empty())
+            {
+                return Err(StoreError::Invalid(format!(
+                    "物料 {part_no} 已登记 STEP 实例，不能改料号；换物料用 draft_operation 重新分料"
+                )));
+            }
             let ruling = match &cell.answer {
                 Some(question) => Some(self.answer_basis(&cid, &cell.target, question)?),
                 None => None,

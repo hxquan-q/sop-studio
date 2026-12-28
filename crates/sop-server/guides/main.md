@@ -85,7 +85,7 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
    （needsReview、notFound 和只有关联草稿的行先请工程师复核，变为 confirmed 后再指认和出图）→
    cad_assembly_views 试拍并 view_image 核图 → 用返回的 reuse 补 slot（或 cell）调用 render 正式出图 →
    render_status 与 view_image 核对 → 继续写步骤。
-   页上有确定 STEP 实例的物料而图位全空时，check 会报出这一页。工序归属、用量没有任何出处或受控资料
+   页上有确定 STEP 实例的物料而图位全空时，check 会报出这一页；BOM 行还没对上的，check 只提示请工程师复核。工序归属、用量没有任何出处或受控资料
    互相矛盾时问工程师；物料行 needsReview 或 notFound 时不自行指认，按 bom-allocation 列出差异请工程师复核，先做其他工序。
    作业完成后用 render_status 看结果、发现和随结果返回的配图，重读 page，用 view_image 核图
    （小零件或标注看不清时用 crop 裁剪放大）；拿不准角度先用 cad_preview 的 directions 出对照页；

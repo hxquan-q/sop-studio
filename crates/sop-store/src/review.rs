@@ -4,13 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use rusqlite::{OptionalExtension, params};
-use sop_ingest::BomLine;
+use sop_ingest::{BomLine, unsettled_claim};
 use sop_model::{
-    Actor, BomLineReview, Confirmation, DraftPageMaterials, DraftWorkbookPreview, FieldRef,
-    FileChange, Finding, Layout, MaterialLine, MaterialRole, Operation, Page, PageWrite, Project,
-    ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetField,
-    SheetKind, SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness,
-    WriteState,
+    Actor, BomMatchState, Confirmation, DraftPageMaterials, DraftWorkbookPreview, FieldRef,
+    FileChange, Finding, Layout, MaterialRole, Operation, Page, PageWrite, Project, ReviewHistory,
+    Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetField, SheetKind,
+    SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness, WriteState,
 };
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
@@ -20,28 +19,6 @@ use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
-
-/// 本工序直接装入的物料已登记实例，或它的 BOM 行已经和 STEP 实例对上。
-fn has_sure_instance(ingest: &IngestRecord, rows: &[BomLineReview], m: &MaterialLine) -> bool {
-    if !matches!(m.role, MaterialRole::Direct) {
-        return false;
-    }
-    if !m.occurrences.is_empty() {
-        return true;
-    }
-    let mut lines = ingest
-        .bom
-        .iter()
-        .filter(|l| l.part_no == m.part_no && m.sources.contains(&l.source));
-    let (Some(line), None) = (lines.next(), lines.next()) else {
-        return false;
-    };
-    if m.sources.first() != Some(&line.source) {
-        return false;
-    }
-    rows.iter()
-        .any(|row| row.bom_row == line.row && row.state.is_settled())
-}
 
 /// 每个修订能否署名，顺序与修订一致。
 ///
@@ -1052,7 +1029,7 @@ impl Store {
         Ok(CheckReport { problems, revision })
     }
 
-    /// 页上有在 STEP 里能确定找到实例的物料，图位却都空着，这道工序还没起草完。
+    /// 图位都空着的页，按 BOM 行的判定提示出图或先复核，与正式出图放行的条件一致。
     fn unillustrated_pages(
         &self,
         id: &str,
@@ -1075,14 +1052,45 @@ impl Store {
             if !has_slot || page.panels.iter().any(|p| !p.image.trim().is_empty()) {
                 continue;
             }
-            if let Some(m) = page
-                .materials
-                .iter()
-                .find(|m| has_sure_instance(ingest, &rows, m))
-            {
+            let mut sure = None;
+            let mut waiting = BTreeSet::new();
+            for m in &page.materials {
+                let line = ingest.material_line(m);
+                let review = match line {
+                    Some(line) => rows.iter().find(|row| row.bom_row == line.row),
+                    None => m
+                        .occurrences
+                        .iter()
+                        .find_map(|path| unsettled_claim(&rows, path)),
+                };
+                match review {
+                    Some(row) if row.state == BomMatchState::NeedsReview => {
+                        waiting.insert(row.bom_row);
+                    }
+                    Some(row) if row.state.is_settled() => {
+                        sure.get_or_insert(m);
+                    }
+                    None if line.is_none()
+                        && matches!(m.role, MaterialRole::Direct)
+                        && !m.occurrences.is_empty() =>
+                    {
+                        sure.get_or_insert(m);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(m) = sure {
                 out.push(format!(
                     "工序页 {} 的图位都空着，物料「{}」在 STEP 里有确定实例：按 cad-illustration 出图",
                     page.id, m.name
+                ));
+            }
+            if !waiting.is_empty() {
+                let waiting: Vec<String> = waiting.iter().map(u32::to_string).collect();
+                out.push(format!(
+                    "工序页 {} 的图位都空着，BOM 第 {} 行和 STEP 还没对上：请工程师在「项目设置 → 资料」复核，对上后再出图",
+                    page.id,
+                    waiting.join("、")
                 ));
             }
         }

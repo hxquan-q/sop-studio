@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sop_ingest::{BomField, BomLine, BomSheet, MatchReport, OperationAllocation, ProductDraft};
 use sop_model::{
-    BookSheet, DocumentInfo, Finding, ImportWorkbookEvidence, Layout, Operation, Page, PageHeader,
-    Project, ReferenceAssessment, ReferenceImportDecision, SheetKind, Signoff, StoredFile,
+    BookSheet, DocumentInfo, Finding, ImportWorkbookEvidence, Layout, MaterialLine, MaterialRole,
+    Operation, Page, PageHeader, Project, ReferenceAssessment, ReferenceImportDecision, SheetKind,
+    Signoff, StoredFile,
 };
 use tempfile::NamedTempFile;
 use ts_rs::TS;
@@ -76,6 +77,16 @@ impl IngestRecord {
             Some(name) => &self.bom_sheets.iter().find(|s| s.name == name)?.lines,
         };
         lines.iter().find(|line| line.row == row)
+    }
+
+    /// 直接用料来自哪一行生产物料清单。只认分料时写在首项的 BOM 来源：料号和名称可以改，
+    /// 后续的分料依据可由 Agent 填写，都不构成关联。
+    pub fn material_line(&self, material: &MaterialLine) -> Option<&BomLine> {
+        if !matches!(material.role, MaterialRole::Direct) {
+            return None;
+        }
+        let source = material.sources.first()?;
+        self.bom.iter().find(|line| line.source == *source)
     }
 }
 

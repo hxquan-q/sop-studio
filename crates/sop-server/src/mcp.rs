@@ -2603,20 +2603,6 @@ fn bom_rows(store: &Store, pid: &str) -> sop_store::Result<Vec<BomLineReview>> {
     }
 }
 
-fn archived_material<'a>(record: &'a IngestRecord, material: &MaterialLine) -> Option<&'a BomLine> {
-    if !matches!(material.role, MaterialRole::Direct) {
-        return None;
-    }
-    // 必须能回到已分料的唯一 BOM 来源；相同料号、名称或显示顺序不构成关联。
-    let mut matches = record
-        .bom
-        .iter()
-        .filter(|line| line.part_no == material.part_no && material.sources.contains(&line.source));
-    let line = matches.next()?;
-    // build_materials 固定首项为实际物料行，后续的分料依据可由 Agent 填写。
-    (matches.next().is_none() && material.sources.first() == Some(&line.source)).then_some(line)
-}
-
 /// 每个候选是否被别的行以同级或更强的依据争用。工程师确认过的不再算争用；
 /// 确认给同一零件的另一个加工状态，也不影响本行。
 fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, bool)> {
@@ -2688,7 +2674,7 @@ fn selection_material_evidence(
 ) -> Value {
     let matches: Vec<Value> = record.into_iter().flat_map(|record| {
         page.materials.iter().filter_map(move |material| {
-            let line = archived_material(record, material)?;
+            let line = record.material_line(material)?;
             if material.occurrences.iter().any(|path| path == occurrence) {
                 return Some(json!({"seq": material.seq, "bomRow": line.row, "basis": "recordedOccurrence"}));
             }
@@ -3361,7 +3347,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let material_row = |material| {
                 record
                     .as_ref()
-                    .and_then(|record| archived_material(record, material))
+                    .and_then(|record| record.material_line(material))
             };
             let mut out = json!({
                 "pageId": page.id,
@@ -3412,8 +3398,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 if step_available
                     && can_read_choice
                     && let Some(record) = &record
-                    && let Some(scope) =
-                        cad_choice::scope(store, pid, page, record, seq, (&rows, &proposals))?
+                    && let Some(scope) = cad_choice::scope(store, pid, page, record, seq, &rows)?
                 {
                     confirmed = cad_choice::confirmed(store, &ctx.cid, &scope)?;
                 }
@@ -3623,28 +3608,34 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let mut cells = Vec::with_capacity(asked);
             let mut pages = None;
             for c in a.cells {
-                let after = match &c.target {
-                    FieldRef::Material {
-                        part_no,
-                        attr: MaterialAttr::Occurrences,
-                    } => {
-                        let pages = match &mut pages {
-                            Some(pages) => pages,
-                            None => pages.insert(store.pages(pid)?),
-                        };
-                        let after = designation::normalize(
-                            store, pid, pages, &a.page_id, part_no, &c.value,
-                        )?;
-                        if let Some(line) = pages
-                            .iter_mut()
-                            .find(|p| p.id == a.page_id)
-                            .and_then(|p| p.materials.iter_mut().find(|m| &m.part_no == part_no))
-                        {
+                let after = if let FieldRef::Material {
+                    part_no,
+                    attr: attr @ (MaterialAttr::PartNo | MaterialAttr::Occurrences),
+                } = &c.target
+                {
+                    let pages = match &mut pages {
+                        Some(pages) => pages,
+                        None => pages.insert(store.pages(pid)?),
+                    };
+                    let after = if *attr == MaterialAttr::Occurrences {
+                        designation::normalize(store, pid, pages, &a.page_id, part_no, &c.value)?
+                    } else {
+                        c.value
+                    };
+                    if let Some(line) = pages
+                        .iter_mut()
+                        .find(|p| p.id == a.page_id)
+                        .and_then(|p| p.materials.iter_mut().find(|m| &m.part_no == part_no))
+                    {
+                        if *attr == MaterialAttr::Occurrences {
                             line.occurrences = after.lines().map(str::to_owned).collect();
+                        } else {
+                            line.part_no = after.trim().to_owned();
                         }
-                        after
                     }
-                    _ => c.value,
+                    after
+                } else {
+                    c.value
                 };
                 cells.push(DraftCell {
                     target: c.target,
@@ -3847,47 +3838,39 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 let page = store.page(pid, &selection.page_id)?;
                 ctx.may_touch(&page.operation_id)?;
                 let record = require_ingest(store, pid)?;
-                let proposals = store.material_proposals(pid)?;
-                let scope = cad_choice::scope(
-                    store,
-                    pid,
-                    &page,
-                    &record,
-                    selection.material_seq,
-                    (&bom_rows(store, pid)?, &proposals),
-                )?
-                .ok_or_else(|| {
-                    StoreError::Invalid("没有待指认的计件物料、多个可靠实例或关联草稿".into())
-                })?;
+                let rows = bom_rows(store, pid)?;
+                let seq = selection.material_seq;
+                let Some(scope) = cad_choice::scope(store, pid, &page, &record, seq, &rows)? else {
+                    let waiting = page
+                        .materials
+                        .iter()
+                        .find(|m| m.seq == seq)
+                        .and_then(|m| record.material_line(m))
+                        .and_then(|line| rows.iter().find(|row| row.bom_row == line.row))
+                        .filter(|row| !row.state.is_settled());
+                    return Err(waiting.map_or_else(
+                        || StoreError::Invalid("没有待指认的计件物料或多个可靠实例".into()),
+                        |row| cad_choice::unsettled(row, "选件"),
+                    ));
+                };
                 if !cad_choice::source_matches(store, &scope) {
                     return Err(StoreError::Conflict(
                         "归档 STEP 与导入记录不一致，请恢复原件后再指认".into(),
                     ));
                 }
-                let proposal = proposals
-                    .iter()
-                    .find(|p| Some(&p.id) == scope.proposal_id.as_ref());
                 if scope.occurrences.len() > 24 {
-                    return Err(StoreError::Invalid(if proposal.is_some() {
-                        "关联草稿超过 24 个实例，请核对工序位置，缩小待选范围后重提草稿".into()
-                    } else {
-                        "STEP 实例候选较多，请工程师在工序页直接指认".into()
-                    }));
+                    return Err(StoreError::Invalid(
+                        "STEP 实例候选较多，请工程师在工序页直接指认".into(),
+                    ));
                 }
                 let options = cad_choice::options(&scope);
-                let mut question = format!(
+                let question = format!(
                     "工序 {:?} 的物料第 {} 项（BOM 第 {} 行）分配 {} 件，请指认这张图要突出显示的 STEP 实例。",
                     page.header.operation_code,
                     scope.material_seq,
                     scope.bom_row,
                     scope.allocated_count.unwrap_or(1)
                 );
-                if let Some(p) = proposal {
-                    question.push_str(&format!(
-                        "候选来自 Agent 关联草稿，仅指认本图焦点。Agent 依据：{}",
-                        p.reason
-                    ));
-                }
                 (question, options, Some(scope), Actor::Studio)
             } else {
                 if prompt.is_empty() {
@@ -4396,7 +4379,7 @@ mod tests {
         };
 
         assert!(
-            archived_material(&record, &material).is_none(),
+            record.material_line(&material).is_none(),
             "料号和名字都一样也不能认作同一来源"
         );
 
@@ -4404,15 +4387,16 @@ mod tests {
         supplement.reference = "附表!B2".into();
         material.sources = vec![supplement, source.clone()];
         assert!(
-            archived_material(&record, &material).is_none(),
+            record.material_line(&material).is_none(),
             "用量依据不能把附表同料号伪装成主表物料"
         );
         material.sources = vec![source.clone()];
 
         assert_eq!(
-            archived_material(&record, &material).map(|line| line.row),
+            record.material_line(&material).map(|line| line.row),
             Some(2)
         );
+        material.part_no = "RENAMED".into();
 
         bom.row = 3;
 
@@ -4422,9 +4406,10 @@ mod tests {
 
         material.sources.push(bom.source);
 
-        assert!(
-            archived_material(&record, &material).is_none(),
-            "不能随意择一行"
+        assert_eq!(
+            record.material_line(&material).map(|line| line.row),
+            Some(2),
+            "改料号或在依据里引用别的行，都不改变来自哪一行"
         );
 
         let details = material_candidates(&record, 2);

@@ -137,6 +137,15 @@ pub struct BomLineReview {
     pub expired: bool,
 }
 
+impl BomLineReview {
+    pub fn occurrences(&self) -> impl Iterator<Item = &str> {
+        self.candidates
+            .iter()
+            .flat_map(|group| &group.occurrences)
+            .map(String::as_str)
+    }
+}
+
 /// 没有归到任何 BOM 行的组件定义，只供人参考。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

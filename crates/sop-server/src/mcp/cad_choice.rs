@@ -1,14 +1,14 @@
 use std::collections::HashSet;
 
 use serde::Serialize;
-use sop_ingest::BomLine;
+use sop_ingest::{BomLine, unsettled_claim};
 
-use super::assembly_materials::{designation_draft, registered_paths};
+use super::assembly_materials::registered_paths;
 use super::cad_preview::bom_views::difference_text;
-use super::{archived_material, bom_rows, ingest};
+use super::{bom_rows, ingest};
 use sop_model::{
     Actor, AnswerChoice, AskOption, BomLineReview, CadRenderQuestion, CadSelectionQuestion,
-    ChatEvent, EventBody, MaterialLine, MaterialProposal, Page, Quantity, TurnOutcome,
+    ChatEvent, EventBody, MaterialLine, Page, Quantity, TurnOutcome,
 };
 use sop_store::{IngestRecord, Result, Store, StoreError};
 
@@ -18,7 +18,7 @@ pub(super) fn scope(
     page: &Page,
     record: &IngestRecord,
     material_seq: u32,
-    (rows, proposals): (&[BomLineReview], &[MaterialProposal]),
+    rows: &[BomLineReview],
 ) -> Result<Option<CadSelectionQuestion>> {
     let Some(material) = page.materials.iter().find(|m| m.seq == material_seq) else {
         return Ok(None);
@@ -26,14 +26,14 @@ pub(super) fn scope(
     let Quantity::Count { value: count } = material.qty_page else {
         return Ok(None);
     };
-    if count == 0 || !material.occurrences.is_empty() {
-        return Ok(None);
-    }
-    let Some(bom_line) = archived_material(record, material) else {
+    let Some(bom_line) = record.material_line(material) else {
         return Ok(None);
     };
-    let choices = choices(rows, bom_line.row, proposals);
-    if choices.paths.len() < 2 && choices.proposal_id.is_none() {
+    let occurrences = settled(rows, bom_line.row);
+    if count == 0
+        || occurrences.len() < 2
+        || !registered(material, Some(bom_line.row), rows).is_empty()
+    {
         return Ok(None);
     }
     let sha = match store.step_source(project_id) {
@@ -42,7 +42,13 @@ pub(super) fn scope(
         Err(e) => return Err(e),
     };
     Ok(Some(selection_scope(
-        project_id, page, record, material, bom_line, sha, choices,
+        project_id,
+        page,
+        record,
+        material,
+        bom_line,
+        sha,
+        occurrences,
     )?))
 }
 
@@ -64,17 +70,20 @@ pub(super) fn settled(rows: &[BomLineReview], bom_row: u32) -> Vec<String> {
     paths
 }
 
-/// 页上可用来出图的登记实例。Agent 写的指认在工程师确认前，只认该行认定的实例。
+/// 页上可用来出图的登记实例。能对回 BOM 行的只认该行现在认定的实例，工程师确认过页面草稿也一样；
+/// 没有 BOM 行的去掉还是未对上行候选的实例。
 pub(super) fn registered(
     material: &MaterialLine,
     bom_row: Option<u32>,
-    drafted: bool,
     rows: &[BomLineReview],
 ) -> Vec<String> {
     let mut paths = registered_paths(material);
-    if let Some(bom_row) = bom_row.filter(|_| drafted) {
-        let settled = settled(rows, bom_row);
-        paths.retain(|path| settled.contains(path));
+    match bom_row {
+        Some(bom_row) => {
+            let settled = settled(rows, bom_row);
+            paths.retain(|path| settled.contains(path));
+        }
+        None => paths.retain(|path| unsettled_claim(rows, path).is_none()),
     }
     paths
 }
@@ -91,24 +100,6 @@ pub(super) fn unsettled(row: &BomLineReview, action: &str) -> StoreError {
     ))
 }
 
-struct Choices {
-    paths: Vec<String>,
-    proposal_id: Option<String>,
-}
-
-fn choices(rows: &[BomLineReview], bom_row: u32, proposals: &[MaterialProposal]) -> Choices {
-    if let Some(draft) = proposals.iter().find(|draft| draft.bom_row == bom_row) {
-        return Choices {
-            paths: draft.occurrences.clone(),
-            proposal_id: Some(draft.id.clone()),
-        };
-    }
-    Choices {
-        paths: settled(rows, bom_row),
-        proposal_id: None,
-    }
-}
-
 fn selection_scope(
     project_id: &str,
     page: &Page,
@@ -116,7 +107,7 @@ fn selection_scope(
     material: &MaterialLine,
     bom_line: &BomLine,
     step_sha256: String,
-    choices: Choices,
+    occurrences: Vec<String>,
 ) -> Result<CadSelectionQuestion> {
     let allocated_count = match material.qty_page {
         Quantity::Count { value } if value > 1 => Some(value),
@@ -134,8 +125,7 @@ fn selection_scope(
             record.bom_source.as_ref().map(|source| &source.sha256),
         ))?),
         step_sha256,
-        proposal_id: choices.proposal_id,
-        occurrences: choices.paths,
+        occurrences,
     })
 }
 
@@ -185,10 +175,7 @@ pub(crate) fn validate_scope(
         &page,
         &record,
         expected.material_seq,
-        (
-            &bom_rows(store, &expected.project_id)?,
-            &store.material_proposals(&expected.project_id)?,
-        ),
+        &bom_rows(store, &expected.project_id)?,
     )?
     .as_ref()
         != Some(expected)
@@ -412,32 +399,19 @@ pub(crate) fn check_render(
         return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     };
     let targets: HashSet<_> = focus.iter().map(|part| part.occurrence.as_str()).collect();
-    let proposals = store.material_proposals(project_id)?;
     let rows = bom_rows(store, project_id)?;
-    let drafts = store.page_drafts(project_id, &page.id)?;
-    let mut page_rows = Vec::new();
     let mut allowed = HashSet::new();
     let mut ambiguous = Vec::new();
     for material in &page.materials {
-        let line = archived_material(&record, material);
-        let drafted = designation_draft(drafts.iter().map(|d| &d.target), &material.part_no);
-        let registered = registered(material, line.map(|line| line.row), drafted, &rows);
+        let line = record.material_line(material);
+        let registered = registered(material, line.map(|line| line.row), &rows);
         allowed.extend(registered.iter().cloned());
         let Some(line) = line else {
             continue;
         };
-        page_rows.push(line.row);
-        let choices = choices(&rows, line.row, &proposals);
-        let proposed = choices.proposal_id.is_some();
-        let count = match material.qty_page {
-            Quantity::Count { value } => value,
-            _ => 0,
-        };
-        if proposed && (count == 0 || !registered.is_empty()) {
-            continue;
-        }
-        allowed.extend(choices.paths.iter().cloned());
-        if count > 0 && (proposed || choices.paths.len() > 1) {
+        let possible = settled(&rows, line.row);
+        allowed.extend(possible.iter().cloned());
+        if possible.len() > 1 && matches!(material.qty_page, Quantity::Count { value: 1.. }) {
             let scope = selection_scope(
                 project_id,
                 page,
@@ -445,7 +419,7 @@ pub(crate) fn check_render(
                 material,
                 line,
                 step_sha256.to_owned(),
-                choices,
+                possible,
             )?;
             ambiguous.push(RenderedMaterial {
                 scope,
@@ -456,14 +430,19 @@ pub(crate) fn check_render(
     }
     // 有导入记录时，争用或弱证据可能令候选全部落选；没有待选问题不代表焦点可用。
     if let Some(&target) = targets.iter().find(|&&target| !allowed.contains(target)) {
-        if let Some(row) = rows.iter().find(|row| {
-            page_rows.contains(&row.bom_row)
-                && !row.state.is_settled()
-                && row
-                    .candidates
-                    .iter()
-                    .any(|group| group.occurrences.iter().any(|path| path == target))
-        }) {
+        let waiting = page.materials.iter().find_map(|material| {
+            let named = registered_paths(material).iter().any(|path| path == target);
+            match record.material_line(material) {
+                Some(line) => rows.iter().find(|row| {
+                    row.bom_row == line.row
+                        && !row.state.is_settled()
+                        && (named || unsettled_claim(std::slice::from_ref(row), target).is_some())
+                }),
+                None if named => unsettled_claim(&rows, target),
+                None => None,
+            }
+        });
+        if let Some(row) = waiting {
             return Err(unsettled(row, "出图"));
         }
         return Err(StoreError::Invalid(
@@ -494,10 +473,7 @@ pub(crate) fn check_render(
             ));
         }
         let count = row.scope.allocated_count.unwrap_or(1) as usize;
-        // 关联草稿即使只有一个实例或全量分配，也不能当作工程师的指认。
-        if row.scope.proposal_id.is_none()
-            && resolved_without_choice(&row.scope.occurrences, &row.registered, &selected, count)
-        {
+        if resolved_without_choice(&row.scope.occurrences, &row.registered, &selected, count) {
             continue;
         }
         if !row.registered.is_empty() || selected.len() != 1 {
@@ -573,7 +549,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_agent_designation_counts_only_while_the_row_is_settled() {
+    fn a_registration_counts_only_while_its_bom_row_is_settled() {
         use sop_model::BomMatchState::{Confirmed, NeedsReview};
         let material = MaterialLine {
             seq: 1,
@@ -585,11 +561,30 @@ mod tests {
             occurrences: vec!["1/2".into()],
             sources: Vec::new(),
         };
-        let paths =
-            |state, drafted| registered(&material, Some(4), drafted, &[judged(4, state, &["1/2"])]);
-        assert_eq!(paths(Confirmed, true), ["1/2"]);
-        assert!(paths(NeedsReview, true).is_empty());
-        assert_eq!(paths(NeedsReview, false), ["1/2"], "工程师确认过的指认照用");
+        let paths = |row, state| registered(&material, row, &[judged(4, state, &["1/2"])]);
+        assert_eq!(paths(Some(4), Confirmed), ["1/2"]);
+        assert!(paths(Some(4), NeedsReview).is_empty());
+        assert_eq!(paths(None, Confirmed), ["1/2"]);
+        assert!(paths(None, NeedsReview).is_empty());
+        assert_eq!(registered(&material, None, &[]), ["1/2"], "没有 BOM 判定");
+    }
+
+    #[test]
+    fn the_nearest_claim_decides_and_any_settled_row_wins() {
+        use sop_model::BomMatchState::{Matched, NeedsReview};
+        let rows = [
+            judged(4, NeedsReview, &["1", "2/1"]),
+            judged(5, NeedsReview, &["3"]),
+            judged(6, Matched, &["1/2", "2", "3"]),
+        ];
+        let claim = |path| unsettled_claim(&rows, path).map(|row| row.bom_row);
+        assert_eq!(claim("1"), Some(4));
+        assert_eq!(claim("1/3"), Some(4), "候选的下级也算候选");
+        assert_eq!(claim("1/2/5"), None);
+        assert_eq!(claim("2"), None);
+        assert_eq!(claim("2/1"), Some(4), "上级对上了，下级仍按自己那一行");
+        assert_eq!(claim("3"), None, "另一行已经认定");
+        assert_eq!(claim("9"), None, "没有行提到它");
     }
 
     #[test]
@@ -623,7 +618,6 @@ mod tests {
             material_seq: 1,
             bom_row: 2,
             allocated_count: None,
-            proposal_id: None,
             bom_evidence_sha256: "original-bom".into(),
             step_sha256: "original-step".into(),
             occurrences: vec!["2/4".into(), "2/5".into()],

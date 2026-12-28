@@ -548,11 +548,7 @@ pub struct CadSelectionQuestion {
     #[ts(optional)]
     pub allocated_count: Option<u32>,
     /// 归档的解析行及原件摘要（已登记时）；历史项目不猜测 BOM 的归档角色。
-    /// 若选件源自关联草稿，proposal_id 绑定其版本；重提后须重新指认。
     pub bom_evidence_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub proposal_id: Option<String>,
     pub step_sha256: String,
     pub occurrences: Vec<String>,
 }

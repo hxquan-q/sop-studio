@@ -1,9 +1,10 @@
 //! 校验物料行指认的 STEP 实例：路径规范、数量、BOM 行是否对上，以及跨页唯一性。
 
+use sop_ingest::unsettled_claim;
 use sop_model::{BomLineReview, MaterialLine, MaterialRole, Page, Quantity};
 use sop_store::{IngestRecord, Result, Store, StoreError};
 
-use super::{archived_material, bom_rows, cad_choice, ingest};
+use super::{bom_rows, cad_choice, ingest};
 
 /// `pages` 是本次写入的工作副本：调用方每规范一格就把结果写回副本，
 /// 同一次调用里后面的格据此查重。
@@ -41,10 +42,13 @@ pub(super) fn normalize(
         }
         Err(e) => return Err(e),
     }
+    let rows = bom_rows(store, project_id)?;
     if matches!(&material.role, MaterialRole::Direct) {
         let record = ingest(store, project_id)?
             .ok_or_else(|| StoreError::Invalid("项目没有导入记录，不能指认 STEP 实例".into()))?;
-        check_candidates(&record, material, &bom_rows(store, project_id)?, &paths)?;
+        check_candidates(&record, material, &rows, &paths)?;
+    } else if let Some(row) = paths.iter().find_map(|path| unsettled_claim(&rows, path)) {
+        return Err(cad_choice::unsettled(row, "指认"));
     }
     check_unique(pages, page_id, part_no, &paths)?;
     Ok(paths.join("\n"))
@@ -112,7 +116,7 @@ fn check_candidates(
     rows: &[BomLineReview],
     paths: &[String],
 ) -> Result<()> {
-    let Some(line) = archived_material(record, material) else {
+    let Some(line) = record.material_line(material) else {
         return Err(StoreError::Invalid(format!(
             "物料行 {} 对不上归档 BOM 行，不能指认 STEP 实例；先用 draft_operation 按 BOM 行重新分料",
             material.part_no

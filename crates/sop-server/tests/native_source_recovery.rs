@@ -191,6 +191,18 @@ impl Studio {
         )?)
     }
 
+    /// 工程师在资料页裁定唯一的生产 BOM 行。
+    async fn review_row(&self, verdict: &str, occurrences: &[&str]) -> Result {
+        let table = self.api("bom-reviews", None).await?;
+        self.api(
+            "bom-reviews/2",
+            Some(json!({"verdict":verdict,"occurrences":occurrences,"by":"王工",
+                "stepSha256":table["stepSha256"],"bomEvidenceSha256":table["rows"][0]["bomEvidenceSha256"]})),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn tool_result(&self, name: &str, arguments: Value) -> Result<Value> {
         let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
         let result: Value = serde_json::from_slice(
@@ -716,7 +728,7 @@ async fn native_agent_explores_world_geometry_then_reuses_its_preview_in_a_workb
 
 #[tokio::test]
 #[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
-async fn native_name_candidate_needs_engineer_selection_and_withdrawal_invalidates_it() -> Result {
+async fn native_name_candidate_waits_for_bom_review_and_withdrawal_invalidates_it() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
@@ -737,12 +749,12 @@ async fn native_name_candidate_needs_engineer_selection_and_withdrawal_invalidat
     let line = &blocked["materials"]["items"][0];
     assert_eq!(line["status"], "needsReview");
     assert_eq!(line["reliable"], json!([]));
-    assert_eq!(line["contested"].as_array().map(Vec::len), Some(2));
+    assert_eq!(line["contested"].as_array().map(Vec::len), Some(3));
     conflicted
-        .assert_render_blocked(order("2/5", "top"), "焦点不在本工序")
+        .assert_render_blocked(order("2/5", "top"), "还没对上")
         .await?;
     let bom = sample::bom_xlsx_rows(&[["P1", "1", "cylinder twice", "1", "PC"]], None)?;
-    let mut studio = Studio::with_bom(&exe, &step, "按名称定位圆柱，安装一件", bom)?;
+    let studio = Studio::with_bom(&exe, &step, "按名称定位圆柱，安装一件", bom)?;
     let lookup = json!({"occurrence":"2/5"});
     let row = studio.tool("bom", lookup.clone()).await?;
     assert_eq!(
@@ -752,51 +764,40 @@ async fn native_name_candidate_needs_engineer_selection_and_withdrawal_invalidat
     studio.recipe(1).await?;
     let order = order_for(&["2/5"], "top");
     studio
-        .assert_render_blocked(order.clone(), "焦点不在本工序")
+        .assert_render_blocked(order.clone(), "还没对上")
         .await?;
     let tree = studio.tool("cad_tree", json!({"subtree":"2/5"})).await?;
-    let mut proposal = json!({"bomRow":2,"stepSha256":tree["stepSha256"],"occurrences":["2/5"],"reason":"名称相符，待核实安装位置"});
-    let draft = studio.tool("propose_material", proposal.clone()).await?;
+    let proposal = json!({"bomRow":2,"stepSha256":tree["stepSha256"],"occurrences":["2/5"],"reason":"名称相符，待核实安装位置"});
+    let draft = studio.tool("propose_material", proposal).await?;
     let traced = studio.tool("bom", lookup.clone()).await?;
     assert_eq!(
         traced["bom"]["items"][0]["materialProposal"],
         draft["materialProposal"]
     );
     studio
-        .assert_render_blocked(order.clone(), "cadSelection")
+        .assert_render_blocked(order.clone(), "还没对上")
         .await?;
-    let target = json!({"pageId":TARGET,"materialSeq":1});
-    let ask = studio.tool("ask", json!({"cadSelection":target})).await?;
-    studio
-        .answer(
-            ask["questionId"].as_str().ok_or("选件问题")?,
-            AnswerChoice::Choice { index: 0 },
-        )
-        .await?;
-    assert_eq!(
-        studio.tool("render_targets", target.clone()).await?["cadSelection"]["occurrence"],
-        "2/5"
-    );
-    proposal["occurrences"] = json!([]);
-    proposal["reason"] = json!("撤回待核");
-    studio.tool("propose_material", proposal).await?;
-    studio
-        .assert_render_blocked(order, "焦点不在本工序")
-        .await?;
-    assert!(studio.tool("render_targets", target).await?["cadSelection"].is_null());
+    let ask = json!({"cadSelection":{"pageId":TARGET,"materialSeq":1}});
+    let refused = studio.tool_result("ask", ask).await?;
+    assert_eq!(refused["isError"], true, "关联草稿不是出图选项: {refused}");
+    studio.review_row("confirmed", &["2/5"]).await?;
+    let queued = studio.tool("render", order.clone()).await?;
+    let result = studio.finish(&queued["jobId"]).await?;
+    assert_eq!(result["state"]["kind"], "done", "{result}");
+    studio.review_row("withdrawn", &[]).await?;
+    studio.assert_render_blocked(order, "还没对上").await?;
     Ok(())
 }
 
 #[tokio::test]
 #[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
-async fn native_unmatched_proposal_requires_a_current_engineer_choice_even_for_one_path() -> Result
-{
+async fn native_unmatched_proposal_renders_only_after_bom_review() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
     );
     sample::assert_solidcraft_pin(&exe)?;
-    let mut studio = Studio::with_drawing(&exe, &step, "装配工序用一件支架，核对候选再出图", None)?;
+    let studio = Studio::with_drawing(&exe, &step, "装配工序用一件支架，核对候选再出图", None)?;
     let source = Store::open(studio.dir.path().join("studio"))?;
     let original = source.ingest_record(PROJECT)?;
     let groups = studio
@@ -846,44 +847,22 @@ async fn native_unmatched_proposal_requires_a_current_engineer_choice_even_for_o
         "rationale":"按本工序用量分料，不以实例数计件","sources":[basis]
     })).await?;
     let target = json!({"pageId":TARGET,"materialSeq":1});
-    let ask = json!({"cadSelection":target});
-    let details = studio.tool("render_targets", target.clone()).await?;
+    let details = studio.tool("render_targets", target).await?;
     assert_eq!(details["materialProposal"], proposed["materialProposal"]);
     assert!(details["cadSelection"].is_null());
     let order = order_for(&["2/5"], "top");
     studio
-        .assert_render_blocked(order.clone(), "cadSelection")
+        .assert_render_blocked(order.clone(), "还没对上")
         .await?;
-    let first = studio.tool("ask", ask.clone()).await?;
-    let qid = first["questionId"].as_str().ok_or("选件问题")?;
     let (archive, _) = source.step_source(PROJECT)?;
     fs::write(&archive, b"changed")?;
     let stale = studio.tool("bom", json!({})).await?;
     assert_eq!(stale["bom"]["items"][0]["row"], 2);
     assert!(stale["materialProposalWarning"].is_string());
     assert!(stale["bom"]["items"][0]["materialProposal"].is_null());
-    assert_eq!(
-        studio
-            .post_answer(qid, AnswerChoice::Choice { index: 0 })
-            .await?
-            .status(),
-        StatusCode::CONFLICT
-    );
     fs::copy(&step, &archive)?;
     studio.tool("propose_material", proposal.clone()).await?;
-    let pick = AnswerChoice::Choice { index: 0 };
-    assert_eq!(
-        studio.post_answer(qid, pick.clone()).await?.status(),
-        StatusCode::CONFLICT
-    );
-    let second = studio.tool("ask", ask).await?;
-    studio
-        .answer(second["questionId"].as_str().ok_or("新问题")?, pick)
-        .await?;
-    assert_eq!(
-        studio.tool("render_targets", target.clone()).await?["cadSelection"]["occurrence"],
-        "2/5"
-    );
+    studio.review_row("confirmed", &["2/5"]).await?;
     let queued = studio.tool("render", order.clone()).await?;
     let result = studio.finish(&queued["jobId"]).await?;
     assert_eq!(result["state"]["kind"], "done", "{result}");
@@ -899,18 +878,15 @@ async fn native_unmatched_proposal_requires_a_current_engineer_choice_even_for_o
     let png =
         fs::read(source.project_file(PROJECT, slot["cad"]["image"].as_str().ok_or("图位图片")?)?)?;
     check_workbook(&studio.download(&revision["revision"]).await?, &png)?;
-    studio.tool("propose_material", proposal.clone()).await?;
-    assert!(studio.tool("render_targets", target).await?["cadSelection"].is_null());
-    studio
-        .assert_render_blocked(order.clone(), "cadSelection")
-        .await?;
-    let mut correction = proposal;
-    correction["occurrences"] = json!(["2/4"]);
-    studio.tool("propose_material", correction.clone()).await?;
-    studio.recipe(0).await?;
+    studio.review_row("withdrawn", &[]).await?;
     studio
         .assert_render_blocked(order.clone(), "焦点不在本工序")
         .await?;
+    studio.tool("propose_material", proposal.clone()).await?;
+    studio
+        .assert_render_blocked(order.clone(), "还没对上")
+        .await?;
+    let mut correction = proposal;
     correction["occurrences"] = json!([]);
     correction["reason"] = json!("撤回错配");
     assert_eq!(
