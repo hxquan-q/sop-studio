@@ -181,7 +181,7 @@ pub fn same_part_no(a: &str, b: &str) -> bool {
     let unseen = |c: &char| {
         matches!(
             c,
-            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
         )
     };
     let key = |raw: &str| {

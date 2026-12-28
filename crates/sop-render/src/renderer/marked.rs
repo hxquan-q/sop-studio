@@ -43,7 +43,7 @@ const SUPPORT_KEEPS: f64 = 0.9;
 /// 参照件是整台大装配时一张截图要两三秒，客户端只等 30 秒：过了这个时间就用已经试过的方向，
 /// 也不再找承接件。
 const EXTRAS_BY: Duration = Duration::from_secs(12);
-/// 按上一张的用时估计，这个时间前画不完的局部图不再出。
+/// 按上一次截图的用时估计，这个时间前画不完的局部图不再出。
 const DETAILS_BY: Duration = Duration::from_secs(20);
 /// 间距不超过它（毫米）算贴着。
 const TOUCH_MM: f64 = 0.05;
@@ -374,7 +374,10 @@ impl Renderer {
             orbit: Orbit::framing(whole, yaw, pitch, aspect, FILL),
             size,
         };
+        let begun = Instant::now();
         let look = self.look(&mut scene, eye, &all, changes)?;
+        // 最近一次成图截图的用时。
+        let mut last = begun.elapsed();
 
         // 每行看得最全的一件，局部图放大它，件数多时也只圈它。
         let best: Vec<Option<usize>> = (0..request.rows.len())
@@ -416,14 +419,14 @@ impl Renderer {
 
         let mut details = Vec::new();
         let mut budget = SUPPORT_BUDGET;
-        let mut last = Duration::ZERO;
         for (row, target) in detailed {
-            let begun = started.elapsed();
-            if begun + last > DETAILS_BY {
+            if started.elapsed() + last > DETAILS_BY {
                 break;
             }
             let eye = eyes[&row];
+            let begun = Instant::now();
             let mut look = self.look(&mut scene, eye, &all, changes)?;
+            last = begun.elapsed();
             let near = around(row, scene.targets[target].index)?;
             if started.elapsed() > EXTRAS_BY {
                 budget = Duration::ZERO;
@@ -465,7 +468,6 @@ impl Renderer {
             let mut kept = look.survey.parts.iter().map(overlay::Coverage::counts);
             detail.parts.retain(|_| kept.next().unwrap_or(false));
             details.push((row, detail));
-            last = started.elapsed() - begun;
         }
 
         let mut image = overlay::compose(&look.shots, &look.empty, &look.stamps, &look.survey);

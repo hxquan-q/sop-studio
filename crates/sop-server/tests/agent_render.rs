@@ -2445,6 +2445,7 @@ async fn a_material_cannot_take_the_part_number_of_another_bom_row() -> Result {
         "PART—1",
         "ＰＡＲＴ－１",
         "PART\u{200b}-1",
+        "PART\u{202d}-1",
     ] {
         let refused = studio
             .write_materials(
