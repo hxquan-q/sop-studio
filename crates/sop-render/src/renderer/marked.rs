@@ -49,7 +49,7 @@ const DETAILS_BY: Duration = Duration::from_secs(20);
 const TOUCH_MM: f64 = 0.05;
 /// 找承接件时每个方向打这么多行、这么多列射线。
 const PROBE_GRID: usize = 5;
-/// 全部局部图找承接件合用的时间，用完就不再找。
+/// 限时时全部局部图找承接件合用的时间，用完就不再找。
 const SUPPORT_BUDGET: Duration = Duration::from_secs(3);
 const SUPPORT_UNKNOWN: &str = "承接件可能未显示：没查出这一件贴着图外的哪个零件";
 const SUPPORT_SKIPPED: &str = "承接件可能未显示：时间不够，没有查这一件贴着哪个零件";
@@ -82,6 +82,26 @@ pub struct MarkRequest {
     /// 作白模衬底的实例。
     pub backdrop: Vec<String>,
     pub max_details: usize,
+    /// 调用方会超时：到时间就少试方向、少出局部图。
+    pub time_limited: bool,
+}
+
+/// 一次出图已用的时间；不限时的调用永远不算过点。
+#[derive(Clone, Copy)]
+struct Clock {
+    started: Instant,
+    limited: bool,
+}
+
+impl Clock {
+    /// 再用 `next` 会不会超过 `limit`。
+    fn past(self, limit: Duration, next: Duration) -> bool {
+        self.limited && self.started.elapsed() + next > limit
+    }
+
+    fn out_of_extras(self) -> bool {
+        self.past(EXTRAS_BY, Duration::ZERO)
+    }
 }
 
 /// 画面里的一件。
@@ -322,7 +342,10 @@ impl Renderer {
         around: &Around<'_>,
         changes: &mut Changes,
     ) -> Result<Marked, RenderError> {
-        let started = Instant::now();
+        let clock = Clock {
+            started: Instant::now(),
+            limited: request.time_limited,
+        };
         let mut tops = BTreeMap::new();
         let mut whole: Option<Bounds> = None;
         let mut tags = BTreeMap::new();
@@ -367,7 +390,7 @@ impl Renderer {
 
         let all: Vec<usize> = (0..scene.targets.len()).collect();
         let tried = sample(&scene.targets, &request.rows);
-        let (yaw, pitch) = self.choose_view(&mut scene, &tried, whole, started, changes)?;
+        let (yaw, pitch) = self.choose_view(&mut scene, &tried, whole, clock, changes)?;
         let size = location_size(whole, yaw, pitch);
         let aspect = f64::from(size[0]) / f64::from(size[1]);
         let eye = Eye {
@@ -413,14 +436,18 @@ impl Renderer {
         order.sort_by_key(hidden_first);
         let mut eyes = BTreeMap::new();
         for (row, target) in order {
-            let eye = self.choose_detail(&mut scene, target, eye, started, changes)?;
+            let eye = self.choose_detail(&mut scene, target, eye, clock, changes)?;
             eyes.insert(row, eye);
         }
 
         let mut details = Vec::new();
-        let mut budget = SUPPORT_BUDGET;
+        let mut budget = if clock.limited {
+            SUPPORT_BUDGET
+        } else {
+            Duration::MAX
+        };
         for (row, target) in detailed {
-            if started.elapsed() + last > DETAILS_BY {
+            if clock.past(DETAILS_BY, last) {
                 break;
             }
             let eye = eyes[&row];
@@ -428,7 +455,7 @@ impl Renderer {
             let mut look = self.look(&mut scene, eye, &all, changes)?;
             last = begun.elapsed();
             let near = around(row, scene.targets[target].index)?;
-            if started.elapsed() > EXTRAS_BY {
+            if clock.out_of_extras() {
                 budget = Duration::ZERO;
             }
             let unknown = if budget.is_zero() {
@@ -611,7 +638,7 @@ impl Renderer {
         scene: &mut Scene,
         tried: &[usize],
         whole: Bounds,
-        started: Instant,
+        clock: Clock,
         changes: &mut Changes,
     ) -> Result<(f64, f64), RenderError> {
         let yaw = level_yaw(whole);
@@ -651,7 +678,7 @@ impl Renderer {
         if !best.as_ref().is_some_and(enough) {
             let mut seen = Vec::new();
             for view in side_views(yaw, if below { -1.0 } else { 1.0 }) {
-                if started.elapsed() > EXTRAS_BY {
+                if clock.out_of_extras() {
                     break;
                 }
                 seen.push((view, score(self, view)?));
@@ -667,13 +694,13 @@ impl Renderer {
         scene: &mut Scene,
         target: usize,
         location: Eye,
-        started: Instant,
+        clock: Clock,
         changes: &mut Changes,
     ) -> Result<Eye, RenderError> {
         let bounds = scene.targets[target].bounds;
         let current = location.orbit;
         let views = detail_views(bounds, current);
-        if views.is_empty() || started.elapsed() > EXTRAS_BY {
+        if views.is_empty() || clock.out_of_extras() {
             return Ok(detail_eye(bounds, current, DETAIL_SIZE));
         }
         let mut trials = Vec::new();
@@ -689,7 +716,7 @@ impl Renderer {
         for (eye, scale, full) in trials {
             // 一点没被挡住也好不了多少的方向，不用拍整个场景。
             if best.is_some_and(|(_, most)| full <= most * DETAIL_BETTER)
-                || (best.is_some() && started.elapsed() > EXTRAS_BY)
+                || (best.is_some() && clock.out_of_extras())
             {
                 break;
             }

@@ -425,7 +425,7 @@ impl Request {
                 let prepared = prepared
                     .ok_or_else(|| RenderError::Invalid("没有读到生产 BOM 的复核结果".into()))?;
                 let (meta, artifacts) =
-                    cad_preview::bom_views::run(renderer, args, &prepared, origin)?;
+                    cad_preview::bom_views::run(renderer, args, &prepared, origin, true)?;
                 return Ok(Inspection {
                     meta,
                     artifacts,

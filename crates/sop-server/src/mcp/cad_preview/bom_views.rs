@@ -644,7 +644,7 @@ pub(in crate::mcp) fn prepare(
 
 type Drawn = (Value, Vec<(StudioArtifact, Vec<u8>)>);
 
-/// 对话以外的调用方在自己打开的模型上出图。
+/// 对话以外的调用方在自己打开的模型上出图，没有客户端在等，不限时。
 pub(crate) fn draw(
     renderer: &mut Renderer,
     args: Args,
@@ -663,6 +663,7 @@ pub(crate) fn draw(
             sha256: &sha256,
             claims,
         },
+        false,
     )
 }
 
@@ -671,6 +672,7 @@ pub(in crate::mcp) fn run(
     args: Args,
     prepared: &Prepared,
     origin: Origin<'_>,
+    time_limited: bool,
 ) -> Result<Drawn, RenderError> {
     let Prepared {
         report,
@@ -726,6 +728,7 @@ pub(in crate::mcp) fn run(
             .collect(),
         backdrop,
         max_details: MAX_DETAILS,
+        time_limited,
     };
     let drawn: Vec<&str> = request
         .rows
