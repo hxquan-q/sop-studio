@@ -152,7 +152,9 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
                 }
                 print_figures(&summary);
                 if !drawn {
-                    println!("待复核和没找到的行没有出图。复核在「项目设置 → 资料」里做。");
+                    println!(
+                        "待复核和没找到的行没有出图，以前画过的图也不要再用。复核在「项目设置 → 资料」里做。"
+                    );
                 }
             }
             Ok(if drawn {

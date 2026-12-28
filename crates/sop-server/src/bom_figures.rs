@@ -4,7 +4,7 @@ use std::error::Error;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use sop_model::{BomLineReview, BomReviewReport, StudioArtifact};
+use sop_model::{BomLineReview, StudioArtifact};
 use sop_store::Store;
 
 use crate::mcp::cad_preview::{Claims, bom_views};
@@ -31,13 +31,7 @@ pub fn draw_bom_rows(
     let asked: Vec<u32> = rows.iter().copied().chain(candidate).collect();
     let args = bom_views::Args::new(rows, candidate, context)?;
     let report = store.bom_review_report(project)?;
-    let requested = |report: &BomReviewReport| -> Vec<BomLineReview> {
-        let rows = report.rows.iter();
-        rows.filter(|row| asked.contains(&row.bom_row))
-            .cloned()
-            .collect()
-    };
-    let rows = requested(&report);
+    let mut rows = report.rows.clone();
     let sha256 = report.step_sha256.clone();
     let (mut summary, figures) = match bom_views::listing(&args, &report)? {
         Some(listed) => (listed, Vec::new()),
@@ -55,12 +49,13 @@ pub fn draw_bom_rows(
             let drawn = bom_views::draw(&mut open.renderer, args, report, project, &claims)?;
             // 打开模型可能要很久，这期间工程师可以撤回确认或换图纸。
             let current = store.bom_review_report(project)?;
-            if current.step_sha256 != sha256 || requested(&current) != rows {
+            if current.step_sha256 != sha256 || current.rows != rows {
                 return Err("出图期间图纸或复核结果变了，图片没有保存，请重新出图".into());
             }
             drawn
         }
     };
+    rows.retain(|row| asked.contains(&row.bom_row));
     summary["stepSha256"] = json!(sha256);
     Ok(BomFigures {
         rows,

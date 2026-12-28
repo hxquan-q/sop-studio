@@ -5,17 +5,19 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(feature = "engineer")]
 use std::sync::Arc;
 
 mod bom;
 
-#[cfg(feature = "sign")]
+#[cfg(feature = "engineer")]
 use clap::ValueEnum;
 use clap::{Parser, Subcommand};
 use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
-#[cfg(feature = "sign")]
+#[cfg(feature = "engineer")]
 use sop_model::SignRole;
 use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, Verdict};
+#[cfg(feature = "engineer")]
 use sop_server::{AppState, ChatConfig, DirAssets, RebonLauncher, WebAssets};
 use sop_store::{SourceFile, Store};
 use sop_writer::{SourceBook, extract_template};
@@ -123,7 +125,7 @@ enum Command {
         project: String,
     },
     /// 以某个角色署名最新修订；须给出该修订文件的 SHA-256
-    #[cfg(feature = "sign")]
+    #[cfg(feature = "engineer")]
     Sign {
         #[command(flatten)]
         store: StoreArg,
@@ -137,6 +139,7 @@ enum Command {
         role: Role,
     },
     /// 启动本机服务，界面和 /api 在同一端口
+    #[cfg(feature = "engineer")]
     Serve {
         #[command(flatten)]
         store: StoreArg,
@@ -179,7 +182,7 @@ impl StoreArg {
     }
 }
 
-#[cfg(feature = "sign")]
+#[cfg(feature = "engineer")]
 #[derive(Clone, Copy, ValueEnum)]
 enum Role {
     Drafter,
@@ -188,7 +191,7 @@ enum Role {
     Approver,
 }
 
-#[cfg(feature = "sign")]
+#[cfg(feature = "engineer")]
 impl From<Role> for SignRole {
     fn from(role: Role) -> Self {
         match role {
@@ -392,7 +395,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 print_audit(audit);
             }
         }
-        #[cfg(feature = "sign")]
+        #[cfg(feature = "engineer")]
         Command::Sign {
             store,
             project,
@@ -406,6 +409,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 .sign(&project, revision, &sha256, &name, role.into())?;
             println!("{}", serde_json::to_string_pretty(&signature)?);
         }
+        #[cfg(feature = "engineer")]
         Command::Serve {
             store,
             port,

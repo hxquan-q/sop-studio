@@ -12,9 +12,9 @@ name = "sop"
 path = "src/main.rs"
 
 [features]
-default = ["sign"]
-# 随安装包发布的命令行不含署名：外部 Agent 也能调用它，签署只归工程师。
-sign = []
+default = ["engineer"]
+# 署名，以及带署名和确认接口的本机服务。随安装包发布的命令行不含它们：外部 Agent 也能调用它，签署只归工程师。
+engineer = []
 
 [dependencies]
 sop-model.workspace = true

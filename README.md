@@ -63,7 +63,7 @@ $store = "$env:APPDATA\io.sopstudio.desktop\store"
 - 对不上的行只列 BOM 与图纸的差异，不出图，退出码为 1。确认和否认只在界面的「项目设置 → 资料」里做。
 - `--candidate` 只看一行待复核的候选，文件名和图名都标明待复核。
 - 加 `--json` 输出 UTF-8 的 JSON，供脚本和外部 Agent 使用。Windows PowerShell 5.1 接收前先设 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`。
-- 随附的 `sop.exe` 不含署名命令，署名在界面上做。
+- 随附的 `sop.exe` 不含署名和 `serve` 命令，署名在界面上做。
 - 从源码运行时把 `.\sop.exe` 换成 `cargo run -p sop-cli --`，出图时用 `--solidcraft` 指定引擎。
 
 ## 进度
