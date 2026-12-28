@@ -46,12 +46,15 @@ pub fn draw_bom_rows(
                 })
                 .map_err(|e| e.to_string())?;
             stage("出图");
-            let drawn = bom_views::draw(&mut open.renderer, args, report, project, &claims)?;
-            // 打开模型可能要很久，这期间工程师可以撤回确认或换图纸。
-            let current = store.bom_review_report(project)?;
-            if current.step_sha256 != sha256 || current.rows != rows {
-                return Err("出图期间图纸或复核结果变了，图片没有保存，请重新出图".into());
-            }
+            let drawn = bom_views::draw(
+                &mut open.renderer,
+                args,
+                report,
+                project,
+                &claims,
+                bom_views::MAX_DETAILS,
+            )?;
+            verify_snapshot(store, project, &sha256, &rows)?;
             drawn
         }
     };
@@ -62,4 +65,18 @@ pub fn draw_bom_rows(
         summary,
         figures,
     })
+}
+
+/// 打开模型和出图期间工程师仍可撤回确认或换图纸。
+pub(crate) fn verify_snapshot(
+    store: &Store,
+    project: &str,
+    sha256: &str,
+    rows: &[BomLineReview],
+) -> Result<(), Box<dyn Error>> {
+    let current = store.bom_review_report(project)?;
+    if current.step_sha256 != sha256 || current.rows != rows {
+        return Err("出图期间图纸或复核结果变了，图片没有保存，请重新出图".into());
+    }
+    Ok(())
 }

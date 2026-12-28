@@ -80,7 +80,7 @@ pub(super) fn registered(
     paths
 }
 
-pub(super) fn unsettled(row: &BomLineReview, action: &str) -> StoreError {
+pub(crate) fn unsettled(row: &BomLineReview, action: &str) -> StoreError {
     let detail = if row.state == BomMatchState::NotFound {
         NO_CANDIDATES.to_owned()
     } else {
@@ -633,7 +633,7 @@ fn resolved_without_choice(
 }
 
 #[cfg(test)]
-pub(super) fn judged(
+pub(crate) fn judged(
     bom_row: u32,
     state: sop_model::BomMatchState,
     occurrences: &[&str],

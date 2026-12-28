@@ -230,12 +230,15 @@ fn name_key(raw: &str) -> String {
 }
 
 fn instance_name_key(label: &str) -> String {
+    name_key(without_instance_number(label))
+}
+
+fn without_instance_number(label: &str) -> &str {
     let label = label.trim_end();
-    let stem = label
+    label
         .rsplit_once([':', '：'])
         .filter(|(_, n)| !n.is_empty() && n.chars().all(|c| narrow(c).is_ascii_digit()))
-        .map_or(label, |(stem, _)| stem);
-    name_key(stem)
+        .map_or(label, |(stem, _)| stem)
 }
 
 fn placement_name(name: &str) -> &str {

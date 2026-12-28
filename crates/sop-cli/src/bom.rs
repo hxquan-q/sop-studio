@@ -7,8 +7,10 @@ use std::process::ExitCode;
 
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
-use sop_model::{BomLineReview, BomMatchState};
-use sop_server::{BomFigures, MAX_FIGURE_ROWS, bom_difference_text, draw_bom_rows};
+use sop_model::{BomExportPlan, BomLineReview, BomMatchState};
+use sop_server::{
+    BomFigures, MAX_FIGURE_ROWS, bom_difference_text, draw_bom_rows, export_bom_views,
+};
 
 use crate::StoreArg;
 
@@ -27,6 +29,25 @@ pub enum BomCommand {
         #[arg(long, value_enum)]
         state: Option<StateFilter>,
         /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按 BOM 行和指定实例批量出图，整批成功后写入新目录
+    Export {
+        #[command(flatten)]
+        store: StoreArg,
+        /// 项目编号，见 `sop projects`
+        project: String,
+        /// JSON 出图计划，包含 1 至 16 张图
+        #[arg(long)]
+        plan: PathBuf,
+        /// 存放 PNG 和 manifest.json 的新目录，不能已存在
+        #[arg(long)]
+        out: PathBuf,
+        /// SolidCraft 命令行程序；不给则用本程序旁边的那一个
+        #[arg(long)]
+        solidcraft: Option<PathBuf>,
+        /// 输出与 manifest.json 相同的清单
         #[arg(long)]
         json: bool,
     },
@@ -115,6 +136,32 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
                 count(StateFilter::Review),
                 count(StateFilter::Missing)
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        BomCommand::Export {
+            store,
+            project,
+            plan,
+            out,
+            solidcraft,
+            json,
+        } => {
+            let text = fs::read_to_string(&plan)
+                .map_err(|e| format!("无法读取出图计划 {}：{e}", plan.display()))?;
+            let plan: BomExportPlan =
+                serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
+                    .map_err(|e| format!("出图计划 {}：{e}", plan.display()))?;
+            let store = store.open_existing()?;
+            let exe = std::path::absolute(solidcraft.map_or_else(bundled_path, Ok)?)?;
+            let manifest = export_bom_views(&store, &exe, &project, plan, &out, &|stage| {
+                eprintln!("{stage}……");
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                print_figures(&manifest);
+                println!("清单：{}", out.join("manifest.json").display());
+            }
             Ok(ExitCode::SUCCESS)
         }
         BomCommand::Render {
@@ -272,9 +319,13 @@ fn print_figures(summary: &Value) {
     }
 }
 
+fn bundled_path() -> Result<PathBuf, Box<dyn Error>> {
+    Ok(std::env::current_exe()?
+        .with_file_name(format!("solidcraft-cli{}", std::env::consts::EXE_SUFFIX)))
+}
+
 fn bundled_solidcraft() -> Result<PathBuf, Box<dyn Error>> {
-    let exe = std::env::current_exe()?
-        .with_file_name(format!("solidcraft-cli{}", std::env::consts::EXE_SUFFIX));
+    let exe = bundled_path()?;
     if exe.is_file() {
         Ok(exe)
     } else {

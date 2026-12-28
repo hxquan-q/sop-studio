@@ -3,6 +3,7 @@
 //! 这里是 Rust 核心、本地服务和前端共用的唯一定义。`cargo test` 会把带
 //! `#[ts(export)]` 的类型写成 TypeScript，输出目录由 `.cargo/config.toml` 指定。
 
+mod bom_export;
 mod bom_review;
 mod chat;
 mod comment;
@@ -20,6 +21,7 @@ mod source;
 mod state;
 mod view;
 
+pub use bom_export::*;
 pub use bom_review::*;
 pub use chat::*;
 pub use comment::*;

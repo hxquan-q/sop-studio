@@ -90,6 +90,133 @@ fn only_an_exact_drawing_with_the_right_count_is_matched() {
 }
 
 #[test]
+fn conflicting_component_and_placement_beat_an_exact_body_label() {
+    let bom = [drawn(2, "D1234-A", "支架", 1)];
+    let mut part = occurrence("9", "D1234-B", "端盖:1");
+    part.bodies = vec!["D1234-A".to_owned()];
+    let rows = judge(&bom, &[part]);
+    assert_eq!(rows[0].state, BomMatchState::NeedsReview);
+    assert!(fields(&rows[0]).contains(&(BomDifferenceField::Revision, Some("A"), Some("B"))));
+    assert!(fields(&rows[0]).contains(&(BomDifferenceField::Name, Some("支架"), Some("端盖"))));
+}
+
+#[test]
+fn exact_body_cannot_override_another_drawing_and_names_keep_their_side() {
+    let bom = [drawn(2, "D1234-A", "支架 (左)", 1)];
+    let mut part = occurrence("9", "D1234-A", "支架 (左):1");
+    part.bodies = vec!["D1234-A".to_owned()];
+    assert_eq!(
+        judge(&bom, std::slice::from_ref(&part))[0].state,
+        BomMatchState::Matched
+    );
+    part.component_name = "D5678-B_V101".into();
+    let rows = judge(&bom, std::slice::from_ref(&part));
+    assert_eq!(rows[0].state, BomMatchState::NeedsReview);
+    assert_eq!(
+        fields(&rows[0]),
+        [(
+            BomDifferenceField::DrawingNo,
+            Some("D1234-A"),
+            Some("D5678-B")
+        )]
+    );
+    part.component_name = "D1234-B (左)".into();
+    let rows = judge(&bom, std::slice::from_ref(&part));
+    assert_eq!(
+        fields(&rows[0]),
+        [(BomDifferenceField::Revision, Some("A"), Some("B"))]
+    );
+    part.component_name = "D1234-A".into();
+    part.path[1] = "支架 (右):1".into();
+    let rows = judge(&bom, &[part]);
+    assert_eq!(
+        fields(&rows[0]),
+        [(
+            BomDifferenceField::Name,
+            Some("支架 (左)"),
+            Some("支架 (右)")
+        )]
+    );
+}
+
+#[test]
+fn a_conflicting_component_name_can_be_confirmed_by_an_engineer() {
+    let bom = [drawn(2, "D1234-A", "支架", 1)];
+    let parts = [occurrence("9", "端盖_V100", "D1234-A:1")];
+    let mut report = match_bom(&bom, &parts, &[]).0;
+    let rows = judge_bom(&bom, &report, &[], &[]);
+    assert_eq!(rows[0].state, BomMatchState::NeedsReview);
+    assert_eq!(
+        fields(&rows[0]),
+        [(BomDifferenceField::Name, Some("支架"), Some("端盖"))]
+    );
+
+    let reviews = [review(
+        2,
+        vec![decision(BomReviewVerdict::Confirmed, &["9"])],
+    )];
+    apply_reviews(&mut report, &reviews);
+    let rows = judge_bom(&bom, &report, &[], &reviews);
+    assert_eq!(rows[0].state, BomMatchState::Confirmed);
+    assert!(rows[0].differences.is_empty());
+}
+
+#[test]
+fn an_exact_component_does_not_hide_a_conflicting_placement_revision() {
+    let bom = [drawn(2, "D1234-A", "支架", 1)];
+    let parts = [occurrence("9", "D1234-A", "d12.34-B_V100:1")];
+    let mut report = match_bom(&bom, &parts, &[]).0;
+    let rows = judge_bom(&bom, &report, &[], &[]);
+    assert_eq!(rows[0].state, BomMatchState::NeedsReview);
+    assert_eq!(
+        fields(&rows[0]),
+        [(BomDifferenceField::Revision, Some("A"), Some("B"))]
+    );
+
+    report.lines[0].candidates[0].component.clear();
+    let old = judge_bom(&bom, &report, &[], &[]);
+    assert_eq!(old[0].state, BomMatchState::NeedsReview);
+    assert_eq!(old[0].differences, rows[0].differences);
+}
+
+#[test]
+fn a_counted_match_hides_weak_clues_but_not_a_conflicting_exact_drawing() {
+    let bom = [drawn(2, "D1234-A", "支架", 1)];
+    let mut parts = [
+        occurrence("1", "D1234-A", "支架:1"),
+        occurrence("2", "支架", "放置:2"),
+    ];
+    let rows = judge(&bom, &parts);
+    assert_eq!(rows[0].state, BomMatchState::Matched);
+    assert_eq!(rows[0].count, 1);
+
+    parts[1] = occurrence("2", "D1234-A", "端盖:2");
+    let rows = judge(&bom, &parts);
+    assert_eq!(rows[0].state, BomMatchState::NeedsReview);
+    assert_eq!(rows[0].count, 2);
+    assert!(fields(&rows[0]).contains(&(BomDifferenceField::Name, Some("支架"), Some("端盖"))));
+}
+
+#[test]
+fn ambiguous_labels_are_not_independent_part_names_or_revisions() {
+    for (name, component, placement) in [
+        ("支架", "零件", "放置:1"),
+        ("支架", "实体", "组件:1"),
+        ("零件", "端盖", "端盖:1"),
+        ("支架", "PART2", "BRACKET:1"),
+        ("支架", "D1234", "D1234_NOTE:1"),
+        ("支架", "D1234-a_V200", "支_架:1"),
+    ] {
+        let bom = [drawn(2, "D1234-A", name, 1)];
+        let mut part = occurrence("9", component, placement);
+        part.path[0] = "端盖:1".into();
+        part.bodies = vec!["D1234-A".to_owned()];
+        let rows = judge(&bom, &[part]);
+        assert_eq!(rows[0].state, BomMatchState::Matched, "{component}");
+    }
+}
+
+#[test]
 fn names_and_spellings_are_only_reasons_to_look() {
     use BomDifferenceField as Field;
     let bom = [

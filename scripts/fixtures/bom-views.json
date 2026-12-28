@@ -1,0 +1,50 @@
+{
+  "views": [
+    {
+      "kind": "location",
+      "title": "两处安装位置",
+      "focus": [{"row": 2}]
+    },
+    {
+      "kind": "part",
+      "title": "第二件外形",
+      "focus": [{"row": 2, "occurrences": ["2/5"]}],
+      "direction": "isometric"
+    },
+    {
+      "kind": "assembly",
+      "title": "第一件就位",
+      "focus": [{"row": 2, "occurrences": ["2/4"]}],
+      "context": ["2/5"],
+      "direction": "isometric"
+    },
+    {
+      "kind": "pair",
+      "title": "两件相对位置",
+      "focus": [{"row": 2, "occurrences": ["2/4", "2/5"]}],
+      "direction": "front"
+    },
+    {
+      "kind": "exploded",
+      "title": "第二件沿 Z 轴分离",
+      "focus": [{"row": 2, "occurrences": ["2/5"]}],
+      "context": ["2/4"],
+      "direction": "isometric",
+      "explode": {"direction": [0, 0, 1], "distance": 30}
+    },
+    {
+      "kind": "prefab",
+      "title": "组合件原位全貌",
+      "focus": [{"row": 2}],
+      "direction": "isometric"
+    },
+    {
+      "kind": "foolproof",
+      "title": "第二件端面",
+      "focus": [{"row": 2, "occurrences": ["2/5"]}],
+      "direction": "right",
+      "framing": {"target": [75, 0, 10], "distance": 48},
+      "size": {"width": 800, "height": 800}
+    }
+  ]
+}

@@ -2207,6 +2207,7 @@ async fn with_matched_group() -> Result<Studio> {
             found["row"] = json!(row);
             let mut candidate = found["candidates"][0].clone();
             candidate["occurrenceId"] = json!(occurrence);
+            candidate["path"] = json!([format!("{drawing}:1")]);
             candidate["component"] = json!(drawing);
             candidate["bodyCount"] = json!(bodies);
             candidate["subtreeBodyCount"] = json!(2);
@@ -5105,7 +5106,33 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
 }
 
 #[tokio::test]
-async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Result {
+async fn export_checks_the_archived_workbook_even_without_a_bom_role() -> Result {
+    let studio = bom_view_studio()?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    assert!(store.ingest_record(PROJECT)?.bom_source.is_none());
+    let export = |out: &Path| -> Result<Value> {
+        let plan = serde_json::from_value(json!({"views": [{
+            "kind": "location", "title": "第二处支架", "focus": [{"row": 10, "occurrences": ["5"]}]
+        }]}))?;
+        sop_server::export_bom_views(&store, &studio.exe, PROJECT, plan, out, &|_| {})
+    };
+    let first = studio.dir.path().join("first");
+    let manifest = export(&first)?;
+    let view = &manifest["views"][0];
+    assert_eq!(view["instances"][0]["occurrence"], "5");
+    assert_eq!(view["composition"]["focusCount"], 1);
+    let png = first.join(view["file"].as_str().ok_or("missing file")?);
+    assert_eq!(sha256_hex(&fs::read(&png)?), view["sha256"]);
+
+    fs::write(store.project_file(PROJECT, "sources/bom.xlsx")?, b"changed")?;
+    let second = studio.dir.path().join("second");
+    assert!(export(&second).is_err());
+    assert!(!second.exists());
+    assert_eq!(sha256_hex(&fs::read(png)?), view["sha256"]);
+    Ok(())
+}
+
+fn bom_view_studio() -> Result<Studio> {
     let studio = Studio::new(None)?;
     let part = |id: u64, name: &str, body: &str, placed: &[u64]| {
         let placed: Vec<_> = placed
@@ -5188,6 +5215,12 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
     });
     fs::write(&ingest_path, serde_json::to_vec(&archive)?)?;
 
+    Ok(studio)
+}
+
+#[tokio::test]
+async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Result {
+    let studio = bom_view_studio()?;
     let mixed = studio
         .tool("cad_bom_views", json!({"bomRows": [11, 10, 12]}), true)
         .await?;
