@@ -176,9 +176,18 @@ fn key(raw: &str) -> String {
         .collect()
 }
 
-/// 只差大小写、全半角、空白或分隔符的料号是同一个。
+/// 只差大小写、全半角、空白、分隔符或看不见的字符的料号是同一个。
 pub fn same_part_no(a: &str, b: &str) -> bool {
-    let key = |raw: &str| key(&raw.chars().map(narrow).collect::<String>());
+    let unseen = |c: &char| {
+        matches!(
+            c,
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
+        )
+    };
+    let key = |raw: &str| {
+        let shown = raw.chars().filter(|c| !unseen(c));
+        key(&shown.map(narrow).collect::<String>())
+    };
     key(a) == key(b)
 }
 

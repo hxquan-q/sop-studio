@@ -2405,7 +2405,7 @@ async fn unsettled_context_is_drawn_and_reported() -> Result {
     let found = notes(&["3/6"], &[]).await?;
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
-        found[0].starts_with("参照件 3/6 是 BOM 第 3 行的待复核候选"),
+        found[0].starts_with("参照件 3/6 对应 BOM 第 3 行的待复核候选"),
         "{found:?}"
     );
     assert!(notes(&[], &[]).await?.is_empty());
@@ -2415,12 +2415,37 @@ async fn unsettled_context_is_drawn_and_reported() -> Result {
     Ok(())
 }
 
+/// 参照件自己对上了、藏完只剩里面的候选时，要报候选那一行，不是参照件那一行。
+#[tokio::test]
+async fn a_context_opened_to_its_candidate_reports_the_waiting_row() -> Result {
+    let studio = with_matched_group().await?;
+    fs::write(studio.dir.path().join("rpc.split"), b"")?;
+    let mut args = order(TARGET, &["4"]);
+    args["order"]["context"] = json!(["2"]);
+    args["order"]["hidden"] = json!(["2/7"]);
+    let queued = studio.tool("render", args, true).await?;
+    let job = studio.finish(&queued["jobId"], 60).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    let findings = job["state"]["findings"].to_string();
+    assert!(
+        findings.contains("参照件 2 对应 BOM 第 2 行的待复核候选"),
+        "{findings}"
+    );
+    Ok(())
+}
+
 /// 物料不能改成另一行的料号，拿本行的零件冒充；其他编辑照常。
 #[tokio::test]
 async fn a_material_cannot_take_the_part_number_of_another_bom_row() -> Result {
     let studio = with_matched_group().await?;
     studio.allocate(&[4]).await?;
-    for part_no in ["PART-1", " part-1 ", "PART—1", "ＰＡＲＴ－１"] {
+    for part_no in [
+        "PART-1",
+        " part-1 ",
+        "PART—1",
+        "ＰＡＲＴ－１",
+        "PART\u{200b}-1",
+    ] {
         let refused = studio
             .write_materials(
                 &[
@@ -5231,7 +5256,10 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
     assert_eq!(plain["views"].as_array().map(Vec::len), Some(2), "{plain}");
     assert_eq!(plain["views"][1]["reuse"]["context"], json!(["1"]));
     assert!(
-        warned(&plain["views"][1], "承接件未显示：没查出这一件贴着哪个零件"),
+        warned(
+            &plain["views"][1],
+            "承接件可能未显示：没查出这一件贴着图外的哪个零件"
+        ),
         "{plain}"
     );
 

@@ -43,15 +43,16 @@ const SUPPORT_KEEPS: f64 = 0.9;
 /// 参照件是整台大装配时一张截图要两三秒，客户端只等 30 秒：过了这个时间就用已经试过的方向，
 /// 也不再找承接件。
 const EXTRAS_BY: Duration = Duration::from_secs(12);
-/// 过了这个时间不再出新的局部图。
-const DETAILS_BY: Duration = Duration::from_secs(18);
+/// 按上一张的用时估计，这个时间前画不完的局部图不再出。
+const DETAILS_BY: Duration = Duration::from_secs(20);
 /// 间距不超过它（毫米）算贴着。
 const TOUCH_MM: f64 = 0.05;
 /// 找承接件时每个方向打这么多行、这么多列射线。
 const PROBE_GRID: usize = 5;
 /// 全部局部图找承接件合用的时间，用完就不再找。
 const SUPPORT_BUDGET: Duration = Duration::from_secs(3);
-const SUPPORT_UNKNOWN: &str = "承接件未显示：没查出这一件贴着哪个零件";
+const SUPPORT_UNKNOWN: &str = "承接件可能未显示：没查出这一件贴着图外的哪个零件";
+const SUPPORT_SKIPPED: &str = "承接件可能未显示：时间不够，没有查这一件贴着哪个零件";
 const SUPPORT_COVERS: &str = "承接件未显示：画上会挡住这一件";
 /// 从敞开一侧斜看的两个俯仰角：先看得出立体，深腔里的件要更陡。
 const PITCHES: [f64; 2] = [60.0, 78.0];
@@ -400,21 +401,41 @@ impl Renderer {
             .take(request.max_details)
             .collect();
 
+        // 机位比承接件要紧，先给各行选好；定位图里看不见的先选。
+        let hidden_first = |&(_, target): &(usize, usize)| {
+            look.coverage(target)
+                .is_some_and(overlay::Coverage::visible)
+        };
+        let mut order = detailed.clone();
+        order.sort_by_key(hidden_first);
+        let mut eyes = BTreeMap::new();
+        for (row, target) in order {
+            let eye = self.choose_detail(&mut scene, target, eye, started, changes)?;
+            eyes.insert(row, eye);
+        }
+
         let mut details = Vec::new();
         let mut budget = SUPPORT_BUDGET;
+        let mut last = Duration::ZERO;
         for (row, target) in detailed {
-            if started.elapsed() > DETAILS_BY {
+            let begun = started.elapsed();
+            if begun + last > DETAILS_BY {
                 break;
             }
-            let eye = self.choose_detail(&mut scene, target, eye, started, changes)?;
+            let eye = eyes[&row];
             let mut look = self.look(&mut scene, eye, &all, changes)?;
             let near = around(row, scene.targets[target].index)?;
             if started.elapsed() > EXTRAS_BY {
                 budget = Duration::ZERO;
             }
+            let unknown = if budget.is_zero() {
+                SUPPORT_SKIPPED
+            } else {
+                SUPPORT_UNKNOWN
+            };
             let mut drawn = self.supports(&scene.targets[target], &near, &mut budget, changes)?;
-            let mut note = (drawn.is_empty() && (near.partial || !near.around.is_empty()))
-                .then_some(SUPPORT_UNKNOWN);
+            let mut note =
+                (drawn.is_empty() && (near.partial || !near.around.is_empty())).then_some(unknown);
             if !drawn.is_empty() {
                 let own = scene.backdrop.len();
                 let mut hosts = BTreeMap::new();
@@ -444,6 +465,7 @@ impl Renderer {
             let mut kept = look.survey.parts.iter().map(overlay::Coverage::counts);
             detail.parts.retain(|_| kept.next().unwrap_or(false));
             details.push((row, detail));
+            last = started.elapsed() - begun;
         }
 
         let mut image = overlay::compose(&look.shots, &look.empty, &look.stamps, &look.survey);

@@ -585,7 +585,7 @@ pub(crate) fn waiting_context(
         };
         let mut claimants: Vec<u32> = rows
             .iter()
-            .filter(|row| row.occurrences().any(|id| id == path))
+            .filter(|row| !row.state.is_settled() && row.occurrences().any(|id| id == path))
             .map(|row| row.bom_row)
             .collect();
         // 归属来自上级或里面的候选。
@@ -605,7 +605,7 @@ pub(crate) fn waiting_context(
                 id: view_id.to_owned(),
             },
             message: format!(
-                "参照件 {} 是 BOM 第 {} 行的待复核候选，只能用来定位，不能当作已对上的零件；请工程师在「项目设置 → 资料」复核",
+                "参照件 {} 对应 BOM 第 {} 行的待复核候选，只能用来定位，不能当作已对上的零件；请工程师在「项目设置 → 资料」复核",
                 paths.join("、"),
                 claimants
                     .iter()
