@@ -7,10 +7,12 @@ use sop_model::{
     BomCandidateGroup, BomDifferenceField, BomLineReview, BomMatchState, BomReviewReport,
     BomReviewVerdict, Quantity,
 };
-use sop_render::{LABEL_GROUP_COLORS, MarkRequest, Marked, MarkedFigure, MarkedRow};
+use sop_render::{LABEL_GROUP_COLORS, MarkRequest, Marked, MarkedFigure, MarkedRow, SceneBodies};
 
 use super::*;
-use crate::mcp::cad_group::{read_component_occurrences, rollup_nested_targets, union};
+use crate::mcp::cad_group::{
+    extract_clearance_pairs, read_component_occurrences, rollup_nested_targets, union,
+};
 
 /// 每行一种颜色。
 const MAX_ROWS: usize = LABEL_GROUP_COLORS.len();
@@ -20,6 +22,10 @@ const MAX_TARGETS: usize = 512;
 /// `cad_preview` 一张图最多收这么多个焦点和参照，超过就不给 `reuse`。
 const MAX_REUSED: usize = 128;
 const MAX_DETAILS: usize = 4;
+/// 间距不超过它（毫米）算贴着。
+const TOUCH_MM: f64 = 0.05;
+/// 一件最多和这么多个邻件精确比较。
+const MAX_TOUCHING: usize = 8;
 /// 对不上的行最多列这么多个还没归属的组件定义。
 const MAX_UNASSIGNED: usize = 20;
 const CANDIDATE_TITLE: &str = "候选，待复核";
@@ -43,6 +49,7 @@ pub(in crate::mcp) struct Prepared {
     report: BomReviewReport,
     occurrences: Vec<Occurrence>,
     placed: Placed,
+    scene: SceneBodies,
 }
 
 pub(in crate::mcp) fn schema() -> Value {
@@ -317,6 +324,46 @@ fn placed_bodies(
     Ok(placed)
 }
 
+fn volume(bounds: &CadCandidateBounds) -> f64 {
+    (0..3).map(|i| bounds.max[i] - bounds.min[i]).product()
+}
+
+/// 贴着 `target`、又比它大的零件。`drawn` 是图上已有的：机身和它精确比较一次要十几秒，不再查。
+fn touching(
+    renderer: &mut Renderer,
+    scene: &SceneBodies,
+    target: &str,
+    drawn: &[&str],
+) -> Result<Vec<String>, RenderError> {
+    let own = renderer.occurrence_bounds(target)?;
+    let around =
+        renderer.bodies_within(own.min.map(|v| v - TOUCH_MM), own.max.map(|v| v + TOUCH_MM))?;
+    let mut near = Vec::new();
+    for (body, (min, max)) in around {
+        let path = scene.occurrence(&body)?;
+        let size = volume(&CadCandidateBounds { min, max });
+        if size > volume(&own) && !drawn.iter().any(|root| within(path, root)) {
+            near.push((size, path.to_owned(), body));
+        }
+    }
+    if near.is_empty() {
+        return Ok(Vec::new());
+    }
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    near.truncate(MAX_TOUCHING);
+    let against: Vec<&String> = near.iter().map(|(_, _, body)| body).collect();
+    let report = renderer.inspect_clearance(json!({
+        "bodies": scene.bodies(target)?, "against": against, "clearance": TOUCH_MM,
+    }))?;
+    let pairs = extract_clearance_pairs(&report);
+    let touched: BTreeSet<String> = near
+        .into_iter()
+        .filter(|(_, _, body)| pairs.iter().any(|pair| &pair.a == body || &pair.b == body))
+        .map(|(_, path, _)| path)
+        .collect();
+    Ok(touched.into_iter().collect())
+}
+
 fn largest_part(placed: &[(String, CadCandidateBounds)]) -> Option<String> {
     let mut parts = BTreeMap::<&str, CadCandidateBounds>::new();
     for (path, bounds) in placed {
@@ -325,7 +372,6 @@ fn largest_part(placed: &[(String, CadCandidateBounds)]) -> Option<String> {
             .and_modify(|all| *all = union(*all, *bounds))
             .or_insert(*bounds);
     }
-    let volume = |b: &CadCandidateBounds| (0..3).map(|i| b.max[i] - b.min[i]).product::<f64>();
     parts
         .into_iter()
         .max_by(|(_, a), (_, b)| volume(a).total_cmp(&volume(b)))
@@ -577,10 +623,12 @@ pub(in crate::mcp) fn prepare(
 ) -> Result<Prepared, RenderError> {
     let occurrences = read_component_occurrences(renderer)?;
     let placed = placed_bodies(renderer, &occurrences)?;
+    let scene = renderer.scene_bodies()?;
     Ok(Prepared {
         report,
         occurrences,
         placed,
+        scene,
     })
 }
 
@@ -596,6 +644,7 @@ pub(in crate::mcp) fn run(
         report,
         occurrences,
         placed,
+        scene,
     } = prepared;
     let (rows, mut layers) = select(&args.selection, report)?;
     let targets: Vec<&str> = layers
@@ -641,7 +690,18 @@ pub(in crate::mcp) fn run(
         backdrop,
         max_details: MAX_DETAILS,
     };
-    let Marked { location, details } = renderer.mark_rows(&request)?;
+    let drawn: Vec<&str> = request
+        .rows
+        .iter()
+        .flat_map(|row| &row.occurrences)
+        .chain(&request.backdrop)
+        .map(String::as_str)
+        .collect();
+    let Marked { location, details } =
+        renderer.mark_rows(&request, &mut |renderer, row, index| {
+            let target = &request.rows[row].occurrences[index];
+            touching(renderer, scene, target, &drawn)
+        })?;
     let backdrop = request.backdrop;
     for part in &location.parts {
         layers[part.row].shown[part.index].visible = part.visible;
@@ -662,7 +722,8 @@ pub(in crate::mcp) fn run(
             .into_iter()
             .map(|(_, figure)| (Role::Detail, figure)),
     ) {
-        let (meta, artifact, png) = publish(role, figure, &layers, &backdrop, source)?;
+        let context = [backdrop.as_slice(), &figure.supports].concat();
+        let (meta, artifact, png) = publish(role, figure, &layers, &context, source)?;
         views.push(meta);
         artifacts.push((artifact, png));
     }

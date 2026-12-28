@@ -13,8 +13,15 @@ const GHOST: f32 = 0.55;
 /// 白模提亮：先按灰度的幂次抬高暗部，再把离白的距离按幂次压缩。面接近白，轮廓线仍明显更深。
 const LIFT: f32 = 0.42;
 const WHITEN: f32 = 1.25;
-/// 引擎画出的强调色顶面只有原色的六成亮，乘回来。
-const TINT_GAIN: f32 = 1.55;
+/// 承接件的识别色：和背景、和各行的颜色都分得清。
+pub(crate) const HOST_TAG: &str = "#A3E635";
+const HOST_PEAK: f32 = 230.0;
+/// 正对光的承接件按这个灰度提亮。
+const HOST_GRAY: f32 = 190.0;
+/// 从敞开一侧看时识别色只有七成亮，乘回来。
+const TINT_GAIN: f32 = 1.3;
+/// 占画面超过它的目标当底面看：别的圈、引线和行号可以画在它上面。
+const FLOOR_SHARE: f64 = 0.1;
 const RING_STROKE: f64 = 4.0;
 /// 圈外白边的宽度，深色轮廓线上也分得清圈。
 const RING_RIM: f64 = 2.0;
@@ -85,6 +92,11 @@ pub(crate) struct Coverage {
 impl Coverage {
     pub fn visible(&self) -> bool {
         self.solid >= MIN_SEEN
+    }
+
+    /// 图里真有这一件：看得见，或确实被挡住，而不是在画面边上只露出一线。
+    pub fn counts(&self) -> bool {
+        self.visible() || (self.full >= 4 * MIN_SEEN && self.seen * 2 < self.full)
     }
 
     pub fn share(&self) -> f64 {
@@ -207,14 +219,13 @@ fn mix(under: [u8; 3], over: [u8; 3], opacity: f32) -> [u8; 3] {
     })
 }
 
-/// 白模：按灰度提亮，只留一点原色。
+/// 白模：只取识别色的明暗，提亮成灰白。
 fn whiten(pixel: [u8; 3], lifted: &[f32; 256]) -> [u8; 3] {
-    let gray = pixel.iter().map(|&v| f32::from(v)).sum::<f32>() / 3.0;
-    let light = lifted[gray.round() as usize];
-    pixel.map(|v| (light + (f32::from(v) - gray) * 0.25).clamp(0.0, 255.0) as u8)
+    let light = f32::from(pixel.into_iter().max().unwrap_or(0)) / HOST_PEAK * HOST_GRAY;
+    [lifted[light.min(255.0) as usize] as u8; 3]
 }
 
-/// 目标：颜色取这一行的，明暗取截图的。STEP 自带的面颜色换不掉时，颜色也不会错。
+/// 目标：颜色取这一行的，明暗取截图的。
 fn tint(pixel: [u8; 3], color: [u8; 3]) -> [u8; 3] {
     let peak = |c: [u8; 3]| f32::from(c.into_iter().max().unwrap_or(0));
     let light = peak(pixel) / peak(color).max(1.0) * TINT_GAIN;
@@ -257,6 +268,8 @@ pub(crate) fn compose(shots: &Shots, empty: &Image, stamps: &[Stamp], survey: &S
 /// 圈住一件，旁边标行号。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Marker {
+    /// 在 `Survey::parts` 里的序号。
+    pub part: usize,
     pub area: Area,
     pub number: u32,
     pub color: [u8; 3],
@@ -317,18 +330,19 @@ fn blend(image: &mut Image, x: usize, y: usize, color: [u8; 3], opacity: f64) {
     image.pixels[at * 4..at * 4 + 3].copy_from_slice(&mixed);
 }
 
-/// 沿 `distance` 给出的线描边，白边在外；不盖目标的像素。
+/// 沿 `distance` 给出的线描边，白边在外；不盖 `spared` 的目标。
 fn stroke(
     image: &mut Image,
     survey: &Survey,
     area: Area,
     color: [u8; 3],
+    spared: impl Fn(usize) -> bool,
     distance: impl Fn(f64, f64) -> f64,
 ) {
     let width = image.width as usize;
     for y in area.top..area.bottom {
         for x in area.left..area.right {
-            if survey.owner[y * width + x].is_some() {
+            if survey.owner[y * width + x].is_some_and(|owner| spared(usize::from(owner))) {
                 continue;
             }
             let off = distance(x as f64 + 0.5, y as f64 + 0.5) - RING_STROKE / 2.0;
@@ -348,21 +362,21 @@ fn label_size(number: u32) -> [usize; 2] {
     ]
 }
 
-/// 目标像素的二维前缀和，查一个范围里有没有目标。
+/// 目标像素的二维前缀和，查一个范围里有没有要避开的目标。
 struct Occupied {
     width: usize,
     sums: Vec<u32>,
 }
 
 impl Occupied {
-    fn new(survey: &Survey, width: usize) -> Self {
+    fn new(survey: &Survey, width: usize, small: &[bool]) -> Self {
         let mut sums = vec![0; width + 1];
         for row in survey.owner.chunks_exact(width) {
             let above = sums.len() - (width + 1);
             let mut line = 0;
             sums.push(0);
             for (x, owner) in row.iter().enumerate() {
-                line += u32::from(owner.is_some());
+                line += u32::from(owner.is_some_and(|owner| small[usize::from(owner)]));
                 sums.push(sums[above + x + 1] + line);
             }
         }
@@ -416,7 +430,14 @@ fn place_label(
 }
 
 /// 标签被挤到远处时，从圈边引一条线过去。
-fn connect(image: &mut Image, survey: &Survey, ring: &Ring, label: &Area, color: [u8; 3]) {
+fn connect(
+    image: &mut Image,
+    survey: &Survey,
+    ring: &Ring,
+    label: &Area,
+    color: [u8; 3],
+    small: &[bool],
+) {
     let [cx, cy] = ring.center;
     let near = |v: f64, from: usize, to: usize| v.clamp(from as f64, to as f64);
     let end = [
@@ -446,7 +467,8 @@ fn connect(image: &mut Image, survey: &Survey, ring: &Ring, label: &Area, color:
         right,
         bottom,
     };
-    stroke(image, survey, area, color, |x, y| {
+    let spared = |owner: usize| small[owner];
+    stroke(image, survey, area, color, spared, |x, y| {
         let [u, v] = [x - start[0], y - start[1]];
         let t = ((u * line[0] + v * line[1]) / (length * length)).clamp(0.0, 1.0);
         (u - t * line[0]).hypot(v - t * line[1])
@@ -486,6 +508,12 @@ fn draw_label(image: &mut Image, area: Area, number: u32, color: [u8; 3]) {
 /// 在合成好的图上画圈和行号，返回各标签的位置。
 pub(crate) fn mark(image: &mut Image, survey: &Survey, markers: &[Marker]) -> Vec<Area> {
     let size = [image.width as usize, image.height as usize];
+    let floor = (size[0] * size[1]) as f64 * FLOOR_SHARE;
+    let small: Vec<bool> = survey
+        .parts
+        .iter()
+        .map(|part| (part.full as f64) < floor)
+        .collect();
     let rings: Vec<Ring> = markers.iter().map(|m| Ring::around(&m.area)).collect();
     let outer: Vec<Ring> = markers
         .iter()
@@ -497,42 +525,48 @@ pub(crate) fn mark(image: &mut Image, survey: &Survey, markers: &[Marker]) -> Ve
             .into_iter()
             .flatten()
         {
-            stroke(image, survey, ring.bounds(size), marker.color, |x, y| {
-                ring.distance(x, y)
-            });
+            let spared = |owner: usize| owner == marker.part || small[owner];
+            stroke(
+                image,
+                survey,
+                ring.bounds(size),
+                marker.color,
+                spared,
+                |x, y| ring.distance(x, y),
+            );
         }
     }
-    let occupied = Occupied::new(survey, size[0]);
+    let occupied = Occupied::new(survey, size[0], &small);
     let taken: Vec<Area> = outer.iter().map(|ring| ring.bounds(size)).collect();
     let mut labels = Vec::new();
     for (marker, ring) in markers.iter().zip(&outer) {
-        let Some(area) = place_label(
-            size,
-            label_size(marker.number),
-            ring,
-            &occupied,
-            &labels,
-            &taken,
-        ) else {
-            continue;
-        };
-        connect(image, survey, ring, &area, marker.color);
-        draw_label(image, area, marker.number, marker.color);
-        labels.push(area);
+        let label = label_size(marker.number);
+        if let Some(area) = place_label(size, label, ring, &occupied, &labels, &taken) {
+            connect(image, survey, ring, &area, marker.color, &small);
+            labels.push(area);
+        } else {
+            // 圈外放不下：这一件几乎占满画面，标在它上面。
+            labels.push(corner([14, 14 + labels.len() * (label[1] + 8)], label));
+        }
+    }
+    for (marker, area) in markers.iter().zip(&labels) {
+        draw_label(image, *area, marker.number, marker.color);
     }
     labels
 }
 
+fn corner([left, top]: [usize; 2], [w, h]: [usize; 2]) -> Area {
+    Area {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
 /// 局部图左上角的行号。
 pub(crate) fn mark_corner(image: &mut Image, number: u32, color: [u8; 3]) {
-    let [w, h] = label_size(number);
-    let area = Area {
-        left: 14,
-        top: 14,
-        right: 14 + w,
-        bottom: 14 + h,
-    };
-    draw_label(image, area, number, color);
+    draw_label(image, corner([14, 14], label_size(number)), number, color);
 }
 
 pub(crate) fn finish(image: &Image) -> Result<Vec<u8>, RenderError> {
@@ -673,7 +707,9 @@ mod tests {
         let before = at(&image, 10, 10);
         let markers: Vec<Marker> = boxes
             .iter()
-            .map(|&(area, color)| Marker {
+            .enumerate()
+            .map(|(part, &(area, color))| Marker {
+                part,
                 area,
                 number: 102,
                 color,
@@ -688,6 +724,56 @@ mod tests {
             assert!(labels[..index].iter().all(|other| !other.overlaps(label)));
         }
         assert_eq!(at(&image, 10, 10), before, "圈不盖目标");
+    }
+
+    #[test]
+    fn a_floor_sized_target_carries_the_rings_and_its_own_label() {
+        let (width, height) = (400, 300);
+        let floor = area(8, 6, 392, 294);
+        let part = area(200, 150, 220, 170);
+        let boxes = [(floor, BLUE), (part, RED)];
+        let shots = Shots {
+            scene: canvas(width, height, &boxes),
+            targets: canvas(width, height, &boxes),
+            solos: boxes
+                .iter()
+                .map(|own| canvas(width, height, &[*own]))
+                .collect(),
+        };
+        let empty = canvas(width, height, &[]);
+        let stamps = [(0, floor, BLUE), (1, part, RED)].map(|(solo, area, color)| Stamp {
+            area,
+            solo,
+            color,
+        });
+        let survey = survey(&shots, &empty, &stamps);
+        let mut image = compose(&shots, &empty, &stamps, &survey);
+        let markers = [(0, 102), (1, 7)].map(|(part, number)| Marker {
+            part,
+            area: stamps[part].area,
+            number,
+            color: stamps[part].color,
+            double: false,
+        });
+        let labels = mark(&mut image, &survey, &markers);
+        assert_eq!(labels.len(), 2);
+        assert!(labels[0].overlaps(&floor), "占满画面的件把行号标在自己上面");
+        let [r, _, b] = at(&image, 210, 142);
+        assert!(r > 200 && b < 80, "小件的圈画在底面大件上: {r} {b}");
+    }
+
+    #[test]
+    fn a_sliver_at_the_edge_is_neither_visible_nor_covered() {
+        let part = |full, seen, solid| Coverage {
+            full,
+            seen,
+            solid,
+            area: area(0, 0, 1, 1),
+        };
+        assert!(!part(0, 0, 0).counts());
+        assert!(!part(100, 100, 0).counts());
+        assert!(part(100, 0, 0).counts());
+        assert!(part(100, 100, 80).counts());
     }
 
     #[test]

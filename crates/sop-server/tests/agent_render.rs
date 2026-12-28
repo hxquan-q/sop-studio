@@ -108,7 +108,10 @@ fn scene_screenshot(args: &Value, scene: &Value, shown: &[Value]) -> Result<Vec<
         boxes.push((span, part["occurrence"].as_u64().ok_or("occurrence")?));
     }
     boxes.sort_by(|a, b| b.0[2][0].total_cmp(&a.0[2][0]));
-    let mut pixels = vec![230; width * height * 3];
+    // 背景和真实引擎一样是竖直渐变。
+    let mut pixels: Vec<u8> = (0..height)
+        .flat_map(|row| std::iter::repeat_n(240 - (row * 36 / height) as u8, width * 3))
+        .collect();
     for ([across, up, _], id) in boxes {
         let edge = |v: f64, end: usize| v.clamp(0.0, end as f64) as usize;
         let x = |v: f64| edge(width as f64 / 2.0 + v * density, width);
@@ -496,6 +499,33 @@ fn solidcraft_stdio_peer() -> Result {
                         let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
                         scene["components"].clone()
                     }
+                    Some("inspect.measure")
+                        if trace_path.with_extension("scene").is_file()
+                            && (params["names_only"] == true || params["within"].is_object()) =>
+                    {
+                        let scene_file = trace_path.with_extension("scene");
+                        let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
+                        let mut bodies = Vec::new();
+                        for part in scene["properties"].as_object().ok_or("scene")?.values() {
+                            let body = &part["bodies"][0];
+                            let name = body["name"].as_str().ok_or("body")?;
+                            let inside = (0..3).all(|i| {
+                                let at = |v: &Value, end: &str| v[end][i].as_f64();
+                                let within = &params["within"];
+                                within.is_null()
+                                    || (at(&body["bbox"], "min") <= at(within, "max")
+                                        && at(within, "min") <= at(&body["bbox"], "max"))
+                            });
+                            if inside {
+                                bodies.push(json!({
+                                    "name": name, "definition": name.split(" (").next(),
+                                    "closed": true, "bbox": body["bbox"],
+                                }));
+                            }
+                        }
+                        json!({"body_count": bodies.len(), "bodies": bodies})
+                    }
+                    Some("component.set_color" | "inspect.colored_components") => json!({}),
                     Some("occurrence.properties")
                         if trace_path.with_extension("parts").exists()
                             && (params["path"] == json!([2]) || params["path"] == json!([3])) =>
@@ -4681,7 +4711,13 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
 #[tokio::test]
 async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Result {
     let studio = Studio::new(None)?;
-    let part = |id: u64, name: &str, body: &str| json!({"id": id, "name": name, "parent": 1, "bodies": [body], "children": []});
+    let part = |id: u64, name: &str, body: &str, placed: &[u64]| {
+        let placed: Vec<_> = placed
+            .iter()
+            .map(|id| json!({"id": id, "parent": 1}))
+            .collect();
+        json!({"id": id, "name": name, "parent": 1, "bodies": [body], "children": [], "occurrences": placed})
+    };
     let placed = |id: u64, component: u64, body: &str, x: f64, size: f64, height: f64| {
         json!({
             "name": format!("part:{id}"), "coordinate_frame": "world", "occurrence": id, "path": [id], "body_count": 1,
@@ -4689,19 +4725,20 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
                 "bbox": {"min": [x, 0.0, 0.0], "max": [x + size, size, height]}}]
         })
     };
+    let identity = json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]);
     let scene = json!({
         "components": {"components": [
             {"id": 1, "name": "Root", "parent": null, "bodies": [], "children": [
-                {"id": 1, "component": 10, "name": "Chassis:1"},
-                {"id": 2, "component": 20, "name": "Bracket:1"},
-                {"id": 4, "component": 40, "name": "Screw:1"},
-                {"id": 5, "component": 20, "name": "Bracket:2"},
-                {"id": 7, "component": 50, "name": "Unknown:1"}
+                {"id": 1, "component": 10, "name": "Chassis:1", "transform": identity},
+                {"id": 2, "component": 20, "name": "Bracket:1", "transform": identity},
+                {"id": 4, "component": 40, "name": "Screw:1", "transform": identity},
+                {"id": 5, "component": 20, "name": "Bracket:2", "transform": identity},
+                {"id": 7, "component": 50, "name": "Unknown:1", "transform": identity}
             ]},
-            part(10, "CHASSIS", "ChassisBody"),
-            part(20, "BR2000", "BracketBody"),
-            part(40, "SC4000-B", "ScrewBody"),
-            part(50, "PART_99", "UnknownBody")
+            part(10, "CHASSIS", "ChassisBody", &[1]),
+            part(20, "BR2000", "BracketBody", &[2, 5]),
+            part(40, "SC4000-B", "ScrewBody", &[4]),
+            part(50, "PART_99", "UnknownBody", &[7])
         ]},
         "properties": {
             "1": placed(1, 10, "ChassisBody", 0.0, 400.0, 1.0),

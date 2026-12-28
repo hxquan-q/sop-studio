@@ -1,16 +1,17 @@
 //! 在整机里标出几组零件：选看得见最多的方向，按像素数每件看不看得见，合成定位图和局部放大。
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::rc::Rc;
 
-use super::{
-    Changes, LABEL_GROUP_COLORS, Part, Renderer, half_extent, parse_path, plan_appearance,
-};
+use serde_json::json;
+
+use super::{Changes, LABEL_GROUP_COLORS, Part, Renderer, half_extent, parse_path};
+use crate::RenderError;
 use crate::camera::{Bounds, Orbit};
 use crate::overlay::{self, Area, Marker, Shots, Stamp, Survey};
 use crate::sheet::{Image, decode};
-use crate::{FocusTarget, RenderError, RenderStyle, ViewPurpose};
 
 /// 试方向时的截图尺寸。
 const TRIAL_SIZE: [u32; 2] = [640, 480];
@@ -25,6 +26,17 @@ const DETAIL_SPAN: f64 = 1.7;
 const DETAIL_MIN_MM: f64 = 26.0;
 /// 放大不到定位图的这个倍数，局部图看不出更多东西。
 const DETAIL_ZOOM: f64 = 1.5;
+/// 局部图另试的偏航转角和俯仰角：竖装的薄片、长杆从整机的机位看只剩一条边或一个端面。
+const DETAIL_TURNS: [f64; 8] = [0.0, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0];
+const DETAIL_PITCHES: [f64; 2] = [55.0, 35.0];
+/// 只实拍形状最舒展的这么多个方向。
+const DETAIL_TRIALS: usize = 6;
+/// 整机的机位已经看得到最大投影的这么多，就不另选。
+const DETAIL_BROAD: f64 = 0.6;
+/// 别的方向要多看见这么多倍才换。
+const DETAIL_BETTER: f64 = 1.2;
+/// 画上承接件后，目标还看得见原来的这么多才画。
+const SUPPORT_KEEPS: f64 = 0.9;
 /// 从敞开一侧斜看的两个俯仰角：先看得出立体，深腔里的件要更陡。
 const PITCHES: [f64; 2] = [60.0, 78.0];
 const SIDE_PITCH: f64 = 20.0;
@@ -76,6 +88,8 @@ pub struct MarkedFigure {
     pub parts: Vec<MarkedPart>,
     /// 目标的可见像素占画面的比例。
     pub focus_share: f64,
+    /// 除 `backdrop` 外还画了的承接件。
+    pub supports: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +98,10 @@ pub struct Marked {
     /// 局部放大和它对应 `rows` 的序号。
     pub details: Vec<(usize, MarkedFigure)>,
 }
+
+/// 由调用方查出贴着 `rows[row].occurrences[index]` 的其他零件。
+pub type Supports<'a> =
+    dyn FnMut(&mut Renderer, usize, usize) -> Result<Vec<String>, RenderError> + 'a;
 
 struct Target {
     row: usize,
@@ -96,6 +114,8 @@ struct Scene {
     targets: Vec<Target>,
     backdrop: Vec<Vec<u64>>,
     colors: Vec<[u8; 3]>,
+    /// 只有背景的截图，按尺寸和是否转向各留一张。背景是竖直渐变，转过的不能和没转的混用。
+    empties: HashMap<([u32; 2], bool), Rc<Image>>,
 }
 
 /// 相机加上成图时的转向；坐标都按转好的图算。
@@ -139,11 +159,18 @@ impl Eye {
 
 struct Look {
     shots: Shots,
-    empty: Image,
+    empty: Rc<Image>,
     stamps: Vec<Stamp>,
     /// 各 stamp 对应的目标序号。
     drawn: Vec<usize>,
     survey: Survey,
+}
+
+impl Look {
+    fn coverage(&self, target: usize) -> Option<&overlay::Coverage> {
+        let at = self.drawn.iter().position(|&i| i == target)?;
+        Some(&self.survey.parts[at])
+    }
 }
 
 /// 投影互不重叠的件归一批，一张截图就能分清每个像素是哪件的。试方向时同一行的件不分开，
@@ -207,23 +234,28 @@ fn parse_color(hex: &str) -> [u8; 3] {
 
 impl Renderer {
     /// 出一张整机定位图，再给前几行各出一张局部放大。显示状态在返回前恢复。
-    pub fn mark_rows(&mut self, request: &MarkRequest) -> Result<Marked, RenderError> {
+    pub fn mark_rows(
+        &mut self,
+        request: &MarkRequest,
+        supports: &mut Supports<'_>,
+    ) -> Result<Marked, RenderError> {
         if self.session.is_broken() {
             return Err(RenderError::Broken);
         }
         let mut changes = Changes::default();
-        let staged = self.stage_marks(request, &mut changes);
+        let staged = self.stage_marks(request, supports, &mut changes);
         self.settle(staged, &changes)
     }
 
     fn stage_marks(
         &mut self,
         request: &MarkRequest,
+        supports: &mut Supports<'_>,
         changes: &mut Changes,
     ) -> Result<Marked, RenderError> {
         let mut tops = BTreeMap::new();
-        let mut parts = Vec::new();
-        let mut labels = Vec::new();
+        let mut whole: Option<Bounds> = None;
+        let mut tags = BTreeMap::new();
         let mut targets = Vec::new();
         for (row, marked) in request.rows.iter().enumerate() {
             for (index, occurrence) in marked.occurrences.iter().enumerate() {
@@ -234,50 +266,43 @@ impl Renderer {
                     bounds: part.bounds,
                     path: part.path.clone(),
                 });
-                labels.push(FocusTarget {
-                    occurrence: occurrence.clone(),
-                    label: Some(format!("{}{}", LABEL_GROUP_COLORS[row].0, marked.number)),
-                });
-                parts.push(part);
+                whole = Some(whole.map_or(part.bounds, |all| all.union(part.bounds)));
+                for body in &part.definitions {
+                    tags.entry(body.id).or_insert(LABEL_GROUP_COLORS[row].1);
+                }
             }
         }
-        let backdrop = request
-            .backdrop
-            .iter()
-            .map(|occurrence| self.member(&mut tops, occurrence))
-            .collect::<Result<Vec<_>, _>>()?;
-        let whole = parts
-            .iter()
-            .chain(&backdrop)
-            .map(|part| part.bounds)
-            .reduce(Bounds::union)
-            .ok_or_else(|| RenderError::Invalid("没有要标出的实例".to_owned()))?;
-        let appearance = plan_appearance(
-            Some(RenderStyle::AccentModel),
-            ViewPurpose::LocalAssembly,
-            &parts,
-            &labels,
-            &backdrop,
-            &[],
-        );
-        self.dye(appearance, changes)?;
-        let scene = Scene {
+        let mut backdrop = Vec::new();
+        for occurrence in &request.backdrop {
+            let part = self.member(&mut tops, occurrence)?;
+            whole = Some(whole.map_or(part.bounds, |all| all.union(part.bounds)));
+            for body in &part.definitions {
+                tags.entry(body.id).or_insert(overlay::HOST_TAG);
+            }
+            backdrop.push(part.path);
+        }
+        let whole = whole.ok_or_else(|| RenderError::Invalid("没有要标出的实例".to_owned()))?;
+        self.tag(&tags, changes)?;
+        changes.identified = true;
+        self.identify(true)?;
+        let mut scene = Scene {
             targets,
-            backdrop: backdrop.into_iter().map(|part| part.path).collect(),
+            backdrop,
             colors: LABEL_GROUP_COLORS
                 .iter()
                 .map(|(_, color, _)| parse_color(color))
                 .collect(),
+            empties: HashMap::new(),
         };
 
-        let (yaw, pitch) = self.choose_view(&scene, whole, changes)?;
+        let (yaw, pitch) = self.choose_view(&mut scene, whole, changes)?;
         let size = location_size(whole, yaw, pitch);
         let aspect = f64::from(size[0]) / f64::from(size[1]);
         let eye = Eye {
             orbit: Orbit::framing(whole, yaw, pitch, aspect, FILL),
             size,
         };
-        let look = self.look(&scene, eye, None, changes)?;
+        let look = self.look(&mut scene, eye, changes)?;
 
         // 每行看得最全的一件，局部图放大它，件数多时也只圈它。
         let best: Vec<Option<usize>> = (0..request.rows.len())
@@ -294,12 +319,12 @@ impl Renderer {
                     })
             })
             .collect();
-        let detail_eyes: Vec<(usize, Eye)> = best
+        let detailed: Vec<(usize, usize)> = best
             .iter()
             .enumerate()
             .filter_map(|(row, best)| {
-                let bounds = scene.targets[look.drawn[(*best)?]].bounds;
-                Some((row, detail_eye(bounds, eye)?))
+                let target = look.drawn[(*best)?];
+                worth_detail(scene.targets[target].bounds, eye).then_some((row, target))
             })
             .take(request.max_details)
             .collect();
@@ -311,26 +336,67 @@ impl Renderer {
                 let marked = &request.rows[row];
                 let chosen = best[row] == Some(i);
                 (chosen || marked.occurrences.len() <= RINGED_PARTS).then(|| Marker {
+                    part: i,
                     area: look.survey.parts[i].area,
                     number: marked.number,
                     color: scene.colors[row],
-                    double: chosen && detail_eyes.iter().any(|(detailed, _)| *detailed == row),
+                    double: chosen && detailed.iter().any(|(own, _)| *own == row),
                 })
             })
             .collect();
         overlay::mark(&mut image, &look.survey, &markers);
-        let location = figure(&scene, eye, &look, &image)?;
+        let location = figure(&scene, eye, &look, &image, Vec::new())?;
 
         let mut details = Vec::new();
-        let mut empty = None;
-        for (row, eye) in detail_eyes {
-            let look = self.look(&scene, eye, empty.take(), changes)?;
+        for (row, target) in detailed {
+            let eye = self.choose_detail(&mut scene, target, eye, changes)?;
+            let mut look = self.look(&mut scene, eye, changes)?;
+            let mut drawn = supports(self, row, scene.targets[target].index)?;
+            if !drawn.is_empty() {
+                let own = scene.backdrop.len();
+                let mut hosts = BTreeMap::new();
+                for occurrence in &drawn {
+                    let part = self.member(&mut tops, occurrence)?;
+                    hosts.extend(part.definitions.iter().map(|b| (b.id, overlay::HOST_TAG)));
+                    scene.backdrop.push(part.path);
+                }
+                hosts.retain(|id, _| !tags.contains_key(id));
+                self.tag(&hosts, changes)?;
+                let held = self.look(&mut scene, eye, changes)?;
+                scene.backdrop.truncate(own);
+                let seen = |look: &Look| look.coverage(target).map_or(0, |part| part.seen) as f64;
+                if seen(&held) >= seen(&look) * SUPPORT_KEEPS {
+                    look = held;
+                } else {
+                    drawn.clear();
+                }
+            }
             let mut image = overlay::compose(&look.shots, &look.empty, &look.stamps, &look.survey);
             overlay::mark_corner(&mut image, request.rows[row].number, scene.colors[row]);
-            details.push((row, figure(&scene, eye, &look, &image)?));
-            empty = Some(look.empty);
+            let mut detail = figure(&scene, eye, &look, &image, drawn)?;
+            // 只有包围盒碰到画面、或只在边上露出一线的件，不算在图里。
+            let mut kept = look.survey.parts.iter().map(overlay::Coverage::counts);
+            detail.parts.retain(|_| kept.next().unwrap_or(false));
+            details.push((row, detail));
         }
         Ok(Marked { location, details })
+    }
+
+    /// 给组件定义设识别色：整件一个颜色，STEP 自带的面颜色也盖得住，和背景、和别的件都分得清。
+    fn tag(
+        &mut self,
+        colors: &BTreeMap<u64, &str>,
+        changes: &mut Changes,
+    ) -> Result<(), RenderError> {
+        for (component, color) in colors {
+            changes.tagged.push(*component);
+            self.session.command(
+                "component.set_color",
+                json!({ "component": component, "color": color }),
+                super::STEP_TIMEOUT,
+            )?;
+        }
+        Ok(())
     }
 
     /// 顶层实例一次查全，下面的件从中取；几百件逐个查要好几秒。
@@ -366,26 +432,24 @@ impl Renderer {
     /// 按可见件数选方向：先看上下两侧，看不全再看其余侧面。
     fn choose_view(
         &mut self,
-        scene: &Scene,
+        scene: &mut Scene,
         whole: Bounds,
         changes: &mut Changes,
     ) -> Result<(f64, f64), RenderError> {
         let yaw = level_yaw(whole);
         let aspect = f64::from(TRIAL_SIZE[0]) / f64::from(TRIAL_SIZE[1]);
-        let mut empty = None;
         let mut score = |renderer: &mut Self, (yaw, pitch): (f64, f64)| {
             let eye = Eye {
                 orbit: Orbit::framing(whole, yaw, pitch, aspect, FILL),
                 size: TRIAL_SIZE,
             };
-            let look = renderer.look(scene, eye, empty.take(), changes)?;
+            let look = renderer.look(scene, eye, changes)?;
             let parts = &look.survey.parts;
             let count = |f: fn(&overlay::Coverage) -> usize| parts.iter().map(f).sum::<usize>();
             let shown = count(|part| usize::from(part.visible())) as f64
                 / scene.targets.len().max(1) as f64;
             let area = count(|part| part.seen) as f64 / count(|part| part.full).max(1) as f64;
             let lines = overlay::outline_pixels(&look.shots.scene);
-            empty = Some(look.empty);
             Ok::<_, RenderError>((shown, area, lines))
         };
         let views = opening_views(yaw);
@@ -409,12 +473,42 @@ impl Renderer {
         Ok(best.map_or(views[0], |(view, _)| view))
     }
 
-    /// 拍一组同机位的截图并数像素。`empty` 是上一张同尺寸图留下的空背景。
+    /// 局部图的机位：整机的机位看得出形状就沿用，否则换到看见最多的方向，被挡住的部分算一半。
+    fn choose_detail(
+        &mut self,
+        scene: &mut Scene,
+        target: usize,
+        location: Eye,
+        changes: &mut Changes,
+    ) -> Result<Eye, RenderError> {
+        let bounds = scene.targets[target].bounds;
+        let current = location.orbit;
+        let views = detail_views(bounds, current);
+        if views.is_empty() {
+            return Ok(detail_eye(bounds, current, DETAIL_SIZE));
+        }
+        let mut best: Option<(Orbit, f64)> = None;
+        for orbit in std::iter::once(current).chain(views) {
+            let eye = detail_eye(bounds, orbit, TRIAL_SIZE);
+            let look = self.look(scene, eye, changes)?;
+            let shown = look.coverage(target).map_or(0.0, |part| {
+                (part.seen + part.full) as f64
+                    / 2.0
+                    / eye.orbit.pixels_per_unit(TRIAL_SIZE[1]).powi(2)
+            });
+            if best.is_none_or(|(_, most)| shown > most * DETAIL_BETTER) {
+                best = Some((orbit, shown));
+            }
+        }
+        let orbit = best.map_or(current, |(orbit, _)| orbit);
+        Ok(detail_eye(bounds, orbit, DETAIL_SIZE))
+    }
+
+    /// 拍一组同机位的截图并数像素。
     fn look(
         &mut self,
-        scene: &Scene,
+        scene: &mut Scene,
         eye: Eye,
-        empty: Option<Image>,
         changes: &mut Changes,
     ) -> Result<Look, RenderError> {
         let (drawn, areas): (Vec<usize>, Vec<(usize, Area)>) = scene
@@ -431,13 +525,13 @@ impl Renderer {
         let whole = self.snap(eye)?;
         self.isolate(&paths, changes)?;
         let targets = self.snap(eye)?;
-        let empty = match empty {
-            Some(empty) => empty,
-            None => {
+        let empty = match scene.empties.entry((eye.size, eye.turned())) {
+            std::collections::hash_map::Entry::Occupied(known) => Rc::clone(known.get()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
                 let mut away = eye;
                 away.orbit.target =
                     crate::camera::add(eye.orbit.target, eye.orbit.right().map(|v| v * FAR_AWAY));
-                self.snap(away)?
+                Rc::clone(slot.insert(Rc::new(self.snap(away)?)))
             }
         };
         let mut solos = Vec::new();
@@ -480,7 +574,7 @@ impl Renderer {
 
     fn isolate(&mut self, paths: &[&Vec<u64>], changes: &mut Changes) -> Result<(), RenderError> {
         changes.isolated = true;
-        self.visibility(serde_json::json!({ "visible": true, "isolate": true, "paths": paths }))
+        self.visibility(json!({ "visible": true, "isolate": true, "paths": paths }))
     }
 
     fn snap(&mut self, eye: Eye) -> Result<Image, RenderError> {
@@ -503,22 +597,59 @@ fn pick_view(best: Option<Seen>, seen: &[Seen]) -> Option<Seen> {
     })
 }
 
-/// 同方向放大一件；放大不了多少时不出。
-fn detail_eye(bounds: Bounds, location: Eye) -> Option<Eye> {
-    let Eye { orbit, size } = location;
+/// 包围盒沿视线的投影面积。
+fn facing_area(bounds: Bounds, orbit: Orbit) -> f64 {
+    let size: [f64; 3] = std::array::from_fn(|i| bounds.max[i] - bounds.min[i]);
+    let forward = orbit.forward();
+    (0..3)
+        .map(|i| forward[i].abs() * size[(i + 1) % 3] * size[(i + 2) % 3])
+        .sum()
+}
+
+/// 比 `current` 更能看出这件形状的方向，和它在上下同一侧；它已经够好时为空。
+fn detail_views(bounds: Bounds, current: Orbit) -> Vec<Orbit> {
+    let mut views: Vec<Orbit> = DETAIL_TURNS
+        .iter()
+        .flat_map(|turn| {
+            DETAIL_PITCHES.map(|pitch| Orbit {
+                yaw: current.yaw + turn.to_radians(),
+                pitch: pitch.to_radians().copysign(current.pitch),
+                ..current
+            })
+        })
+        .collect();
+    let area = |orbit: &Orbit| facing_area(bounds, *orbit);
+    views.sort_by(|a, b| area(b).total_cmp(&area(a)));
+    if views
+        .first()
+        .is_none_or(|widest| area(&current) >= area(widest) * DETAIL_BROAD)
+    {
+        return Vec::new();
+    }
+    views.truncate(DETAIL_TRIALS);
+    views
+}
+
+/// 放大不了多少时不出局部图。
+fn worth_detail(bounds: Bounds, location: Eye) -> bool {
+    let detail = detail_eye(bounds, location.orbit, DETAIL_SIZE);
+    detail.orbit.pixels_per_unit(DETAIL_SIZE[1])
+        >= DETAIL_ZOOM * location.orbit.pixels_per_unit(location.size[1])
+}
+
+/// 从 `orbit` 的方向放大一件。
+fn detail_eye(bounds: Bounds, orbit: Orbit, size: [u32; 2]) -> Eye {
     let (half_x, half_y) = half_extent(bounds, orbit.right(), orbit.up());
     let aspect = f64::from(DETAIL_SIZE[0]) / f64::from(DETAIL_SIZE[1]);
     let height = (2.0 * DETAIL_SPAN * half_y.max(half_x / aspect)).max(DETAIL_MIN_MM);
-    let eye = Eye {
+    Eye {
         orbit: Orbit {
             target: bounds.center(),
             distance: height / crate::camera::VIEW_HEIGHT_PER_DISTANCE,
             ..orbit
         },
-        size: DETAIL_SIZE,
-    };
-    let zoom = eye.orbit.pixels_per_unit(DETAIL_SIZE[1]) / orbit.pixels_per_unit(size[1]);
-    (zoom >= DETAIL_ZOOM).then_some(eye)
+        size,
+    }
 }
 
 fn figure(
@@ -526,6 +657,7 @@ fn figure(
     eye: Eye,
     look: &Look,
     image: &Image,
+    supports: Vec<String>,
 ) -> Result<MarkedFigure, RenderError> {
     let seen: usize = look.survey.parts.iter().map(|part| part.seen).sum();
     Ok(MarkedFigure {
@@ -546,6 +678,7 @@ fn figure(
             })
             .collect(),
         focus_share: seen as f64 / (f64::from(eye.size[0]) * f64::from(eye.size[1])),
+        supports,
     })
 }
 
@@ -594,6 +727,27 @@ mod tests {
         assert!(above.right < 300 && below.left > 300, "{above:?} {below:?}");
         assert!(above.top > 200 && below.top > 200, "{above:?} {below:?}");
         Ok(())
+    }
+
+    #[test]
+    fn an_upright_disc_gets_a_view_that_faces_it() {
+        let whole = Bounds {
+            min: [0.0; 3],
+            max: [300.0, 200.0, 40.0],
+        };
+        let disc = Bounds {
+            min: [100.0, 50.0, 0.0],
+            max: [103.0, 70.0, 20.0],
+        };
+        let steep = Orbit::framing(whole, 0.0, -PITCHES[1].to_radians(), 1.5, FILL);
+        let views = detail_views(disc, steep);
+        assert_eq!(views.len(), DETAIL_TRIALS);
+        assert!(views[0].pitch < 0.0 && views[0].forward()[0].abs() > 0.5);
+        let label = Bounds {
+            min: [100.0, 50.0, 0.0],
+            max: [120.0, 70.0, 0.1],
+        };
+        assert!(detail_views(label, steep).is_empty());
     }
 
     #[test]

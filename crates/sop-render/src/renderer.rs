@@ -153,6 +153,10 @@ struct Changes {
     colored: Vec<String>,
     /// 逐面着色的面，写法同 `appearance.assign` 的 `faces`。
     recolored: Vec<Value>,
+    /// 设过识别色的组件定义。
+    tagged: Vec<u64>,
+    /// 画面正按识别色显示。
+    identified: bool,
     /// 爆炸图移动前存的检查点。
     checkpoint: Option<u64>,
     /// 解锁前的刚性组，复原后据此核对锁定状态。
@@ -1136,11 +1140,36 @@ impl Renderer {
                     .map(drop),
             );
         }
+        if changes.identified {
+            results.push(self.identify(false));
+        }
+        for component in &changes.tagged {
+            results.push(
+                self.session
+                    .command(
+                        "component.set_color",
+                        json!({ "component": component }),
+                        STEP_TIMEOUT,
+                    )
+                    .map(drop),
+            );
+        }
         match results.into_iter().find_map(Result::err) {
             Some(error @ RenderError::Restore(_)) => Err(error),
             Some(error) => Err(RenderError::Restore(error.to_string())),
             None => Ok(()),
         }
+    }
+
+    /// 临时按组件识别色显示，不改外观。
+    fn identify(&mut self, enabled: bool) -> Result<(), RenderError> {
+        self.session
+            .command(
+                "inspect.colored_components",
+                json!({ "enabled": enabled }),
+                STEP_TIMEOUT,
+            )
+            .map(drop)
     }
 
     fn assemble(&self, request: &ViewRequest, paths: &Paths, shot: Shot) -> RenderedView {
@@ -4562,24 +4591,24 @@ mod tests {
         let mut fake = faced(&world)?;
         fake.fail = Some("screenshot");
         let mut renderer = fake.renderer(dir.path());
-        let marked = renderer.mark_rows(&crate::MarkRequest {
-            rows: vec![crate::MarkedRow {
-                number: 7,
-                occurrences: vec!["2".to_owned()],
-            }],
-            backdrop: vec!["3".to_owned()],
-            max_details: 1,
-        });
+        let marked = renderer.mark_rows(
+            &crate::MarkRequest {
+                rows: vec![crate::MarkedRow {
+                    number: 7,
+                    occurrences: vec!["2".to_owned()],
+                }],
+                backdrop: vec!["3".to_owned()],
+                max_details: 1,
+            },
+            &mut |_, _, _| Ok(Vec::new()),
+        );
         assert!(marked.is_err());
         assert!(!renderer.is_broken());
         let state = see(&world);
-        assert_eq!(faces_of(&state.colors).len(), 1);
-        assert_eq!(
-            faces_of(&state.cleared_colors),
-            [&json!({ "faces": pin_faces(), "color": null })]
-        );
-        let toggles = state.calls.iter().filter(|id| *id == "browser.visibility");
-        assert_eq!(toggles.count(), 2, "隔离后要撤回");
+        let count = |id: &str| state.calls.iter().filter(|call| *call == id).count();
+        assert_eq!(count("component.set_color"), 4, "两件各设一次、清一次");
+        assert_eq!(count("inspect.colored_components"), 2, "识别色要关掉");
+        assert_eq!(count("browser.visibility"), 2, "隔离后要撤回");
         Ok(())
     }
 
