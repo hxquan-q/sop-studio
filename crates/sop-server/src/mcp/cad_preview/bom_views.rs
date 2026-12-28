@@ -1,18 +1,18 @@
 //! 按 BOM 行出图：对得上的行在整机里标出全部实例，对不上的只列差异，等工程师复核。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use sop_ingest::Occurrence;
 use sop_model::{
     BomCandidateGroup, BomDifferenceField, BomLineReview, BomMatchState, BomReviewReport,
     BomReviewVerdict, Quantity,
 };
-use sop_render::{LABEL_GROUP_COLORS, MarkRequest, Marked, MarkedFigure, MarkedRow, SceneBodies};
+use sop_render::{
+    LABEL_GROUP_COLORS, MarkRequest, Marked, MarkedFigure, MarkedRow, SceneBodies, Surroundings,
+};
 
 use super::*;
-use crate::mcp::cad_group::{
-    extract_clearance_pairs, read_component_occurrences, rollup_nested_targets, union,
-};
+use crate::mcp::cad_group::{read_component_occurrences, rollup_nested_targets, union};
 
 /// 每行一种颜色。
 const MAX_ROWS: usize = LABEL_GROUP_COLORS.len();
@@ -22,13 +22,12 @@ const MAX_TARGETS: usize = 512;
 /// `cad_preview` 一张图最多收这么多个焦点和参照，超过就不给 `reuse`。
 const MAX_REUSED: usize = 128;
 const MAX_DETAILS: usize = 4;
-/// 间距不超过它（毫米）算贴着。
-const TOUCH_MM: f64 = 0.05;
-/// 一件最多和这么多个邻件精确比较。
-const MAX_TOUCHING: usize = 8;
+/// 包围盒相距不超过它（毫米）的零件才可能承接目标。
+const NEAR_MM: f64 = 0.05;
+/// 一件最多看这么多个邻件是不是贴着它。
+const MAX_AROUND: usize = 8;
 /// 对不上的行最多列这么多个还没归属的组件定义。
 const MAX_UNASSIGNED: usize = 20;
-const CANDIDATE_TITLE: &str = "候选，待复核";
 const REVIEW_NOTE: &str = "把 needsReview 各行的 differences 原样告诉工程师，请他在「项目设置 → 资料」里确认或否认。确认之前不要改用别的行或别的工具给这些行出图";
 
 enum Selection {
@@ -328,43 +327,8 @@ fn volume(bounds: &CadCandidateBounds) -> f64 {
     (0..3).map(|i| bounds.max[i] - bounds.min[i]).product()
 }
 
-/// 贴着 `target`、又比它大的零件。`drawn` 是图上已有的：机身和它精确比较一次要十几秒，不再查。
-fn touching(
-    renderer: &mut Renderer,
-    scene: &SceneBodies,
-    target: &str,
-    drawn: &[&str],
-) -> Result<Vec<String>, RenderError> {
-    let own = renderer.occurrence_bounds(target)?;
-    let around =
-        renderer.bodies_within(own.min.map(|v| v - TOUCH_MM), own.max.map(|v| v + TOUCH_MM))?;
-    let mut near = Vec::new();
-    for (body, (min, max)) in around {
-        let path = scene.occurrence(&body)?;
-        let size = volume(&CadCandidateBounds { min, max });
-        if size > volume(&own) && !drawn.iter().any(|root| within(path, root)) {
-            near.push((size, path.to_owned(), body));
-        }
-    }
-    if near.is_empty() {
-        return Ok(Vec::new());
-    }
-    near.sort_by(|a, b| b.0.total_cmp(&a.0));
-    near.truncate(MAX_TOUCHING);
-    let against: Vec<&String> = near.iter().map(|(_, _, body)| body).collect();
-    let report = renderer.inspect_clearance(json!({
-        "bodies": scene.bodies(target)?, "against": against, "clearance": TOUCH_MM,
-    }))?;
-    let pairs = extract_clearance_pairs(&report);
-    let touched: BTreeSet<String> = near
-        .into_iter()
-        .filter(|(_, _, body)| pairs.iter().any(|pair| &pair.a == body || &pair.b == body))
-        .map(|(_, path, _)| path)
-        .collect();
-    Ok(touched.into_iter().collect())
-}
-
-fn largest_part(placed: &[(String, CadCandidateBounds)]) -> Option<String> {
+/// 每个零件的世界包围盒。
+fn part_bounds(placed: &[(String, CadCandidateBounds)]) -> BTreeMap<&str, CadCandidateBounds> {
     let mut parts = BTreeMap::<&str, CadCandidateBounds>::new();
     for (path, bounds) in placed {
         parts
@@ -373,9 +337,48 @@ fn largest_part(placed: &[(String, CadCandidateBounds)]) -> Option<String> {
             .or_insert(*bounds);
     }
     parts
-        .into_iter()
-        .max_by(|(_, a), (_, b)| volume(a).total_cmp(&volume(b)))
-        .map(|(path, _)| path.to_owned())
+}
+
+/// `target` 周围比它大、图上还没有的零件。机身的面太多，从不参与查找，只记下没列全。
+fn surroundings(
+    parts: &BTreeMap<&str, CadCandidateBounds>,
+    scene: &SceneBodies,
+    target: &str,
+    drawn: &[&str],
+    largest: Option<&str>,
+) -> Result<Surroundings, RenderError> {
+    let own = parts
+        .iter()
+        .filter(|(path, _)| within(path, target))
+        .map(|(_, bounds)| *bounds)
+        .reduce(union)
+        .ok_or_else(|| RenderError::Protocol(format!("实例 {target} 没有实体包围盒")))?;
+    let mut near: Vec<(f64, &str)> = parts
+        .iter()
+        .filter(|(path, bounds)| {
+            volume(bounds) > volume(&own)
+                && (0..3).all(|i| {
+                    bounds.min[i] <= own.max[i] + NEAR_MM && bounds.max[i] >= own.min[i] - NEAR_MM
+                })
+                && !drawn.iter().any(|root| within(path, root))
+        })
+        .map(|(path, bounds)| (volume(bounds), *path))
+        .collect();
+    let all = near.len();
+    near.retain(|(_, path)| Some(*path) != largest);
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    near.truncate(MAX_AROUND);
+    Ok(Surroundings {
+        bodies: scene.bodies(target)?.to_vec(),
+        partial: near.len() < all,
+        around: near
+            .into_iter()
+            .map(|(_, path)| {
+                let bodies = scene.direct_bodies(path).map(str::to_owned).collect();
+                (path.to_owned(), bodies)
+            })
+            .collect(),
+    })
 }
 
 fn legend<'a>(layers: impl Iterator<Item = &'a Layer<'a>>) -> String {
@@ -388,7 +391,7 @@ fn publish(
     figure: MarkedFigure,
     layers: &[Layer<'_>],
     context: &[String],
-    (pid, sha): (&str, &str),
+    origin: Origin<'_>,
 ) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
     if figure.png.len() as u64 > MAX_IMAGE_BYTES {
         return Err(RenderError::Image("按行出图的图片超过 5 MiB".into()));
@@ -423,11 +426,11 @@ fn publish(
         .map(|(role, path)| Source {
             kind: sop_model::SourceKind::Cad,
             reference: format!("{role} {path}"),
-            note: Some(sha.to_owned()),
+            note: Some(origin.sha256.to_owned()),
         })
         .collect();
     let mut artifact = StudioArtifact {
-        project_id: pid.to_owned(),
+        project_id: origin.project.to_owned(),
         kind,
         title: format!(
             "{} · {intent}",
@@ -447,10 +450,14 @@ fn publish(
     let covered = visible < figure.parts.len();
     if covered {
         artifact.warnings.push(format!(
-            "{} 件被完全挡住，半透明的是它们的位置",
+            "{} 件被挡住看不清，半透明的是它们的位置",
             figure.parts.len() - visible
         ));
     }
+    origin
+        .claims
+        .mark_references(context, &[], &mut artifact.warnings);
+    (artifact.warnings).extend(figure.support_note.map(str::to_owned));
     let mut meta = json!({
         "subject": kind,
         "role": role.as_str(),
@@ -463,6 +470,7 @@ fn publish(
             "focusShare": round_share(figure.focus_share),
         },
         "risks": if covered { vec!["occluded"] } else { vec![] },
+        "warnings": artifact.warnings,
         "sha256": artifact.sha256,
     });
     if focus.len() + context.len() <= MAX_REUSED {
@@ -530,17 +538,11 @@ fn warn<'a>(artifact: &mut StudioArtifact, layers: impl Iterator<Item = &'a Laye
             ));
         }
     }
-    if let Some(row) = candidate {
-        artifact.title = format!("{CANDIDATE_TITLE} · {}", artifact.title);
-        artifact.warnings.insert(
-            0,
-            format!(
-                "{CANDIDATE_TITLE}：第{}行{}",
-                row.bom_row,
-                difference_text(row)
-            ),
-        );
-    }
+    flag_candidates(
+        candidate.into_iter(),
+        &mut artifact.title,
+        &mut artifact.warnings,
+    );
 }
 
 /// 要列出的行和要画的颜色。
@@ -638,7 +640,7 @@ pub(in crate::mcp) fn run(
     renderer: &mut Renderer,
     args: Args,
     prepared: &Prepared,
-    source: (&str, &str),
+    origin: Origin<'_>,
 ) -> Result<Drawn, RenderError> {
     let Prepared {
         report,
@@ -653,8 +655,13 @@ pub(in crate::mcp) fn run(
         .map(|shown| shown.occurrence.as_str())
         .collect();
     let automatic = args.context.is_empty();
+    let parts = part_bounds(placed);
+    let largest = parts
+        .iter()
+        .max_by(|(_, a), (_, b)| volume(a).total_cmp(&volume(b)))
+        .map(|(path, _)| *path);
     let mut backdrop: Vec<String> = if automatic {
-        largest_part(placed).into_iter().collect()
+        largest.map(str::to_owned).into_iter().collect()
     } else {
         for path in &args.context {
             if !occurrences.iter().any(|o| &o.occurrence_id == path) {
@@ -697,11 +704,10 @@ pub(in crate::mcp) fn run(
         .chain(&request.backdrop)
         .map(String::as_str)
         .collect();
-    let Marked { location, details } =
-        renderer.mark_rows(&request, &mut |renderer, row, index| {
-            let target = &request.rows[row].occurrences[index];
-            touching(renderer, scene, target, &drawn)
-        })?;
+    let Marked { location, details } = renderer.mark_rows(&request, &|row, index| {
+        let target = &request.rows[row].occurrences[index];
+        surroundings(&parts, scene, target, &drawn, largest)
+    })?;
     let backdrop = request.backdrop;
     for part in &location.parts {
         layers[part.row].shown[part.index].visible = part.visible;
@@ -723,7 +729,7 @@ pub(in crate::mcp) fn run(
             .map(|(_, figure)| (Role::Detail, figure)),
     ) {
         let context = [backdrop.as_slice(), &figure.supports].concat();
-        let (meta, artifact, png) = publish(role, figure, &layers, &context, source)?;
+        let (meta, artifact, png) = publish(role, figure, &layers, &context, origin)?;
         views.push(meta);
         artifacts.push((artifact, png));
     }

@@ -475,6 +475,17 @@ fn solidcraft_stdio_peer() -> Result {
                     topology
                 }
             }
+            (Some("tools/call"), Some("call_command"))
+                if args["id"] == "view.pick" && trace_path.with_extension("nopick").exists() =>
+            {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"refused"}})
+                )?;
+                out.flush()?;
+                continue;
+            }
             (Some("tools/call"), Some("call_command")) => {
                 let params = &args["params"];
                 if matches!(
@@ -1191,7 +1202,14 @@ fn solidcraft_stdio_peer() -> Result {
                                     enter = enter.max(at("min").min(at("max")));
                                     leave = leave.min(at("min").max(at("max")));
                                 }
-                                if enter <= leave && isolated.contains(&part["path"]) {
+                                let asked = params["bodies"]
+                                    .as_array()
+                                    .is_none_or(|own| own.contains(&part["bodies"][0]["name"]));
+                                if enter <= leave
+                                    && enter >= 0.0
+                                    && asked
+                                    && isolated.contains(&part["path"])
+                                {
                                     hits.push((enter, part["path"].clone()));
                                 }
                             }
@@ -5085,19 +5103,22 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
                 {"id": 2, "component": 20, "name": "Bracket:1", "transform": identity},
                 {"id": 4, "component": 40, "name": "Screw:1", "transform": identity},
                 {"id": 5, "component": 20, "name": "Bracket:2", "transform": identity},
-                {"id": 7, "component": 50, "name": "Unknown:1", "transform": identity}
+                {"id": 7, "component": 50, "name": "Unknown:1", "transform": identity},
+                {"id": 8, "component": 60, "name": "Cover:1", "transform": identity}
             ]},
             part(10, "CHASSIS", "ChassisBody", &[1]),
             part(20, "BR2000", "BracketBody", &[2, 5]),
             part(40, "SC4000-B", "ScrewBody", &[4]),
-            part(50, "PART_99", "UnknownBody", &[7])
+            part(50, "PART_99", "UnknownBody", &[7]),
+            part(60, "CV6000-B", "CoverBody", &[8])
         ]},
         "properties": {
             "1": placed(1, 10, "ChassisBody", 0.0, 400.0, 1.0),
             "2": placed(2, 20, "BracketBody", 10.0, 4.0, 4.0),
             "4": placed(4, 40, "ScrewBody", 14.0, 4.0, 4.0),
             "5": placed(5, 20, "BracketBody (Bracket:2)", 300.0, 4.0, 4.0),
-            "7": placed(7, 50, "UnknownBody", 200.0, 4.0, 4.0)
+            "7": placed(7, 50, "UnknownBody", 200.0, 4.0, 4.0),
+            "8": placed(8, 60, "CoverBody", 14.0, 20.0, 2.0)
         }
     });
     fs::write(
@@ -5124,13 +5145,15 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
     archive["bom"] = json!([
         bom_line(10, "支架", "BR2000", 2),
         bom_line(11, "螺钉", "SC4000-A", 1),
-        bom_line(12, "包装箱", "PK9000", 1)
+        bom_line(12, "包装箱", "PK9000", 1),
+        bom_line(13, "盖板", "CV6000-A", 1)
     ]);
     archive["matches"] = json!({
         "lines": [
             {"row": 10, "candidates": [candidate("2", "BR2000", "BR2000", false), candidate("5", "BR2000", "BR2000", false)]},
             {"row": 11, "candidates": [candidate("4", "SC4000-B", "SC4000-A", true)]},
-            {"row": 12, "candidates": []}
+            {"row": 12, "candidates": []},
+            {"row": 13, "candidates": [candidate("8", "CV6000-B", "CV6000-A", true)]}
         ],
         "unmatchedOccurrences": [
             {"occurrenceId": "1", "path": ["Chassis:1"], "componentName": "CHASSIS", "bodies": ["ChassisBody"], "subtreeBodyCount": 1},
@@ -5183,6 +5206,34 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
             "没确认的候选不能出现在图里: {view}"
         );
     }
+    // 盖板贴着支架，也是待复核的候选：可以当承接件画，但要写明。
+    let touching = "参照件 8 是第13行待复核的候选";
+    let warned = |view: &Value, text: &str| {
+        view["warnings"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|item| item == text))
+    };
+    assert_eq!(views[1]["reuse"]["context"], json!(["1", "8"]), "{mixed}");
+    assert!(warned(&views[1], touching), "{mixed}");
+    assert!(!warned(&views[0], touching), "{mixed}");
+    let calls = || fs::read_to_string(studio.dir.path().join("rpc.jsonl"));
+    assert!(
+        !calls()?.contains("inspect.clearance"),
+        "精确比较遇到大件会超时断掉会话"
+    );
+
+    let refuse = studio.dir.path().join("rpc.nopick");
+    fs::write(&refuse, b"")?;
+    let plain = studio
+        .tool("cad_bom_views", json!({"bomRows": [10]}), true)
+        .await?;
+    fs::remove_file(refuse)?;
+    assert_eq!(plain["views"].as_array().map(Vec::len), Some(2), "{plain}");
+    assert_eq!(plain["views"][1]["reuse"]["context"], json!(["1"]));
+    assert!(
+        warned(&plain["views"][1], "承接件未显示：没查出这一件贴着哪个零件"),
+        "{plain}"
+    );
 
     let listed = studio
         .tool("cad_bom_views", json!({"bomRows": [11, 12]}), true)
@@ -5215,6 +5266,56 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
     studio
         .tool("cad_bom_views", json!({"candidateRow": 10}), false)
         .await?;
+
+    // 别的预览入口单独画候选时同样标明；候选只作参照时图名照常。
+    let flagged = |view: &Value| {
+        view["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("候选，待复核 · "))
+            && view["warnings"][0]
+                .as_str()
+                .is_some_and(|t| t.contains("第11行版次 BOM A，图纸 B"))
+    };
+    let gallery = studio
+        .tool(
+            "cad_gallery",
+            json!({"views": [
+                {"subject": "part", "intent": "看螺钉", "focus": [{"occurrence": "4"}]},
+                {"subject": "assemblyPart", "intent": "支架靠着盖板", "focus": [{"occurrence": "2"}], "context": ["8"]}
+            ]}),
+            true,
+        )
+        .await?;
+    assert!(flagged(&gallery["views"][0]), "{gallery}");
+    assert_eq!(gallery["views"][1]["title"], "支架靠着盖板");
+    assert!(warned(&gallery["views"][1], touching), "{gallery}");
+    let pair = studio
+        .tool(
+            "cad_assembly_views",
+            json!({"intent": "装螺钉", "focus": [{"occurrence": "4"}], "context": ["1"], "detail": ["4"], "detailIsolated": true}),
+            true,
+        )
+        .await?;
+    assert!(
+        flagged(&pair["views"][0]) && flagged(&pair["views"][1]),
+        "{pair}"
+    );
+    let preview = studio
+        .tool(
+            "cad_preview",
+            json!({"purpose": "localAssembly", "intent": "看螺钉", "focus": [{"occurrence": "4"}]}),
+            true,
+        )
+        .await?;
+    assert!(flagged(&preview), "{preview}");
+    let titles = studio.api("artifacts", None).await?.to_string();
+    for title in [
+        "候选，待复核 · 看螺钉",
+        "候选，待复核 · 整机定位 · 装螺钉",
+        "候选，待复核 · 独立结构 · 装螺钉",
+    ] {
+        assert!(titles.contains(title), "{title}: {titles}");
+    }
 
     let table = studio.api("bom-reviews", None).await?;
     let mut decision = json!({

@@ -1,8 +1,11 @@
 //! 临时试拍与独立图集共用正式出图的相机和拾取规则。只有图集保存到项目。
 
+use std::collections::BTreeMap;
+
 use super::*;
 pub(super) mod bom_views;
 pub(super) mod tightening;
+use sop_ingest::{MatchReport, only_unsettled_shown, unsettled_claim};
 use sop_model::{
     CadCandidateBounds, CadRecipe, Explode, Framing, Rect, RenderStyle, SectionPlane, Side,
     ViewDirection, ViewPurpose, ViewSource,
@@ -24,6 +27,87 @@ const SMALL_FOCUS_SHARE: f64 = 0.05;
 /// 与 sop-render 的面板换算一致：96 dpi 下一像素 9525 EMU，按两倍分辨率出图。
 const EMU_PER_PIXEL: f64 = 9525.0;
 const PIXEL_DENSITY: f64 = 2.0;
+const CANDIDATE_TITLE: &str = "候选，待复核";
+
+/// 认出图里哪些实例是没对上的 BOM 行的候选。没有导入记录时都不是。
+#[derive(Default)]
+pub(super) struct Claims(Option<(Vec<BomLineReview>, MatchReport)>);
+
+impl Claims {
+    pub(super) fn load(store: &Store, pid: &str) -> sop_store::Result<Self> {
+        Ok(Self(match ingest(store, pid)? {
+            Some(record) => Some((bom_rows(store, pid)?, record.matches)),
+            None => None,
+        }))
+    }
+
+    /// 焦点是候选，或藏完只剩候选时，在图名里标明；参照件是候选只写进警告。
+    fn mark(
+        &self,
+        request: &ViewRequest,
+        title: &mut String,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), RenderError> {
+        let focus = request.focus.iter().map(|target| target.occurrence.clone());
+        let focus = canonical_paths(focus.collect())?;
+        let context = canonical_paths(request.context.clone())?;
+        let hidden = canonical_paths(request.hidden.clone())?;
+        self.mark_references(&context, &hidden, warnings);
+        let shown: Vec<&str> = focus.iter().chain(&context).map(String::as_str).collect();
+        let shown = (request.purpose != ViewPurpose::Overview).then_some(&shown[..]);
+        let left = (!hidden.is_empty())
+            .then_some(self.0.as_ref())
+            .flatten()
+            .and_then(|(rows, matches)| only_unsettled_shown(rows, matches, shown, &hidden));
+        let rows: BTreeMap<u32, &BomLineReview> = focus
+            .iter()
+            .filter_map(|path| self.waiting(path, &hidden))
+            .chain(left)
+            .map(|row| (row.bom_row, row))
+            .collect();
+        flag_candidates(rows.into_values(), title, warnings);
+        Ok(())
+    }
+
+    fn waiting(&self, path: &str, hidden: &[String]) -> Option<&BomLineReview> {
+        let (rows, matches) = self.0.as_ref()?;
+        unsettled_claim(rows, matches, path, hidden)
+    }
+
+    fn mark_references(&self, context: &[String], hidden: &[String], warnings: &mut Vec<String>) {
+        for path in context {
+            if let Some(row) = self.waiting(path, hidden) {
+                warnings.push(format!("参照件 {path} 是第{}行待复核的候选", row.bom_row));
+            }
+        }
+    }
+}
+
+/// 图名标明画的是待复核的候选，警告最前面写各行的差异。
+fn flag_candidates<'a>(
+    rows: impl Iterator<Item = &'a BomLineReview>,
+    title: &mut String,
+    warnings: &mut Vec<String>,
+) {
+    let flags: Vec<String> = rows
+        .map(|row| {
+            let differences = bom_views::difference_text(row);
+            format!("{CANDIDATE_TITLE}：第{}行{differences}", row.bom_row)
+        })
+        .collect();
+    if !flags.is_empty() {
+        *title = format!("{CANDIDATE_TITLE} · {title}");
+        warnings.splice(0..0, flags);
+    }
+}
+
+/// 出图用的项目、STEP 摘要和候选判定。
+#[derive(Clone, Copy)]
+pub(super) struct Origin<'a> {
+    pub project: &'a str,
+    pub sha256: &'a str,
+    pub claims: &'a Claims,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -192,6 +276,8 @@ pub(super) struct Subject {
     kind: ArtifactKind,
     request: ViewRequest,
     role: Option<Role>,
+    /// 不按 `role` 起图名时用它。
+    title: Option<String>,
 }
 
 pub(super) fn subjects(args: Value) -> Result<Vec<Subject>, RenderError> {
@@ -262,6 +348,7 @@ pub(super) fn subjects(args: Value) -> Result<Vec<Subject>, RenderError> {
                 kind,
                 request,
                 role: None,
+                title: None,
             })
         })
         .collect()
@@ -438,18 +525,16 @@ impl Subject {
     pub(super) fn render(
         self,
         renderer: &mut Renderer,
-        pid: &str,
-        sha: &str,
+        origin: Origin<'_>,
     ) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
         let view = renderer.render(&self.request)?;
-        self.artifact(renderer, pid, sha, view)
+        self.artifact(renderer, origin, view)
     }
 
     fn artifact(
         self,
         renderer: &mut Renderer,
-        pid: &str,
-        sha: &str,
+        origin: Origin<'_>,
         view: RenderedView,
     ) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
         let request = &self.request;
@@ -469,13 +554,13 @@ impl Subject {
             .map(|(role, path)| Source {
                 kind: sop_model::SourceKind::Cad,
                 reference: format!("{role} {path}"),
-                note: Some(sha.to_owned()),
+                note: Some(origin.sha256.to_owned()),
             })
             .collect();
-        let artifact = StudioArtifact {
-            project_id: pid.to_owned(),
+        let mut artifact = StudioArtifact {
+            project_id: origin.project.to_owned(),
             kind: self.kind,
-            title: match self.role {
+            title: self.title.clone().unwrap_or_else(|| match self.role {
                 Some(Role::Location) => format!("整机定位 · {}", request.intent),
                 Some(Role::Detail) if request.context.is_empty() => {
                     format!("独立结构 · {}", request.intent)
@@ -483,12 +568,18 @@ impl Subject {
                 Some(Role::Detail) => format!("局部配合 · {}", request.intent),
                 Some(Role::Fastening) => format!("紧固位置 · {}", request.intent),
                 None => request.intent.clone(),
-            },
+            }),
             sha256: sop_store::sha256_hex(&view.png),
             size: view.png.len() as u64,
             sources,
             warnings: view.findings.iter().map(|f| f.message.clone()).collect(),
         };
+        let own = artifact.warnings.len();
+        (origin.claims).mark(request, &mut artifact.title, &mut artifact.warnings)?;
+        if artifact.warnings.len() > own {
+            meta["title"] = json!(artifact.title);
+            meta["warnings"] = json!(artifact.warnings);
+        }
         self.annotate(&mut meta);
         meta["sha256"] = json!(artifact.sha256);
         Ok((meta, artifact, view.png))
@@ -497,8 +588,7 @@ impl Subject {
 
 pub(super) fn group_views(
     renderer: &mut Renderer,
-    pid: &str,
-    sha: &str,
+    origin: Origin<'_>,
     group: &Value,
 ) -> Result<Vec<(Value, StudioArtifact, Vec<u8>)>, RenderError> {
     #[derive(Deserialize)]
@@ -545,11 +635,11 @@ pub(super) fn group_views(
     let mut detail = views.remove(0);
     let mut fastening = views.remove(0);
     location.role = Some(Role::Location);
+    location.title = Some(format!("装配定位 · {intent}"));
     detail.role = Some(Role::Detail);
     fastening.role = Some(Role::Fastening);
-    let mut location = location.render(renderer, pid, sha)?;
-    location.1.title = format!("装配定位 · {intent}");
-    let detail = detail.render(renderer, pid, sha)?;
+    let location = location.render(renderer, origin)?;
+    let detail = detail.render(renderer, origin)?;
     let mut view = renderer.render(&fastening.request)?;
     let ViewSource::Cad { recipe } = &view.view.source else {
         return Err(RenderError::Protocol("预览没有返回 CAD 配方".into()));
@@ -565,7 +655,7 @@ pub(super) fn group_views(
     pixels.dedup();
     let (png, clipped) = sop_render::mark_axes_png(&view.png, &pixels)?;
     view.png = png;
-    let (mut meta, mut artifact, png) = fastening.artifact(renderer, pid, sha, view)?;
+    let (mut meta, mut artifact, png) = fastening.artifact(renderer, origin, view)?;
     let mut note = String::from("红圈仅表示紧固点投影，孔位可能被遮挡，未验证可见性。");
     if group.points.len() < group.point_count {
         note.push_str(&format!(
@@ -596,7 +686,7 @@ pub(super) fn group_views(
     artifact.sources.push(Source {
         kind: sop_model::SourceKind::Cad,
         reference: format!("{intent}紧固点，示例实例 {}", group.example_fastener),
-        note: Some(sha.to_owned()),
+        note: Some(origin.sha256.to_owned()),
     });
     let mut output = vec![location, detail, (meta, artifact, png)];
     for (meta, ..) in &mut output {
@@ -607,8 +697,7 @@ pub(super) fn group_views(
 
 pub(super) fn review_site(
     renderer: &mut Renderer,
-    pid: &str,
-    sha: &str,
+    origin: Origin<'_>,
     hosts: &[String],
     point: [f64; 3],
     direction: [f64; 3],
@@ -630,13 +719,13 @@ pub(super) fn review_site(
     let pixel = sop_render::projected_pixel(&recipe.camera, recipe.resolution, point)
         .ok_or_else(|| RenderError::Protocol("孔轴位置无法投影到复核图内".into()))?;
     view.png = sop_render::mark_axis_png(&view.png, pixel)?;
-    let (mut meta, mut artifact, png) = subject.artifact(renderer, pid, sha, view)?;
+    let (mut meta, mut artifact, png) = subject.artifact(renderer, origin, view)?;
     meta["marker"] = json!({"point": point, "pixel": pixel});
     meta["markerNote"] = json!("红圈仅标示孔轴线投影，不能证明孔位可见或存在漏装。");
     artifact.sources.push(Source {
         kind: sop_model::SourceKind::Cad,
         reference: format!("STEP 孔轴经过 {point:?} mm，方向 {direction:?}"),
-        note: Some(sha.to_owned()),
+        note: Some(origin.sha256.to_owned()),
     });
     Ok((meta, artifact, png))
 }
@@ -732,7 +821,22 @@ pub(super) fn request(args: Value) -> Result<Prepared, RenderError> {
 pub(super) fn run(
     renderer: &mut Renderer,
     prepared: &Prepared,
+    claims: &Claims,
 ) -> Result<(Value, Vec<u8>), RenderError> {
+    let (mut meta, png) = shoot(renderer, prepared)?;
+    // 各视角画的是同一批实例。
+    let request = &prepared.views[0].1;
+    let mut title = request.intent.clone();
+    let mut warnings = Vec::new();
+    claims.mark(request, &mut title, &mut warnings)?;
+    if !warnings.is_empty() {
+        meta["title"] = json!(title);
+        meta["warnings"] = json!(warnings);
+    }
+    Ok((meta, png))
+}
+
+fn shoot(renderer: &mut Renderer, prepared: &Prepared) -> Result<(Value, Vec<u8>), RenderError> {
     // 对照页只换机位，焦点和手动取景要求相同。
     let bounds = framing_bounds(renderer, &prepared.views[0].1)?;
     if let [(_, request)] = prepared.views.as_slice() {

@@ -243,8 +243,7 @@ pub(in crate::mcp) fn numbers(
 
 pub(in crate::mcp) fn render(
     renderer: &mut Renderer,
-    pid: &str,
-    sha: &str,
+    origin: Origin<'_>,
     row: &Value,
     inspection_id: &str,
     options: Options,
@@ -275,6 +274,7 @@ pub(in crate::mcp) fn render(
         "focus":[{"occurrence":g.hosts[0]}],"context":g.hosts[1..],"viewDirection":g.view_direction,
         "size":{"width":SIDE,"height":SIDE},"framing":{"target":tile.target,"distance":tile.height_mm/0.8}}]}))?.remove(0);
     subject.role = Some(Role::Fastening);
+    subject.title = Some(intent);
     let mut view = renderer.render(&subject.request)?;
     let ViewSource::Cad { recipe } = &view.view.source else {
         return Err(RenderError::Protocol("缺少编号图相机".into()));
@@ -295,8 +295,7 @@ pub(in crate::mcp) fn render(
         steps.push(step);
     }
     view.png = sop_render::number_axes_png(&view.png, &labels)?;
-    let (mut meta, mut artifact, png) = subject.artifact(renderer, pid, sha, view)?;
-    artifact.title = intent;
+    let (mut meta, mut artifact, png) = subject.artifact(renderer, origin, view)?;
     let note = format!(
         "{name}草稿：以本组孔心投影包围框中心为基准，{rule}图页按区域拆分，跨图按全局编号读。仅表示轴线投影，不确认遮挡、可达性、阶段、力矩、受力均衡或工艺合规性。"
     );
@@ -309,7 +308,7 @@ pub(in crate::mcp) fn render(
     artifact.sources.extend(tile.steps.iter().map(|s| Source {
         kind: sop_model::SourceKind::Cad,
         reference: format!("#{} · 实例 {}", s.number, s.occurrence),
-        note: Some(sha.to_owned()),
+        note: Some(origin.sha256.to_owned()),
     }));
     meta["role"] = json!("tightening");
     result["previewOnly"] = json!(true);
