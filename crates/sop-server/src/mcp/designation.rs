@@ -226,6 +226,7 @@ mod tests {
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: Vec::new(),

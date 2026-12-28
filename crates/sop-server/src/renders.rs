@@ -894,6 +894,12 @@ fn run(
             .requests
             .first()
             .ok_or(RenderFailureCode::SelectionChanged)?;
+        let refused = |error| match error {
+            StoreError::Invalid(_) | StoreError::Conflict(_) | StoreError::NotFound(_) => {
+                RenderFailureCode::SelectionChanged
+            }
+            _ => RenderFailureCode::StorageUnavailable,
+        };
         let RenderCheck::Ready(actual) = cad_choice::check_render(
             &store,
             &selection.cid,
@@ -907,12 +913,7 @@ fn run(
                 hidden: &request.hidden,
             },
         )
-        .map_err(|error| match error {
-            StoreError::Invalid(_) | StoreError::Conflict(_) | StoreError::NotFound(_) => {
-                RenderFailureCode::SelectionChanged
-            }
-            _ => RenderFailureCode::StorageUnavailable,
-        })?
+        .map_err(refused)?
         else {
             return Err(RenderFailureCode::SelectionChanged);
         };
@@ -923,6 +924,17 @@ fn run(
         if actual.needs_publish_digest() {
             verify_step(&step_at_publish, &work.sha256)?;
         }
+        findings.extend(
+            cad_choice::waiting_context(
+                &store,
+                &work.project_id,
+                &work.page_id,
+                &request.view_id,
+                &request.context,
+                &request.hidden,
+            )
+            .map_err(refused)?,
+        );
     }
     let mut attached_panels = Vec::with_capacity(panels.len());
     for panel in panels {

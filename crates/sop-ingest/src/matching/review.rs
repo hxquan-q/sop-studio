@@ -113,7 +113,7 @@ pub fn apply_reviews(report: &mut MatchReport, reviews: &[BomReview]) {
     release(report, before);
 }
 
-/// 已经归到某行的实例，其下级随它归到该行，不算未匹配。
+/// 空出来的实例放回未匹配清单；上级仍归某行的随上级，不算未匹配，另记在 `absorbed`。
 fn release(report: &mut MatchReport, candidates: Vec<MatchCandidate>) {
     let held: HashSet<&str> = report
         .lines
@@ -126,10 +126,10 @@ fn release(report: &mut MatchReport, candidates: Vec<MatchCandidate>) {
         .iter()
         .map(|occurrence| occurrence.occurrence_id.clone())
         .collect();
-    let freed: Vec<Occurrence> = candidates
+    let (absorbed, freed): (Vec<_>, Vec<_>) = candidates
         .into_iter()
         .filter(|candidate| {
-            !covered(&held, &candidate.occurrence_id)
+            !held.contains(candidate.occurrence_id.as_str())
                 && listed.insert(candidate.occurrence_id.clone())
         })
         .map(|candidate| Occurrence {
@@ -140,8 +140,9 @@ fn release(report: &mut MatchReport, candidates: Vec<MatchCandidate>) {
             bodies: vec![String::new(); candidate.body_count],
             subtree_body_count: candidate.subtree_body_count,
         })
-        .collect();
+        .partition(|occurrence| covered(&held, &occurrence.occurrence_id));
     report.unmatched_occurrences.extend(freed);
+    report.absorbed.extend(absorbed);
 }
 
 fn confirmed_candidates(report: &MatchReport, decision: &BomReviewDecision) -> Vec<MatchCandidate> {
@@ -719,6 +720,7 @@ pub fn unsettled_claim<'a>(
 }
 
 /// 图里看得见的实体全是没对上行的候选时返回其中一行。`shown` 是显示的节点，为空即整机。
+/// 有哪些实体看 [`MatchReport::solids`]，归谁、对没对上看裁定后的 `rows`。
 pub fn only_unsettled_shown<'a>(
     rows: &'a [BomLineReview],
     report: &MatchReport,
@@ -738,19 +740,8 @@ pub fn only_unsettled_shown<'a>(
     {
         return None;
     }
-    let candidates = report
-        .lines
-        .iter()
-        .flat_map(|line| &line.candidates)
-        .filter(|c| c.body_count > 0)
-        .map(|c| c.occurrence_id.as_str());
-    let unmatched = report
-        .unmatched_occurrences
-        .iter()
-        .filter(|o| !o.bodies.is_empty())
-        .map(|o| o.occurrence_id.as_str());
     let mut first = None;
-    for id in candidates.chain(unmatched).filter(|id| visible(id)) {
+    for id in report.solids().filter(|id| visible(id)) {
         let row = waiting_at(&claims, id)?;
         first.get_or_insert(row);
     }

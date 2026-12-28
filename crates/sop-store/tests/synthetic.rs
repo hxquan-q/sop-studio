@@ -219,6 +219,7 @@ fn imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: route.findings,
@@ -526,6 +527,7 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: route.findings,
@@ -2170,6 +2172,7 @@ fn check_reports_bom_findings_until_the_engineer_settles_them() -> TestResult {
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: vec![finding],
@@ -2756,6 +2759,7 @@ fn confirming_operation_kind_draft_clears_the_imported_kind_finding() -> TestRes
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: route.findings,

@@ -463,6 +463,88 @@ fn reviewed(bom: &[BomLine], report: &MatchReport) -> Vec<BomLineReview> {
         .collect()
 }
 
+fn node(id: &str, name: &str, bodies: usize) -> Occurrence {
+    Occurrence {
+        bodies: vec!["体".into(); bodies],
+        subtree_body_count: bodies.max(1),
+        ..occurrence(id, name, name)
+    }
+}
+
+/// 工程师否认 `rejected` 后，第 2 行仍待复核；返回画 `shown`（为空即整机）、藏 `hidden` 时拦下的行。
+fn after_rejecting(
+    bom: &[BomLine],
+    parts: &[Occurrence],
+    rejected: &[&str],
+) -> impl Fn(Option<&str>, &[&str]) -> Option<u32> + use<> {
+    let mut report = match_bom(bom, parts, &[]).0;
+    let reviews = [review(
+        2,
+        vec![decision(BomReviewVerdict::Rejected, rejected)],
+    )];
+    apply_reviews(&mut report, &reviews);
+    let rows = reviewed(bom, &report);
+    assert_eq!(rows[0].state, BomMatchState::NeedsReview);
+    move |shown, hidden| {
+        let hidden: Vec<_> = hidden.iter().map(|id| (*id).to_owned()).collect();
+        match shown {
+            Some(path) => unsettled_claim(&rows, &report, path, &hidden),
+            None => only_unsettled_shown(&rows, &report, None, &hidden),
+        }
+        .map(|row| row.bom_row)
+    }
+}
+
+/// 装配候选里的零件被否认后仍随装配待复核，画面只剩它也是在画候选。
+#[test]
+fn a_rejected_part_inside_a_candidate_still_shows_the_candidate() {
+    let bom = [drawn(2, "ABC1200", "支架", 3)];
+    let mut parts = vec![
+        node("2", "机芯", 0),
+        node("2/6", "ABC1200", 0),
+        node("2/6/1", "ABC1200", 1),
+    ];
+    let claim = after_rejecting(&bom, &parts, &["2/6/1"]);
+    assert_eq!(claim(Some("2"), &[]), Some(2));
+    assert_eq!(claim(None, &[]), Some(2));
+
+    parts.extend([node("2/7", "销", 1), node("5", "外壳", 1)]);
+    let claim = after_rejecting(&bom, &parts, &["2/6/1"]);
+    assert_eq!(claim(Some("2"), &[]), None, "还有没人认领的销");
+    assert_eq!(claim(Some("2"), &["2/7"]), Some(2));
+    assert_eq!(claim(None, &["2/7", "5"]), Some(2));
+    assert_eq!(claim(None, &["2/7"]), None, "还有没人认领的外壳");
+    assert_eq!(claim(None, &["2/6", "5"]), None, "候选藏掉了");
+}
+
+/// 被否认的兄弟件没有候选上级，仍是图里看得见的零件。
+#[test]
+fn a_rejected_sibling_still_counts_as_another_part() {
+    let mut bom = vec![
+        drawn(2, "ABC1200", "支架", 3),
+        drawn(3, "ABC5000", "支架组件", 1),
+    ];
+    let mut parts = [
+        node("2", "ABC5000", 0),
+        node("2/6", "ABC1200", 1),
+        node("2/7", "ABC1200", 1),
+        node("2/8", "销", 1),
+    ];
+    let claim = after_rejecting(&bom, &parts, &["2/7"]);
+    assert_eq!(claim(Some("2"), &["2/8"]), None, "对上的组件里还有 2/7");
+    assert_eq!(claim(None, &["2/8"]), None);
+    assert_eq!(claim(Some("2"), &["2/7", "2/8"]), Some(2));
+
+    // 上级只是名称相同，判定时已让位给图号一致的下级，不属于任何行。
+    bom.pop();
+    bom[0].name = "机芯".into();
+    parts[0] = node("2", "机芯", 0);
+    let claim = after_rejecting(&bom, &parts[..3], &["2/7"]);
+    assert_eq!(claim(Some("2"), &[]), None, "2/7 没人认领");
+    assert_eq!(claim(Some("2"), &["2/6"]), None);
+    assert_eq!(claim(Some("2"), &["2/7"]), Some(2));
+}
+
 /// 藏掉零件后按还看得见的实体判断，焦点或整机里只剩没对上的候选就停下。
 #[test]
 fn hiding_the_rest_leaves_only_the_unsettled_candidate() {
@@ -471,11 +553,6 @@ fn hiding_the_rest_leaves_only_the_unsettled_candidate() {
         drawn(3, "ABC5000", "支架组件", 1),
         drawn(4, "ABC7000", "压板", 1),
     ];
-    let node = |id: &str, name: &str, bodies: usize| Occurrence {
-        bodies: vec!["体".into(); bodies],
-        subtree_body_count: bodies.max(1),
-        ..occurrence(id, name, name)
-    };
     let parts = [
         node("1", "机芯", 0),
         node("1/2", "ABC5000", 0),

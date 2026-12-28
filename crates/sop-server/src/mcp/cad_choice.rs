@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
 use sop_ingest::{BomLine, only_unsettled_shown, unsettled_claim};
@@ -8,8 +8,8 @@ use super::cad_preview::bom_views::difference_text;
 use super::{bom_rows, ingest};
 use sop_model::{
     Actor, AnswerChoice, AskOption, BomLineReview, BomMatchState, CadRenderQuestion,
-    CadSelectionQuestion, ChatEvent, EventBody, MaterialLine, Page, Quantity, TurnOutcome,
-    ViewPurpose,
+    CadSelectionQuestion, ChatEvent, EventBody, FieldRef, Finding, MaterialLine, Page, Quantity,
+    Severity, TurnOutcome, ViewPurpose,
 };
 use sop_store::{IngestRecord, NO_CANDIDATES, Result, Store, StoreError};
 
@@ -518,14 +518,7 @@ pub(crate) fn check_render(
         if selected.is_empty() {
             continue;
         }
-        if selected.iter().any(|path| {
-            hidden.iter().any(|hide| {
-                path.as_str() == hide
-                    || path
-                        .strip_prefix(hide.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
-        }) {
+        if selected.iter().any(|path| is_hidden(path, hidden)) {
             return Err(StoreError::Invalid(
                 "选中的焦点不能用 hidden 隐藏，也不能隐藏其上级装配".into(),
             ));
@@ -560,6 +553,71 @@ pub(crate) fn check_render(
     }
     ambiguous.sort_unstable_by_key(|row| row.scope.material_seq);
     Ok(RenderCheck::Ready(RenderSelectionProof(ambiguous)))
+}
+
+fn is_hidden(path: &str, hidden: &[String]) -> bool {
+    hidden.iter().any(|hide| {
+        path.strip_prefix(hide.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// 参照件是待复核的候选时照常出图，告诉 Agent 是哪几行的；归属相同的参照件并成一条。
+pub(crate) fn waiting_context(
+    store: &Store,
+    project_id: &str,
+    page_id: &str,
+    view_id: &str,
+    context: &[String],
+    hidden: &[String],
+) -> Result<Vec<Finding>> {
+    if context.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(record) = ingest(store, project_id)? else {
+        return Ok(Vec::new());
+    };
+    let rows = bom_rows(store, project_id)?;
+    let mut waiting = BTreeMap::<Vec<u32>, Vec<&str>>::new();
+    for path in context.iter().filter(|path| !is_hidden(path, hidden)) {
+        let Some(row) = unsettled_claim(&rows, &record.matches, path, hidden) else {
+            continue;
+        };
+        let mut claimants: Vec<u32> = rows
+            .iter()
+            .filter(|row| row.occurrences().any(|id| id == path))
+            .map(|row| row.bom_row)
+            .collect();
+        // 归属来自上级或里面的候选。
+        if claimants.is_empty() {
+            claimants.push(row.bom_row);
+        }
+        waiting.entry(claimants).or_default().push(path);
+    }
+    Ok(waiting
+        .into_iter()
+        .zip(1..)
+        .map(|((claimants, paths), index)| Finding {
+            id: format!("render:{view_id}:waiting-context-{index}"),
+            severity: Severity::Review,
+            page_id: Some(page_id.to_owned()),
+            target: FieldRef::Panel {
+                id: view_id.to_owned(),
+            },
+            message: format!(
+                "参照件 {} 是 BOM 第 {} 行的待复核候选，只能用来定位，不能当作已对上的零件；请工程师在「项目设置 → 资料」复核",
+                paths.join("、"),
+                claimants
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+            expected: None,
+            actual: None,
+            sources: Vec::new(),
+        })
+        .collect())
 }
 
 fn resolved_without_choice(
@@ -652,6 +710,7 @@ mod tests {
                 part("6/2", 1),
                 part("7", 0),
             ],
+            absorbed: Vec::new(),
         };
         let hiding = |path, hidden: &[&str]| {
             let hidden: Vec<_> = hidden.iter().map(|id| (*id).to_owned()).collect();

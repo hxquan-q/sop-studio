@@ -4382,6 +4382,7 @@ mod tests {
                 lines: vec![first, competing],
 
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
         };
 

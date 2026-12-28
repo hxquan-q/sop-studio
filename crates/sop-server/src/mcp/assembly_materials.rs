@@ -436,6 +436,7 @@ mod tests {
             matches: MatchReport {
                 lines,
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
         }
     }

@@ -144,6 +144,29 @@ pub struct MatchReport {
     pub lines: Vec<BomMatch>,
     /// 没有图号、别名或同名依据的实例；只作查找线索的候选仍列在这里。
     pub unmatched_occurrences: Vec<Occurrence>,
+    /// 裁定后不再是候选、但上级仍归某行的实例，不算未匹配。只在内存里，归档没有。
+    #[serde(skip)]
+    pub absorbed: Vec<Occurrence>,
+}
+
+impl MatchReport {
+    /// 有直属实体的全部实例。裁定只改归属，不改变这份集合。
+    fn solids(&self) -> impl Iterator<Item = &str> {
+        let candidates = self
+            .lines
+            .iter()
+            .flat_map(|line| &line.candidates)
+            .map(|c| (c.occurrence_id.as_str(), c.body_count));
+        let others = self
+            .unmatched_occurrences
+            .iter()
+            .chain(&self.absorbed)
+            .map(|o| (o.occurrence_id.as_str(), o.bodies.len()));
+        candidates
+            .chain(others)
+            .filter(|(_, bodies)| *bodies > 0)
+            .map(|(id, _)| id)
+    }
 }
 
 fn key(raw: &str) -> String {
@@ -153,13 +176,16 @@ fn key(raw: &str) -> String {
         .collect()
 }
 
-/// 只差大小写、空白或分隔符的料号是同一个。
+/// 只差大小写、全半角、空白或分隔符的料号是同一个。
 pub fn same_part_no(a: &str, b: &str) -> bool {
+    let key = |raw: &str| key(&raw.chars().map(narrow).collect::<String>());
     key(a) == key(b)
 }
 
+/// 全角字符和各种横线换成对应的半角字符。
 fn narrow(c: char) -> char {
     match c {
+        '\u{2010}'..='\u{2015}' | '−' | '─' | '━' | '﹘' | '﹣' => '-',
         '！'..='～' => char::from((c as u32 - 0xfee0) as u8),
         _ => c,
     }
@@ -176,7 +202,7 @@ fn name_key(raw: &str) -> String {
         .peekable();
     while let Some(c) = chars.next() {
         if c.is_whitespace()
-            || "-_:,;/\\()[]{}、。【】·—–".contains(c)
+            || "-_:,;/\\()[]{}、。【】·".contains(c)
             || (c == '.' && !chars.peek().is_some_and(char::is_ascii_digit))
         {
             separated = true;
@@ -594,6 +620,7 @@ pub fn match_bom(
         MatchReport {
             lines,
             unmatched_occurrences,
+            absorbed: Vec::new(),
         },
         findings,
     )

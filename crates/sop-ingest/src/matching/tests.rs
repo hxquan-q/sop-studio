@@ -303,3 +303,20 @@ fn clues_never_join_or_reuse_drawing_evidence() {
     assert_eq!(clues_of(&report, 0), [("1", None)]);
     assert_eq!(clues_of(&report, 1), [("2", Some((false, true)))]);
 }
+
+#[test]
+fn part_numbers_ignore_width_and_dash_style() {
+    for same in [
+        "PART—1",
+        "ＰＡＲＴ－１",
+        "part–1",
+        "PART‑1",
+        "PART−1",
+        "PART──1",
+        "PART　1",
+    ] {
+        assert!(same_part_no("PART-1", same), "{same}");
+    }
+    assert!(!same_part_no("PART-1", "PART—2"));
+    assert!(!same_part_no("PART-1", "PART/1"));
+}

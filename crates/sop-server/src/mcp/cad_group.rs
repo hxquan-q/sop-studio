@@ -1673,6 +1673,7 @@ mod tests {
                     },
                 ],
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: Vec::new(),

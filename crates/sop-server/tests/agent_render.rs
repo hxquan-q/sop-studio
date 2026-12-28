@@ -2261,12 +2261,148 @@ async fn hiding_other_parts_cannot_single_out_an_unsettled_candidate() -> Result
     Ok(())
 }
 
+/// 候选装配里的零件被工程师否认后，藏掉别的零件或指认上级节点，画的仍是没对上的装配。
+#[tokio::test]
+async fn rejecting_the_parts_inside_does_not_free_the_candidate_assembly() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.archive(|record| {
+        let base = record["matches"]["lines"][0]["candidates"][0].clone();
+        let part = |id: &str, bodies: u32, subtree: u32| {
+            let mut part = base.clone();
+            part["occurrenceId"] = json!(id);
+            part["bodyCount"] = json!(bodies);
+            part["subtreeBodyCount"] = json!(subtree);
+            part
+        };
+        record["matches"]["lines"][0]["candidates"] = json!([
+            part("2/6", 0, 3),
+            part("2/6/1", 1, 1),
+            part("2/6/2", 1, 1),
+            part("2/6/3", 1, 1)
+        ]);
+        record["matches"]["unmatchedOccurrences"] = json!([]);
+    })?;
+    studio
+        .draft_operation(OTHER, json!({"kind":"prefabrication"}))
+        .await?;
+    studio
+        .draft_operation(
+            TARGET,
+            json!({"materials":[{"kind":"restated","operationId":OTHER,"name":"支架预制件","count":1,
+                "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02"}}]}),
+        )
+        .await?;
+    studio
+        .review_row(2, "rejected", &["2/6/1", "2/6/2", "2/6/3"])
+        .await?;
+    let table = studio.api("bom-reviews", None).await?;
+    assert_eq!(table["rows"][0]["state"], "needsReview", "{table}");
+    assert_eq!(
+        table["rows"][0]["candidates"][0]["occurrences"],
+        json!(["2/6"])
+    );
+    let designate = async |ok: bool| {
+        studio
+            .write_materials(&[(OTHER, "occurrences", "2")], ok)
+            .await
+    };
+    assert_waits_for_review(&designate(false).await?);
+
+    studio.archive(|record| {
+        record["matches"]["unmatchedOccurrences"] = ["2/7", "5"]
+            .map(|id| {
+                json!({"occurrenceId":id,"path":["PIN"],"componentName":"PIN",
+                    "bodies":["Pin"],"subtreeBodyCount":1})
+            })
+            .into();
+    })?;
+    designate(true).await?;
+    let mut hiding = order(TARGET, &["2"]);
+    hiding["order"]["hidden"] = json!(["2/7"]);
+    assert_waits_for_review(&studio.tool("render", hiding, false).await?);
+    let mut whole = order(TARGET, &[]);
+    whole["order"]["purpose"] = json!("overview");
+    whole["order"]["hidden"] = json!(["2/7", "5"]);
+    assert_waits_for_review(&studio.tool("render", whole, false).await?);
+    studio.tool("render", order(TARGET, &["2"]), true).await?;
+    Ok(())
+}
+
+/// 待复核候选可以当参照件，但出图结果要说明它是哪一行的；藏起来或工程师确认后不再提示。
+#[tokio::test]
+async fn unsettled_context_is_drawn_and_reported() -> Result {
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 1).await?;
+    // 第 2 行认定 2/6；第 3 行版次不同，候选 3/6。
+    studio.archive(|record| {
+        let mut line = record["bom"][0].clone();
+        line["row"] = json!(3);
+        line["sequence"] = json!("2");
+        line["partNo"] = json!("PART-2");
+        line["drawingNo"] = json!("BR-1200-A");
+        line["source"]["reference"] = json!("第3行");
+        let mut found = record["matches"]["lines"][0].clone();
+        found["row"] = json!(3);
+        for (found, id) in [
+            (&mut record["matches"]["lines"][0], "2/6"),
+            (&mut found, "3/6"),
+        ] {
+            let mut candidate = found["candidates"][0].clone();
+            candidate["occurrenceId"] = json!(id);
+            found["candidates"] = json!([candidate]);
+        }
+        found["candidates"][0]["basis"]["drawingNo"] = json!("BR-1200-A");
+        found["candidates"][0]["basis"]["needsConfirmation"] = json!(true);
+        found["candidates"][0]["rank"] = json!(3);
+        if let Some(lines) = record["bom"].as_array_mut() {
+            lines.push(line);
+            for line in lines {
+                line["qtyProduct"] = json!({"kind":"count","value":1});
+            }
+        }
+        if let Some(lines) = record["matches"]["lines"].as_array_mut() {
+            lines.push(found);
+        }
+    })?;
+    let table = studio.api("bom-reviews", None).await?;
+    assert_eq!(table["rows"][0]["state"], "matched", "{table}");
+    assert_eq!(table["rows"][1]["state"], "needsReview", "{table}");
+    fs::write(studio.dir.path().join("rpc.split"), b"")?;
+    let notes = async |context: &[&str], hidden: &[&str]| -> Result<Vec<String>> {
+        let mut args = order(TARGET, &["2/6"]);
+        args["order"]["context"] = json!(context);
+        args["order"]["hidden"] = json!(hidden);
+        let queued = studio.tool("render", args, true).await?;
+        let job = studio.finish(&queued["jobId"], 60).await?;
+        assert_eq!(job["state"]["kind"], "done", "{job}");
+        Ok(job["state"]["findings"]
+            .as_array()
+            .ok_or("findings")?
+            .iter()
+            .filter_map(|finding| finding["message"].as_str())
+            .filter(|message| message.contains("待复核候选"))
+            .map(str::to_owned)
+            .collect())
+    };
+    let found = notes(&["3/6"], &[]).await?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("参照件 3/6 是 BOM 第 3 行的待复核候选"),
+        "{found:?}"
+    );
+    assert!(notes(&[], &[]).await?.is_empty());
+    assert!(notes(&["3/6"], &["3/6"]).await?.is_empty());
+    studio.review_row(3, "confirmed", &["3/6"]).await?;
+    assert!(notes(&["3/6"], &[]).await?.is_empty());
+    Ok(())
+}
+
 /// 物料不能改成另一行的料号，拿本行的零件冒充；其他编辑照常。
 #[tokio::test]
 async fn a_material_cannot_take_the_part_number_of_another_bom_row() -> Result {
     let studio = with_matched_group().await?;
     studio.allocate(&[4]).await?;
-    for part_no in ["PART-1", " part-1 "] {
+    for part_no in ["PART-1", " part-1 ", "PART—1", "ＰＡＲＴ－１"] {
         let refused = studio
             .write_materials(
                 &[
