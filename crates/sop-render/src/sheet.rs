@@ -14,13 +14,14 @@ const MAX_SIDE: u32 = 4096;
 const MAX_PIXELS: u64 = 16_777_216;
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
-struct Image {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
+pub(crate) struct Image {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA。
+    pub pixels: Vec<u8>,
 }
 
-fn decode(bytes: &[u8]) -> Result<Image, RenderError> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Image, RenderError> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
@@ -83,7 +84,7 @@ fn decode(bytes: &[u8]) -> Result<Image, RenderError> {
     })
 }
 
-fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, RenderError> {
+pub(crate) fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, RenderError> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
@@ -262,6 +263,7 @@ pub fn number_axes_png(bytes: &[u8], labels: &[(usize, [u32; 2])]) -> Result<Vec
                 top as usize + 5,
                 2,
                 DIGITS[(digit - b'0') as usize],
+                [255; 4],
             );
         }
     }
@@ -311,16 +313,17 @@ fn draw_label(canvas: &mut [u8], width: u32, x: u32, y: u32, size: u32, key: &st
     let (glyph_w, glyph_h) = (5 * scale, 7 * scale);
     let left = x as usize + (size - glyph_w) / 2;
     let top = y as usize + (size - glyph_h) / 2;
-    draw_glyph(canvas, width, left, top, scale, glyph);
+    draw_glyph(canvas, width, left, top, scale, glyph, [255; 4]);
 }
 
-fn draw_glyph(
+pub(crate) fn draw_glyph(
     canvas: &mut [u8],
     width: u32,
     left: usize,
     top: usize,
     scale: usize,
     glyph: [u8; 7],
+    ink: [u8; 4],
 ) {
     for (row, bits) in glyph.iter().enumerate() {
         for col in 0..5 {
@@ -332,14 +335,14 @@ fn draw_glyph(
                     let px = left + col * scale + dx;
                     let py = top + row * scale + dy;
                     let dst = (py * width as usize + px) * 4;
-                    canvas[dst..dst + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    canvas[dst..dst + 4].copy_from_slice(&ink);
                 }
             }
         }
     }
 }
 
-const DIGITS: [[u8; 7]; 10] = [
+pub(crate) const DIGITS: [[u8; 7]; 10] = [
     [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
     [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
     [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],

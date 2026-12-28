@@ -13,8 +13,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use sop_ingest::SolidCraft;
-use sop_model::{CadCandidatePreview, CadPreviewCandidate};
-use sop_render::{PickHit, RenderError};
+use sop_model::{CadCandidateBounds, CadCandidatePreview, CadPreviewCandidate};
+use sop_render::{PickHit, RenderError, Renderer};
 use sop_store::StoreError;
 use ts_rs::TS;
 
@@ -88,6 +88,17 @@ pub struct PickRequest {
     pub step: String,
     pub origin: [f64; 3],
     pub direction: [f64; 3],
+}
+
+/// 查一个装配实例在模型里的范围。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct BoundsRequest {
+    /// 界面正在显示的模型对应的 STEP SHA-256。
+    pub step: String,
+    /// 实例路径，如 `2/6`。
+    pub occurrence: String,
 }
 
 /// 本次运行中提交过的三维预览作业，按作业号查。
@@ -335,8 +346,32 @@ pub(crate) async fn pick(
     Path(project_id): Path<String>,
     Json(request): Json<PickRequest>,
 ) -> ApiResult<Json<Option<PickHit>>> {
-    let (_, current) = model_source(&state, project_id).await?;
-    if current != request.step {
+    read_open_model(&state, project_id, request.step, move |renderer| {
+        renderer.pick_ray(request.origin, request.direction)
+    })
+    .await
+}
+
+/// `POST /api/projects/{id}/viewer/bounds`：一个装配实例的世界坐标范围。拒绝条件同 [`pick`]。
+pub(crate) async fn bounds(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Json(request): Json<BoundsRequest>,
+) -> ApiResult<Json<CadCandidateBounds>> {
+    read_open_model(&state, project_id, request.step, move |renderer| {
+        renderer.occurrence_bounds(&request.occurrence)
+    })
+    .await
+}
+
+async fn read_open_model<T: Send + 'static>(
+    state: &AppState,
+    project_id: String,
+    step: String,
+    read: impl FnOnce(&mut Renderer) -> Result<T, RenderError> + Send + 'static,
+) -> ApiResult<Json<T>> {
+    let (_, current) = model_source(state, project_id).await?;
+    if current != step {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "模型已被替换，请重新载入三维模型",
@@ -350,23 +385,20 @@ pub(crate) async fn pick(
             Err(TryLockError::WouldBlock) => {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
-                    "SolidCraft 正忙，请稍后再拾取",
+                    "SolidCraft 正忙，请稍后再试",
                 ));
             }
         };
         let open = slot
             .as_mut()
-            .filter(|open| open.sha256 == request.step && !open.renderer.is_broken())
+            .filter(|open| open.sha256 == step && !open.renderer.is_broken())
             .ok_or_else(|| {
                 ApiError::new(StatusCode::CONFLICT, "三维模型还没有在 SolidCraft 中打开")
             })?;
-        open.renderer
-            .pick_ray(request.origin, request.direction)
-            .map(Json)
-            .map_err(|e| match e {
-                RenderError::Invalid(message) => ApiError::bad_request(message),
-                other => ApiError::new(StatusCode::BAD_GATEWAY, other.to_string()),
-            })
+        read(&mut open.renderer).map(Json).map_err(|e| match e {
+            RenderError::Invalid(message) => ApiError::bad_request(message),
+            other => ApiError::new(StatusCode::BAD_GATEWAY, other.to_string()),
+        })
     })
     .await
     .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?

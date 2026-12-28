@@ -10,6 +10,5 @@ export type CadSelectionQuestion = { projectId: string, operationId: string, pag
 allocatedCount?: number, 
 /**
  * 归档的解析行及原件摘要（已登记时）；历史项目不猜测 BOM 的归档角色。
- * 若选件源自关联草稿，proposal_id 绑定其版本；重提后须重新指认。
  */
-bomEvidenceSha256: string, proposalId?: string, stepSha256: string, occurrences: Array<string>, };
+bomEvidenceSha256: string, stepSha256: string, occurrences: Array<string>, };

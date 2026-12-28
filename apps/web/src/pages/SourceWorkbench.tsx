@@ -5,17 +5,19 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import type { IngestRecord } from "../model/IngestRecord";
 import type { Project } from "../model/Project";
 import type { ReferenceImportDecision } from "../model/ReferenceImportDecision";
 import type { FolderView } from "../shell/useFolder";
+import { BomReview } from "./BomReview";
 import { FolderFeedback, FolderStatus, type RequestSourceAction } from "./SourceImportFeedback";
 import { SourceInventory } from "./SourceInventory";
 import { SourceReferenceReview, type ReferencePanelMode } from "./SourceReferenceReview";
 import { SourceUploadQueue } from "./SourceUploadQueue";
 
 
-export function SourceWorkbench({ folder, project, archived, referenceDecision, onRelocate, disabled }: {
-  folder?: FolderView; project?: Pick<Project, "id" | "folder">; archived: boolean; referenceDecision?: ReferenceImportDecision; onRelocate: () => void; disabled: boolean;
+export function SourceWorkbench({ folder, project, archived, ingest, referenceDecision, onRelocate, disabled }: {
+  folder?: FolderView; project?: Pick<Project, "id" | "folder">; archived: boolean; ingest?: IngestRecord; referenceDecision?: ReferenceImportDecision; onRelocate: () => void; disabled: boolean;
 }) {
   const statusRef = useRef<HTMLDivElement>(null);
   const requested = useRef<HTMLButtonElement>(null);
@@ -112,6 +114,7 @@ export function SourceWorkbench({ folder, project, archived, referenceDecision, 
             queue={(reviewFiles) => <SourceUploadQueue intake={folder.intake} locked={locked} focusPicker={focusPicker}
               reviewFiles={() => { folder.reload(); reviewFiles(false); }} />} />
         ) : folder ? <FolderFeedback folder={folder} locked={locked} requestAction={requestAction} /> : null}
+        {project && ingest && <BomReview key={project.id} projectId={project.id} ingest={ingest} disabled={disabled} />}
       </WorkbenchSection>
     );
   }

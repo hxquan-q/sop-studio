@@ -128,13 +128,20 @@ fn imports_real_inputs() -> TestResult {
         .flat_map(|line| &line.candidates)
         .filter(|candidate| matches!(candidate.basis, MatchBasis::Name { .. }))
         .count();
+    let similar = draft
+        .matches
+        .lines
+        .iter()
+        .flat_map(|line| &line.candidates)
+        .filter(|candidate| matches!(candidate.basis, MatchBasis::Similar { .. }))
+        .count();
     let count_review = draft
         .findings
         .iter()
         .filter(|item| item.id.ends_with(":count"))
         .count();
     println!(
-        "BOM {} 行，无候选 {empty_lines} 行，数量待核 {count_review} 行；实例共 {}，未匹配 {}（带直属几何体 {}），有歧义 {ambiguous}，仅名称的候选关系 {name_only}",
+        "BOM {} 行，无候选 {empty_lines} 行，数量待核 {count_review} 行；实例共 {}，未匹配 {}（带直属几何体 {}），有歧义 {ambiguous}，仅名称的候选关系 {name_only}，写法相近的线索 {similar}",
         draft.bom.len(),
         occurrences.len(),
         unmatched.len(),

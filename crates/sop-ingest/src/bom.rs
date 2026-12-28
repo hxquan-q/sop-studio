@@ -215,24 +215,36 @@ fn dimension_token(token: &str) -> bool {
         })
 }
 
+fn is_drawing_token(token: &str, segment: &str) -> bool {
+    token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && !dimension_token(token)
+        && token.bytes().filter(u8::is_ascii_digit).count() >= 4
+        && token.bytes().any(|b| b.is_ascii_alphabetic())
+        && (token.contains(['.', '-', '_'])
+            || !segment
+                .split_whitespace()
+                .skip(1)
+                .any(|word| word.bytes().any(|b| b.is_ascii_digit())))
+}
+
 /// 描述中的图号一般紧跟第一个反斜线；尺寸、表面处理和材质不能填作图号。
 fn drawing_segment(description: &str) -> Option<String> {
     description.split('\\').skip(1).find_map(|segment| {
-        let mut words = segment.split_whitespace();
-        let token = words.next()?;
-        if !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            || dimension_token(token)
-            || token.bytes().filter(u8::is_ascii_digit).count() < 4
-            || !token.bytes().any(|b| b.is_ascii_alphabetic())
-            || (!token.contains(['.', '-', '_'])
-                && words.any(|word| word.bytes().any(|b| b.is_ascii_digit())))
-        {
-            return None;
-        }
-        Some(token.to_owned())
+        let token = segment.split_whitespace().next()?;
+        is_drawing_token(token, segment).then(|| token.to_owned())
     })
+}
+
+/// 规格文字开头的图号，后面可以紧跟括号附注；中间提到的毛坯或借用图号不算本行图号。
+pub(crate) fn leading_drawing(specification: &str) -> Option<&str> {
+    let segment = specification.split('\\').next()?.trim_start();
+    let end = segment
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .unwrap_or(segment.len());
+    let token = &segment[..end];
+    is_drawing_token(token, segment).then_some(token)
 }
 
 fn linked_totals(sheet: &str, lines: &mut [BomLine]) -> Result<(), IngestError> {

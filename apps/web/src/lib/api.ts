@@ -1,4 +1,6 @@
 import type { Comment } from "../model/Comment";
+import type { BomReviewReport } from "../model/BomReviewReport";
+import type { BomReviewRequest } from "../model/BomReviewRequest";
 import type { CompanyLibrary } from "../model/CompanyLibrary";
 import type { Confirmation } from "../model/Confirmation";
 import type { ConfirmRequest } from "../model/ConfirmRequest";
@@ -135,6 +137,19 @@ export function omitReference(projectId: string, approval: OmitReference) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(approval),
+  });
+}
+
+export function getBomReviews(projectId: string, signal?: AbortSignal) {
+  return request<BomReviewReport>(`${projectPath(projectId)}/bom-reviews`, { signal })
+    .catch(absentOn404<BomReviewReport>);
+}
+
+export function decideBomLine(projectId: string, bomRow: number, decision: BomReviewRequest) {
+  return request<BomReviewReport>(`${projectPath(projectId)}/bom-reviews/${bomRow}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(decision),
   });
 }
 

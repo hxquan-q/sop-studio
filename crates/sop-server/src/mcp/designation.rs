@@ -1,12 +1,10 @@
-//! 校验物料行指认的 STEP 实例：路径规范、数量、BOM 候选与关联草稿范围，以及跨页唯一性。
+//! 校验物料行指认的 STEP 实例：路径规范、数量、BOM 行是否对上，以及跨页唯一性。
 
-use std::collections::HashSet;
-
-use sop_ingest::MatchBasis;
-use sop_model::{MaterialLine, MaterialProposal, MaterialRole, Page, Quantity};
+use sop_ingest::unsettled_claim;
+use sop_model::{BomLineReview, MaterialLine, MaterialRole, Page, Quantity};
 use sop_store::{IngestRecord, Result, Store, StoreError};
 
-use super::{archived_material, cad_choice::reliable, ingest, ranked_candidates};
+use super::{bom_rows, cad_choice, ingest};
 
 /// `pages` 是本次写入的工作副本：调用方每规范一格就把结果写回副本，
 /// 同一次调用里后面的格据此查重。
@@ -44,11 +42,16 @@ pub(super) fn normalize(
         }
         Err(e) => return Err(e),
     }
+    let record = ingest(store, project_id)?
+        .ok_or_else(|| StoreError::Invalid("项目没有导入记录，不能指认 STEP 实例".into()))?;
+    let rows = bom_rows(store, project_id)?;
     if matches!(&material.role, MaterialRole::Direct) {
-        let record = ingest(store, project_id)?
-            .ok_or_else(|| StoreError::Invalid("项目没有导入记录，不能指认 STEP 实例".into()))?;
-        let proposals = store.material_proposals(project_id)?;
-        check_candidates(&record, material, &proposals, &paths)?;
+        check_candidates(&record, material, &rows, &paths)?;
+    } else if let Some(row) = paths
+        .iter()
+        .find_map(|path| unsettled_claim(&rows, &record.matches, path, &[]))
+    {
+        return Err(cad_choice::unsettled(row, "指认"));
     }
     check_unique(pages, page_id, part_no, &paths)?;
     Ok(paths.join("\n"))
@@ -113,68 +116,27 @@ fn quantity_text(quantity: &Quantity) -> String {
 fn check_candidates(
     record: &IngestRecord,
     material: &MaterialLine,
-    proposals: &[MaterialProposal],
+    rows: &[BomLineReview],
     paths: &[String],
 ) -> Result<()> {
-    let Some(line) = archived_material(record, material) else {
+    let Some(line) = record.material_line(material) else {
         return Err(StoreError::Invalid(format!(
             "物料行 {} 对不上归档 BOM 行，不能指认 STEP 实例；先用 draft_operation 按 BOM 行重新分料",
             material.part_no
         )));
     };
-    let strong = |candidate: &sop_ingest::MatchCandidate| {
-        matches!(
-            candidate.basis,
-            MatchBasis::Drawing {
-                needs_confirmation: false,
-                ..
-            } | MatchBasis::ControlledAlias { .. }
-        )
-    };
-    let strong_paths = |own: bool| -> HashSet<String> {
-        record
-            .matches
-            .lines
-            .iter()
-            .filter(|other| (other.row == line.row) == own)
-            .flat_map(|other| &other.candidates)
-            .filter(|candidate| strong(candidate))
-            .filter_map(|candidate| {
-                sop_render::canonical_occurrence_path(&candidate.occurrence_id).ok()
-            })
-            .collect()
-    };
-    // 本行自己也有完整图号或受控别名时不排除：同一零件分列在几行 BOM 时仍可各自指认。
-    let own = strong_paths(true);
-    let excluded: HashSet<String> = strong_paths(false)
-        .into_iter()
-        .filter(|path| !own.contains(path))
-        .collect();
-    let mut allowed: HashSet<String> = ranked_candidates(record, line.row)
-        .into_iter()
-        .filter(|(candidate, contested)| {
-            reliable(candidate, *contested) || candidate.effective_body_count() > 0
-        })
-        .filter_map(|(candidate, _)| {
-            sop_render::canonical_occurrence_path(&candidate.occurrence_id).ok()
-        })
-        .filter(|path| !excluded.contains(path))
-        .collect();
-    for draft in proposals.iter().filter(|draft| draft.bom_row == line.row) {
-        allowed.extend(
-            draft
-                .occurrences
-                .iter()
-                .filter_map(|path| sop_render::canonical_occurrence_path(path).ok()),
-        );
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.bom_row == line.row && !row.state.is_settled())
+    {
+        return Err(cad_choice::unsettled(row, "指认"));
     }
-    for path in paths {
-        if !allowed.contains(path) {
-            return Err(StoreError::Invalid(format!(
-                "{path} 不是 BOM 第 {} 行的候选或关联草稿；未匹配的实例先用 propose_material 关联到该行",
-                line.row
-            )));
-        }
+    let settled = cad_choice::settled(rows, line.row);
+    if let Some(path) = paths.iter().find(|path| !settled.contains(path)) {
+        return Err(StoreError::Invalid(format!(
+            "{path} 不是 BOM 第 {} 行认定的 STEP 实例",
+            line.row
+        )));
     }
     Ok(())
 }
@@ -212,8 +174,12 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use sop_ingest::{BomLine, BomMatch, MatchCandidate, MatchReport};
-    use sop_model::{Actor, DocumentInfo, PageHeader, Signoff, Source, SourceKind};
+    use crate::mcp::cad_choice::judged;
+    use sop_ingest::{BomLine, MatchReport};
+    use sop_model::{
+        BomDifference, BomDifferenceField, BomMatchState, DocumentInfo, PageHeader, Signoff,
+        Source, SourceKind,
+    };
 
     fn bom_line(row: u32) -> BomLine {
         BomLine {
@@ -251,90 +217,21 @@ mod tests {
         }
     }
 
-    fn candidate(
-        occurrence: &str,
-        basis: MatchBasis,
-        body_count: usize,
-        rank: u32,
-    ) -> MatchCandidate {
-        MatchCandidate {
-            occurrence_id: occurrence.into(),
-            path: vec![occurrence.into()],
-            component: String::new(),
-            body_count,
-            subtree_body_count: body_count,
-            basis,
-            rank,
-        }
-    }
-
-    fn partial(occurrence: &str) -> MatchCandidate {
-        candidate(
-            occurrence,
-            MatchBasis::Drawing {
-                drawing_no: "D-1".into(),
-                needs_confirmation: true,
-            },
-            1,
-            3,
-        )
-    }
-
-    fn name_only(occurrence: &str) -> MatchCandidate {
-        candidate(
-            occurrence,
-            MatchBasis::Name {
-                name: "物料4".into(),
-            },
-            1,
-            4,
-        )
-    }
-
-    fn exact(occurrence: &str) -> MatchCandidate {
-        candidate(
-            occurrence,
-            MatchBasis::Drawing {
-                drawing_no: "D-1".into(),
-                needs_confirmation: false,
-            },
-            1,
-            1,
-        )
-    }
-
-    fn record(row: u32, lines: Vec<(u32, Vec<MatchCandidate>)>) -> IngestRecord {
+    fn record(row: u32) -> IngestRecord {
         IngestRecord {
             sources: Vec::new(),
             bom: vec![bom_line(row)],
             bom_fields: Vec::new(),
             bom_sheets: Vec::new(),
             matches: MatchReport {
-                lines: lines
-                    .into_iter()
-                    .map(|(row, candidates)| BomMatch { row, candidates })
-                    .collect(),
+                lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: Vec::new(),
             bom_source: None,
             reference_assessment: None,
-        }
-    }
-
-    fn proposal(row: u32, occurrences: &[&str]) -> MaterialProposal {
-        MaterialProposal {
-            id: "draft".into(),
-            project_id: "p".into(),
-            bom_row: row,
-            bom_evidence_sha256: "bom".into(),
-            step_sha256: "step".into(),
-            occurrences: occurrences.iter().map(|p| (*p).to_owned()).collect(),
-            reason: "形状一致".into(),
-            actor: Actor::Studio,
-            conversation_id: "c".into(),
-            at: "t".into(),
         }
     }
 
@@ -378,39 +275,33 @@ mod tests {
     }
 
     #[test]
-    fn partial_drawing_and_name_only_candidates_are_allowed() {
-        let record = record(4, vec![(4, vec![partial("1/2"), name_only("1/3")])]);
-        let row = material(4, MaterialRole::Direct, Quantity::Count { value: 2 });
-        assert!(check_candidates(&record, &row, &[], &["1/2".into(), "1/3".into()]).is_ok());
-    }
-
-    #[test]
-    fn exact_drawing_candidate_on_another_row_is_rejected() -> Result<()> {
-        let record = record(
-            4,
-            vec![(4, vec![name_only("2/1")]), (5, vec![exact("2/1")])],
-        );
+    fn only_instances_of_a_settled_row_can_be_designated() -> Result<()> {
+        let record = record(4);
         let row = material(4, MaterialRole::Direct, Quantity::Count { value: 1 });
-        let error = check_candidates(&record, &row, &[], &["2/1".into()])
+        let check = |rows: &[BomLineReview], path: &str| {
+            check_candidates(&record, &row, rows, &[path.to_owned()])
+        };
+        for state in [BomMatchState::Matched, BomMatchState::Confirmed] {
+            let rows = [
+                judged(4, state, &["1/2", "1/3"]),
+                judged(5, BomMatchState::Matched, &["2/1"]),
+            ];
+            assert!(check(&rows, "1/3").is_ok());
+            assert!(check(&rows, "2/1").is_err());
+        }
+        let mut waiting = judged(4, BomMatchState::NeedsReview, &["1/2"]);
+        waiting.differences = vec![BomDifference {
+            field: BomDifferenceField::Revision,
+            bom: Some("A".into()),
+            model: Some("D".into()),
+        }];
+        let error = check(&[waiting], "1/2")
             .err()
-            .ok_or_else(|| StoreError::Invalid("应当被拒绝".into()))?;
-        assert!(
-            matches!(&error, StoreError::Invalid(message) if message.contains("不是 BOM 第 4 行")),
-            "{error}"
-        );
-        let shared = self::record(4, vec![(4, vec![exact("2/1")]), (5, vec![exact("2/1")])]);
-        assert!(check_candidates(&shared, &row, &[], &["2/1".into()]).is_ok());
+            .ok_or_else(|| StoreError::Invalid("应当被拒绝".into()))?
+            .to_string();
+        assert!(error.contains("版次 BOM A，图纸 D"), "{error}");
+        assert!(check(&[judged(4, BomMatchState::NotFound, &[])], "1/2").is_err());
         Ok(())
-    }
-
-    #[test]
-    fn draft_proposal_instances_are_allowed() {
-        let record = record(4, vec![(4, vec![name_only("1/2")])]);
-        let row = material(4, MaterialRole::Direct, Quantity::Count { value: 1 });
-        assert!(check_candidates(&record, &row, &[proposal(4, &["3/9"])], &["3/9".into()]).is_ok());
-        assert!(
-            check_candidates(&record, &row, &[proposal(5, &["3/9"])], &["3/9".into()]).is_err()
-        );
     }
 
     #[test]
@@ -453,7 +344,7 @@ mod tests {
             Quantity::Count { value: 2 },
         );
         assert!(check_quantity(&restated, &["1/2".into()]).is_err());
-        let record = record(4, vec![(4, vec![partial("1/2")])]);
+        let record = record(4);
         let mut orphan = material(9, MaterialRole::Direct, Quantity::Count { value: 1 });
         orphan.sources.clear();
         let error = check_candidates(&record, &orphan, &[], &["1/2".into()])
@@ -531,28 +422,6 @@ mod tests {
         ));
         assert!(parse_paths("1/2\n1/2/3").is_err());
         Ok(())
-    }
-
-    #[test]
-    fn subassembly_candidate_with_subtree_bodies_is_allowed() {
-        let mut sub = exact("1/4");
-        sub.body_count = 0;
-        sub.subtree_body_count = 3;
-        let record = record(4, vec![(4, vec![sub])]);
-        let row = material(4, MaterialRole::Direct, Quantity::Count { value: 1 });
-        assert!(check_candidates(&record, &row, &[], &["1/4".into()]).is_ok());
-
-        let empty = candidate(
-            "1/5",
-            MatchBasis::Drawing {
-                drawing_no: "D-1".into(),
-                needs_confirmation: false,
-            },
-            0,
-            1,
-        );
-        let empty_record = self::record(4, vec![(4, vec![empty])]);
-        assert!(check_candidates(&empty_record, &row, &[], &["1/5".into()]).is_err());
     }
 
     #[test]

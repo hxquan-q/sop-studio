@@ -1,7 +1,7 @@
-import { Box3, Group, Mesh, PerspectiveCamera, Ray, Raycaster, Vector3, type Object3D } from "three";
+import { Box3, BoxGeometry, CylinderGeometry, Group, Mesh, PerspectiveCamera, Ray, Raycaster, Vector3, type Object3D } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { describe, expect, it } from "vitest";
-import { assemblyTree, glbToSolidCraft, solidCraftRay, toNdc, toSolidCraft, viewDirection, type Vec3 } from "./modelFrame";
+import { assemblyTree, findByBounds, glbToSolidCraft, solidCraftRay, toNdc, toSolidCraft, viewDirection, type Vec3 } from "./modelFrame";
 
 /** 按 glTF 2.0 二进制格式拼一个 GLB：头、JSON 块、BIN 块，各块按 4 字节对齐。 */
 function glb(json: object, bin: Uint8Array): ArrayBuffer {
@@ -181,5 +181,51 @@ describe("装配树", () => {
     expect(tree.map((node) => node.name)).toEqual(["总装:1"]);
     expect(tree[0]!.children.map((node) => node.name)).toEqual(["壳体:1"]);
     expect(tree[0]!.children[0]!.children).toEqual([]);
+  });
+});
+
+describe("按包围盒认实例", () => {
+  const bounds = (min: Vec3, max: Vec3) => new Box3(new Vector3(...min), new Vector3(...max));
+
+  /** 两根斜放的圆柱（轴线在 XY 平面内，与 Y 成 45°），一组由两块方块拼成的子装配。 */
+  function scene() {
+    const root = new Group();
+    const rod = new CylinderGeometry(5, 5, 100, 12);
+    const [first, second] = ([0, 60] as const).map((x) => {
+      const mesh = new Mesh(rod);
+      mesh.rotation.z = Math.PI / 4;
+      mesh.position.set(x, 0, 0);
+      root.add(mesh);
+      return mesh;
+    });
+    const group = new Group();
+    for (const x of [-10, 10]) {
+      const block = new Mesh(new BoxGeometry(20, 20, 20));
+      block.position.x = x;
+      group.add(block);
+    }
+    group.position.set(0, 500, 0);
+    root.add(group);
+    root.updateMatrixWorld(true);
+    return { root, first, second, group };
+  }
+
+  it("斜放的圆柱按精确盒认出，离散网格略小于精确几何也算", () => {
+    const { root, first, second } = scene();
+    // 半径 5、长 100 的圆柱斜 45°，精确半宽 (50 + 5)/√2。
+    const half = 55 / Math.SQRT2;
+    expect(findByBounds(root, bounds([-half, -half, -5], [half, half, 5]))).toBe(first);
+    expect(findByBounds(root, bounds([60 - half, -half, -5], [60 + half, half, 5]))).toBe(second);
+  });
+
+  it("目标是子装配时认出组节点", () => {
+    const { root, group } = scene();
+    expect(findByBounds(root, bounds([-20, 490, -10], [20, 510, 10]))).toBe(group);
+  });
+
+  it("没有吻合的节点时不猜", () => {
+    const { root } = scene();
+    expect(findByBounds(root, bounds([-20, 480, -10], [20, 510, 10]))).toBeUndefined();
+    expect(findByBounds(root, bounds([1000, 1000, 1000], [1010, 1010, 1010]))).toBeUndefined();
   });
 });

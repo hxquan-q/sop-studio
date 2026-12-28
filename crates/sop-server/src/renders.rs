@@ -22,7 +22,7 @@ use ts_rs::TS;
 
 use crate::error::ApiError;
 use crate::imports::job_number;
-use crate::mcp::cad_choice::{self, RenderCheck, RenderSelectionProof};
+use crate::mcp::cad_choice::{self, RenderCheck, RenderSelectionProof, Scene};
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::viewer;
 
@@ -528,15 +528,14 @@ pub(crate) async fn queue(
         for target in &mut order.focus {
             target.occurrence = parse(&target.occurrence)?;
         }
-        for path in order.hidden.iter_mut().flatten() {
+        for path in order.context.iter_mut().chain(&mut order.hidden).flatten() {
             *path = parse(path)?;
         }
         Some((
             agent.cid.clone(),
             agent.turn_id.clone(),
             agent.operation_id.clone(),
-            order.focus.clone(),
-            order.hidden.clone().unwrap_or_default(),
+            order.clone(),
         ))
     } else {
         None
@@ -547,7 +546,7 @@ pub(crate) async fn queue(
             StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
             _ => StoreError::Invalid(RenderFailureCode::SourceUnavailable.reason().into()),
         })?;
-        let agent_selection = if let Some((cid, turn_id, operation_id, focus, hidden)) = selection {
+        let agent_selection = if let Some((cid, turn_id, operation_id, order)) = selection {
             if page.operation_id != operation_id {
                 return Err(StoreError::Conflict(
                     "目标工序已变更，请重新核对并出图".into(),
@@ -562,8 +561,12 @@ pub(crate) async fn queue(
                 &id,
                 &page,
                 &file.sha256,
-                &focus,
-                &hidden,
+                Scene {
+                    purpose: order.purpose,
+                    focus: &order.focus,
+                    context: order.context.as_deref().unwrap_or_default(),
+                    hidden: order.hidden.as_deref().unwrap_or_default(),
+                },
             )? {
                 RenderCheck::Ready(proof) => proof,
                 RenderCheck::NeedsConfirmation(scope) => {
@@ -891,21 +894,26 @@ fn run(
             .requests
             .first()
             .ok_or(RenderFailureCode::SelectionChanged)?;
+        let refused = |error| match error {
+            StoreError::Invalid(_) | StoreError::Conflict(_) | StoreError::NotFound(_) => {
+                RenderFailureCode::SelectionChanged
+            }
+            _ => RenderFailureCode::StorageUnavailable,
+        };
         let RenderCheck::Ready(actual) = cad_choice::check_render(
             &store,
             &selection.cid,
             &work.project_id,
             &page,
             &work.sha256,
-            &request.focus,
-            &request.hidden,
+            Scene {
+                purpose: request.purpose,
+                focus: &request.focus,
+                context: &request.context,
+                hidden: &request.hidden,
+            },
         )
-        .map_err(|error| match error {
-            StoreError::Invalid(_) | StoreError::Conflict(_) | StoreError::NotFound(_) => {
-                RenderFailureCode::SelectionChanged
-            }
-            _ => RenderFailureCode::StorageUnavailable,
-        })?
+        .map_err(refused)?
         else {
             return Err(RenderFailureCode::SelectionChanged);
         };
@@ -916,6 +924,17 @@ fn run(
         if actual.needs_publish_digest() {
             verify_step(&step_at_publish, &work.sha256)?;
         }
+        findings.extend(
+            cad_choice::waiting_context(
+                &store,
+                &work.project_id,
+                &work.page_id,
+                &request.view_id,
+                &request.context,
+                &request.hidden,
+            )
+            .map_err(refused)?,
+        );
     }
     let mut attached_panels = Vec::with_capacity(panels.len());
     for panel in panels {

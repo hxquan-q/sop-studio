@@ -10,6 +10,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { Comment } from "../model/Comment";
+import type { IngestRecord } from "../model/IngestRecord";
 import type { Page } from "../model/Page";
 import type { ReferenceImportDecision } from "../model/ReferenceImportDecision";
 import type { Project } from "../model/Project";
@@ -156,7 +157,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   pages: Page[];
   assetUrl?: (path: string) => string;
   comments?: Comment[];
-  sources?: { folder?: FolderView; archived: boolean; referenceDecision?: ReferenceImportDecision; onRelocate: () => void; disabled: boolean };
+  sources?: { folder?: FolderView; archived: boolean; ingest?: IngestRecord; referenceDecision?: ReferenceImportDecision; onRelocate: () => void; disabled: boolean };
 }) {
   const [filter, setFilter] = useState<StateKind | null>(null);
   const [query, setQuery] = useState("");

@@ -897,12 +897,12 @@ fn cancel_in_map(jobs: &Jobs, id: &str) -> ApiResult<(ImportJob, CancelToken)> {
     Ok((entry.job.clone(), entry.cancel.clone()))
 }
 
-/// `GET /api/projects/{id}/ingest`：新建时保存的 BOM、实例匹配和发现项。
+/// `GET /api/projects/{id}/ingest`：新建时保存的 BOM、实例匹配和发现项，匹配里带上工程师的裁定。
 pub(crate) async fn ingest_record(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<IngestRecord>> {
-    with_store(&state, move |s| s.ingest_record(&id))
+    with_store(&state, move |s| s.reviewed_ingest(&id))
         .await
         .map(Json)
 }

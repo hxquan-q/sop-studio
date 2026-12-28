@@ -25,9 +25,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sop_ingest::{BomLine, MatchBasis, MatchCandidate};
 use sop_model::{
-    Actor, AnswerChoice, ArtifactKind, AskOption, ChatEvent, ChatMode, Comment, CommentState,
-    EventBody, FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialAttr, MaterialLine,
-    MaterialRole, OperationKind, Page, ProjectPatch, SelectorRole, Severity, Source,
+    Actor, AnswerChoice, ArtifactKind, AskOption, BomLineReview, ChatEvent, ChatMode, Comment,
+    CommentState, EventBody, FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialAttr,
+    MaterialLine, MaterialRole, OperationKind, Page, ProjectPatch, SelectorRole, Severity, Source,
     StudioArtifact, SubAgentInfo, SubAgentScope, TaskState, ToolBlockCode, ToolOutcome, ViewSource,
     WorkState, WorkbookArtifact,
 };
@@ -467,6 +467,11 @@ const TOOLS: &[ToolDef] = &[
         description: "按物理接触与对齐孔串把多个小 BOM 行（或种子实例）聚合成独立的复合结构实例簇，供 STEP 拍平或跨节点分布时整组定位并做无背景隔离渲染。用 exclude 排除腔体/大底板可将整机多处同款结构拆成独立分组；返回每组覆盖情况（matchedRows/missingRows）、未纳入的物理近邻（extraNeighbors）以及可直接试拍的 isolatedPreviewReuse。结果只是几何线索，不替代分料或身份裁定。",
     },
     ToolDef {
+        name: "cad_bom_views",
+        access: Access::Main,
+        description: "传 1 至 8 行生产 BOM 的行号，在 STEP 整机里标出对得上的行并出图：一张定位图，每行一张局部放大（最多四张，其余行列在 detailOmittedRows），每行一种颜色，图上的圈和标签写 BOM 行号，双圈是局部放大的那一件。半透明的是被挡住的部分，visible 按像素逐件判定。rows 逐行给出 state：matched 是图号和件数都对上，confirmed 是工程师确认过，这两种才出图；needsReview 是有候选但对不上，notFound 是没有候选，都不出图，一行也没对上就只返回清单。遇到 needsReview，把 differences 原样告诉工程师，请他在「项目设置 → 资料」确认并等他答复；不得改用别的行，不得用 cad_group 等工具绕过，也不得替他确认。unassigned 是还没归到任何行的组件名和件数，仅供人参考。只有工程师要求看候选长什么样时才传 candidateRow，它只画那一行的候选。只生成预览，不挂工序。",
+    },
+    ToolDef {
         name: "assembly_materials",
         access: Access::All,
         description: "按 pageId 查本工序分料、已明确的 STEP 路径、候选争用和待指认项。组装配图时按物料区分，不把候选总数当本工序用量。",
@@ -539,12 +544,12 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "view_image",
         access: Access::All,
-        description: "看本项目的图片。path 传工序配图路径，或用 artifactSha256 回看 cad_gallery、cad_assembly_views、cad_group_views、cad_tightening_route 或 cad_review_site 的一张归档图，两者只传一项。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
+        description: "看本项目的图片。path 传工序配图路径，或用 artifactSha256 回看 cad_gallery、cad_assembly_views、cad_bom_views、cad_group_views、cad_tightening_route 或 cad_review_site 的一张归档图，两者只传一项。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
     },
     ToolDef {
         name: "write_page",
         access: Access::Drafter,
-        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。文字段按条分 index 写（0, 1, 2...，不要自带「1、」序号，系统自动编号）；工具按件分 seq 写（1, 2, 3...，每行一件「名称 × 数量」）。每格都要写理由；改数量或工艺参数必须附出处，没有出处就别写，改用 ask 问工程师。物料的 occurrences 目标写本工序该物料对应的 STEP 实例路径（每行一个，数量等于本工序用量），须附出处，理由里分开实测与推测。HSF 要求、静电防护要求按工程师在本对话里的答复写时，填 answer（问题的 questionId），记为工程师裁定；答复说「无」的也要写「未勾选」，否则仍算未裁定。",
+        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。文字段按条分 index 写（0, 1, 2...，不要自带「1、」序号，系统自动编号）；工具按件分 seq 写（1, 2, 3...，每行一件「名称 × 数量」）。每格都要写理由；改数量或工艺参数必须附出处，没有出处就别写，改用 ask 问工程师。物料的 occurrences 目标写本工序该物料对应的 STEP 实例路径（每行一个，数量等于本工序用量；只接受 bom 的 matchState 为 matched 或 confirmed 的行认定的实例），须附出处，理由里分开实测与推测。HSF 要求、静电防护要求按工程师在本对话里的答复写时，填 answer（问题的 questionId），记为工程师裁定；答复说「无」的也要写「未勾选」，否则仍算未裁定。",
     },
     ToolDef {
         name: "draft_operation",
@@ -709,6 +714,7 @@ fn input_schema(name: &str) -> Value {
         | "cad_assembly_groups"
         | "cad_assembly_graph" => cad_inspect::schema(name),
         "cad_group" => cad_group::schema(),
+        "cad_bom_views" => cad_preview::bom_views::schema(),
         "cad_preview" => cad_preview::schema(),
         "assembly_materials" => assembly_materials::schema(),
         "cad_assembly_views" => cad_preview::assembly_schema(),
@@ -839,7 +845,7 @@ fn input_schema(name: &str) -> Value {
         "view_image" => object(
             json!({
                 "path": text("相对项目目录的路径，如 media/A05-0.png；与 artifactSha256 二选一"),
-                "artifactSha256": {"type":"string","pattern":"^[a-f0-9]{64}$","description":"cad_gallery 的 views[].sha256，不是 STEP 摘要"},
+                "artifactSha256": {"type":"string","pattern":"^[a-f0-9]{64}$","description":"cad_gallery、cad_bom_views 等返回的 views[].sha256，不是 STEP 摘要"},
                 "crop": {
                     "type": "object",
                     "description": "可选：按原图像素范围裁剪后返回 PNG，只支持 PNG 图片",
@@ -1001,6 +1007,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_review_site" => "标记装配复核位置",
         "cad_clearance" => "检查干涉与间距",
         "cad_group" => "聚合复合结构实例",
+        "cad_bom_views" => "按 BOM 行出图",
         "cad_preview" => "试拍工序视图",
         "import_findings" => "查导入待核项",
         "library" => "查公司库",
@@ -2572,7 +2579,7 @@ async fn dispatch(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output>
 }
 
 fn ingest(store: &Store, pid: &str) -> sop_store::Result<Option<IngestRecord>> {
-    match store.ingest_record(pid) {
+    match store.reviewed_ingest(pid) {
         Ok(record) => Ok(Some(record)),
         Err(StoreError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
@@ -2587,20 +2594,17 @@ fn require_ingest(store: &Store, pid: &str) -> sop_store::Result<IngestRecord> {
     })
 }
 
-fn archived_material<'a>(record: &'a IngestRecord, material: &MaterialLine) -> Option<&'a BomLine> {
-    if !matches!(material.role, MaterialRole::Direct) {
-        return None;
+/// 生产 BOM 逐行的判定。没有导入记录或 STEP 时没有判定。
+fn bom_rows(store: &Store, pid: &str) -> sop_store::Result<Vec<BomLineReview>> {
+    match store.bom_review_report(pid) {
+        Ok(report) => Ok(report.rows),
+        Err(StoreError::NotFound(_)) => Ok(Vec::new()),
+        Err(e) => Err(e),
     }
-    // 必须能回到已分料的唯一 BOM 来源；相同料号、名称或显示顺序不构成关联。
-    let mut matches = record
-        .bom
-        .iter()
-        .filter(|line| line.part_no == material.part_no && material.sources.contains(&line.source));
-    let line = matches.next()?;
-    // build_materials 固定首项为实际物料行，后续的分料依据可由 Agent 填写。
-    (matches.next().is_none() && material.sources.first() == Some(&line.source)).then_some(line)
 }
 
+/// 每个候选是否被别的行以同级或更强的依据争用。工程师确认过的不再算争用；
+/// 确认给同一零件的另一个加工状态，也不影响本行。
 fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, bool)> {
     let mut best_other = HashMap::new();
     for c in record
@@ -2608,7 +2612,18 @@ fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, b
         .lines
         .iter()
         .filter(|line| line.row != row)
-        .flat_map(|line| &line.candidates)
+        .flat_map(|line| line.candidates.iter().map(|c| (line.row, c)))
+        .filter(|(other, c)| {
+            !matches!(c.basis, MatchBasis::Confirmed { .. })
+                || !sop_ingest::same_part(
+                    &record.bom,
+                    &record.matches,
+                    row,
+                    *other,
+                    &c.occurrence_id,
+                )
+        })
+        .map(|(_, c)| c)
     {
         best_other
             .entry(c.occurrence_id.as_str())
@@ -2624,9 +2639,17 @@ fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, b
         .map(|c| {
             (
                 c,
-                best_other
-                    .get(c.occurrence_id.as_str())
-                    .is_some_and(|&rank| rank <= c.rank),
+                !matches!(c.basis, MatchBasis::Confirmed { .. })
+                    && (best_other
+                        .get(c.occurrence_id.as_str())
+                        .is_some_and(|&rank| rank <= c.rank)
+                        || sop_ingest::confirmed_elsewhere(
+                            &record.bom,
+                            &record.matches,
+                            row,
+                            &c.occurrence_id,
+                        )
+                        .is_some()),
             )
         })
         .collect()
@@ -2658,23 +2681,19 @@ fn selection_material_evidence(
 ) -> Value {
     let matches: Vec<Value> = record.into_iter().flat_map(|record| {
         page.materials.iter().filter_map(move |material| {
-            let line = archived_material(record, material)?;
+            let line = record.material_line(material)?;
             if material.occurrences.iter().any(|path| path == occurrence) {
                 return Some(json!({"seq": material.seq, "bomRow": line.row, "basis": "recordedOccurrence"}));
             }
-            let (basis, rank) = record.matches.lines.iter()
-                .filter(|entry| entry.row == line.row)
-                .flat_map(|entry| &entry.candidates)
-                .filter(|entry| entry.occurrence_id == occurrence && entry.effective_body_count() != 0)
-                .find_map(|entry| match entry.basis {
-                    MatchBasis::Drawing { needs_confirmation: false, .. } => Some(("exactDrawingCandidate", entry.rank)),
-                    MatchBasis::ControlledAlias { .. } => Some(("controlledAliasCandidate", entry.rank)),
+            let (basis, contested) = ranked_candidates(record, line.row)
+                .into_iter()
+                .filter(|(entry, _)| entry.occurrence_id == occurrence && entry.effective_body_count() != 0)
+                .find_map(|(entry, contested)| match entry.basis {
+                    MatchBasis::Drawing { needs_confirmation: false, .. } => Some(("exactDrawingCandidate", contested)),
+                    MatchBasis::ControlledAlias { .. } => Some(("controlledAliasCandidate", contested)),
+                    MatchBasis::Confirmed { .. } => Some(("engineerConfirmedCandidate", contested)),
                     _ => None,
                 })?;
-            let contested = record.matches.lines.iter()
-                .filter(|entry| entry.row != line.row)
-                .flat_map(|entry| &entry.candidates)
-                .any(|other| other.occurrence_id == occurrence && other.rank <= rank);
             Some(json!({"seq": material.seq, "bomRow": line.row, "basis": basis, "contested": contested}))
         })
     }).collect();
@@ -3002,44 +3021,31 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     "remark": line.remark,
                 })
             };
-            let mut by_row = HashMap::<_, Vec<_>>::new();
-            let mut best = HashMap::new();
-            for matched in &record.matches.lines {
-                for c in &matched.candidates {
-                    by_row.entry(matched.row).or_default().push(c);
-                    // 竞争关系按整份归档计算，不能因关键词或分页隐藏另一条同级候选。
-                    let (rank, owner) = best
-                        .entry(c.occurrence_id.as_str())
-                        .or_insert((c.rank, Some(matched.row)));
-                    if c.rank < *rank {
-                        (*rank, *owner) = (c.rank, Some(matched.row));
-                    } else if c.rank == *rank && *owner != Some(matched.row) {
-                        *owner = None;
-                    }
-                }
-            }
+            let reviewed = bom_rows(store, pid)?;
             let mut items = Vec::new();
             for line in &record.bom {
                 let proposal = proposals.iter().find(|p| p.bom_row == line.row);
-                let row_candidates = by_row.get(&line.row).into_iter().flatten().copied();
+                // 竞争关系按整份归档计算，不能因关键词或分页隐藏另一条同级候选。
+                let row_candidates = ranked_candidates(&record, line.row);
                 if let Some(path) = &occurrence
-                    && !row_candidates.clone().any(|c| &c.occurrence_id == path)
+                    && !row_candidates.iter().any(|(c, _)| &c.occurrence_id == path)
                     && !proposal.is_some_and(|p| p.occurrences.contains(path))
                 {
                     continue;
                 }
                 let prefix = format!("bom:{}:", line.row);
                 let paths: std::collections::HashSet<_> = row_candidates
-                    .clone()
-                    .map(|c| c.occurrence_id.as_str())
+                    .iter()
+                    .map(|(c, _)| c.occurrence_id.as_str())
                     .collect();
                 let candidates: Vec<Value> = row_candidates
-                    .filter(|c| {
+                    .into_iter()
+                    .filter(|(c, _)| {
                         occurrence
                             .as_ref()
                             .is_none_or(|path| &c.occurrence_id == path)
                     })
-                    .map(|c| {
+                    .map(|(c, contested)| {
                         let ancestor = c
                             .occurrence_id
                             .match_indices('/')
@@ -3049,7 +3055,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                         json!({
                             "occurrenceId": c.occurrence_id,
                             "ancestorCandidate": ancestor,
-                            "contested": best[c.occurrence_id.as_str()].1 != Some(line.row),
+                            "contested": contested,
                             "bodyCount": c.body_count,
                             "subtreeBodyCount": c.effective_body_count(),
                             "isAssembly": c.is_assembly(),
@@ -3076,6 +3082,10 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 let mut item = line_item(None, line);
                 if let Some(proposal) = proposal {
                     item["materialProposal"] = json!(proposal);
+                }
+                if let Some(review) = reviewed.iter().find(|review| review.bom_row == line.row) {
+                    item["matchState"] = json!(review.state);
+                    item["differences"] = json!(review.differences);
                 }
                 item["candidates"] = json!(candidates);
                 item["findings"] = json!(findings);
@@ -3344,7 +3354,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let material_row = |material| {
                 record
                     .as_ref()
-                    .and_then(|record| archived_material(record, material))
+                    .and_then(|record| record.material_line(material))
             };
             let mut out = json!({
                 "pageId": page.id,
@@ -3360,6 +3370,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             } else {
                 Vec::new()
             };
+            let rows = bom_rows(store, pid)?;
+            let review_for = |row: u32| rows.iter().find(|review| review.bom_row == row);
             let proposal_for = |row: u32| proposals.iter().find(|p| p.bom_row == row);
             if let Some(seq) = a.material_seq {
                 let material = page
@@ -3376,6 +3388,9 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 };
                 out["materialSeq"] = json!(seq);
                 out["bomRow"] = json!(line.map(|line| line.row));
+                let review = line.and_then(|line| review_for(line.row));
+                out["matchState"] = json!(review.map(|review| review.state));
+                out["differences"] = json!(review.map(|review| &review.differences));
                 out["candidates"] = chunk(candidates, a.offset);
                 let can_read_choice = match &ctx.role {
                     SeatRole::Main => true,
@@ -3390,8 +3405,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 if step_available
                     && can_read_choice
                     && let Some(record) = &record
-                    && let Some(scope) =
-                        cad_choice::scope(store, pid, page, record, seq, &proposals)?
+                    && let Some(scope) = cad_choice::scope(store, pid, page, record, seq, &rows)?
                 {
                     confirmed = cad_choice::confirmed(store, &ctx.cid, &scope)?;
                 }
@@ -3422,6 +3436,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                             "occurrences": m.occurrences,
                             "bomRow": line.map(|line| line.row),
                             "candidateCount": candidate_count,
+                            "matchState": line.and_then(|l| review_for(l.row)).map(|review| review.state),
                             "proposedCount": line.and_then(|l| proposal_for(l.row)).map(|p|p.occurrences.len()),
                         })
                     })
@@ -3600,28 +3615,34 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let mut cells = Vec::with_capacity(asked);
             let mut pages = None;
             for c in a.cells {
-                let after = match &c.target {
-                    FieldRef::Material {
-                        part_no,
-                        attr: MaterialAttr::Occurrences,
-                    } => {
-                        let pages = match &mut pages {
-                            Some(pages) => pages,
-                            None => pages.insert(store.pages(pid)?),
-                        };
-                        let after = designation::normalize(
-                            store, pid, pages, &a.page_id, part_no, &c.value,
-                        )?;
-                        if let Some(line) = pages
-                            .iter_mut()
-                            .find(|p| p.id == a.page_id)
-                            .and_then(|p| p.materials.iter_mut().find(|m| &m.part_no == part_no))
-                        {
+                let after = if let FieldRef::Material {
+                    part_no,
+                    attr: attr @ (MaterialAttr::PartNo | MaterialAttr::Occurrences),
+                } = &c.target
+                {
+                    let pages = match &mut pages {
+                        Some(pages) => pages,
+                        None => pages.insert(store.pages(pid)?),
+                    };
+                    let after = if *attr == MaterialAttr::Occurrences {
+                        designation::normalize(store, pid, pages, &a.page_id, part_no, &c.value)?
+                    } else {
+                        c.value
+                    };
+                    if let Some(line) = pages
+                        .iter_mut()
+                        .find(|p| p.id == a.page_id)
+                        .and_then(|p| p.materials.iter_mut().find(|m| &m.part_no == part_no))
+                    {
+                        if *attr == MaterialAttr::Occurrences {
                             line.occurrences = after.lines().map(str::to_owned).collect();
+                        } else {
+                            line.part_no = after.trim().to_owned();
                         }
-                        after
                     }
-                    _ => c.value,
+                    after
+                } else {
+                    c.value
                 };
                 cells.push(DraftCell {
                     target: c.target,
@@ -3824,47 +3845,39 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 let page = store.page(pid, &selection.page_id)?;
                 ctx.may_touch(&page.operation_id)?;
                 let record = require_ingest(store, pid)?;
-                let proposals = store.material_proposals(pid)?;
-                let scope = cad_choice::scope(
-                    store,
-                    pid,
-                    &page,
-                    &record,
-                    selection.material_seq,
-                    &proposals,
-                )?
-                .ok_or_else(|| {
-                    StoreError::Invalid("没有待指认的计件物料、多个可靠实例或关联草稿".into())
-                })?;
+                let rows = bom_rows(store, pid)?;
+                let seq = selection.material_seq;
+                let Some(scope) = cad_choice::scope(store, pid, &page, &record, seq, &rows)? else {
+                    let waiting = page
+                        .materials
+                        .iter()
+                        .find(|m| m.seq == seq)
+                        .and_then(|m| record.material_line(m))
+                        .and_then(|line| rows.iter().find(|row| row.bom_row == line.row))
+                        .filter(|row| !row.state.is_settled());
+                    return Err(waiting.map_or_else(
+                        || StoreError::Invalid("没有待指认的计件物料或多个可靠实例".into()),
+                        |row| cad_choice::unsettled(row, "选件"),
+                    ));
+                };
                 if !cad_choice::source_matches(store, &scope) {
                     return Err(StoreError::Conflict(
                         "归档 STEP 与导入记录不一致，请恢复原件后再指认".into(),
                     ));
                 }
-                let proposal = proposals
-                    .iter()
-                    .find(|p| Some(&p.id) == scope.proposal_id.as_ref());
                 if scope.occurrences.len() > 24 {
-                    return Err(StoreError::Invalid(if proposal.is_some() {
-                        "关联草稿超过 24 个实例，请核对工序位置，缩小待选范围后重提草稿".into()
-                    } else {
-                        "STEP 实例候选较多，请工程师在工序页直接指认".into()
-                    }));
+                    return Err(StoreError::Invalid(
+                        "STEP 实例候选较多，请工程师在工序页直接指认".into(),
+                    ));
                 }
                 let options = cad_choice::options(&scope);
-                let mut question = format!(
+                let question = format!(
                     "工序 {:?} 的物料第 {} 项（BOM 第 {} 行）分配 {} 件，请指认这张图要突出显示的 STEP 实例。",
                     page.header.operation_code,
                     scope.material_seq,
                     scope.bom_row,
                     scope.allocated_count.unwrap_or(1)
                 );
-                if let Some(p) = proposal {
-                    question.push_str(&format!(
-                        "候选来自 Agent 关联草稿，仅指认本图焦点。Agent 依据：{}",
-                        p.reason
-                    ));
-                }
                 (question, options, Some(scope), Actor::Studio)
             } else {
                 if prompt.is_empty() {
@@ -4369,11 +4382,12 @@ mod tests {
                 lines: vec![first, competing],
 
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
         };
 
         assert!(
-            archived_material(&record, &material).is_none(),
+            record.material_line(&material).is_none(),
             "料号和名字都一样也不能认作同一来源"
         );
 
@@ -4381,15 +4395,16 @@ mod tests {
         supplement.reference = "附表!B2".into();
         material.sources = vec![supplement, source.clone()];
         assert!(
-            archived_material(&record, &material).is_none(),
+            record.material_line(&material).is_none(),
             "用量依据不能把附表同料号伪装成主表物料"
         );
         material.sources = vec![source.clone()];
 
         assert_eq!(
-            archived_material(&record, &material).map(|line| line.row),
+            record.material_line(&material).map(|line| line.row),
             Some(2)
         );
+        material.part_no = "RENAMED".into();
 
         bom.row = 3;
 
@@ -4399,9 +4414,10 @@ mod tests {
 
         material.sources.push(bom.source);
 
-        assert!(
-            archived_material(&record, &material).is_none(),
-            "不能随意择一行"
+        assert_eq!(
+            record.material_line(&material).map(|line| line.row),
+            Some(2),
+            "改料号或在依据里引用别的行，都不改变来自哪一行"
         );
 
         let details = material_candidates(&record, 2);
@@ -4510,6 +4526,7 @@ mod tests {
             assert!(!tools.contains(&"cad_review_site"));
             assert!(tools.contains(&"cad_assembly_groups"));
             assert!(!tools.contains(&"cad_group_views"));
+            assert!(!tools.contains(&"cad_bom_views"));
             assert!(!tools.contains(&"cad_tightening_route"));
             assert!(!tools.contains(&"cad_route_draft"));
             assert!(!tools.contains(&"cad_insertion_path"));

@@ -1,4 +1,4 @@
-import { Matrix4, Raycaster, Vector2, Vector3, type Camera, type Object3D } from "three";
+import { Box3, Matrix4, Mesh, Raycaster, Vector2, Vector3, type Camera, type Object3D } from "three";
 
 export type Vec3 = [number, number, number];
 
@@ -63,4 +63,35 @@ export function assemblyTree(object: Object3D): TreeNode[] {
   const children = object.children.flatMap(assemblyTree);
   const name: unknown = object.userData.name;
   return typeof name === "string" && name ? [{ id: object.id, name, children }] : children;
+}
+
+/** 后端的包围盒按精确几何算，显示网格是离散的，两者的偏差在对角线的这个比例以内才算同一个实例。 */
+const BOUNDS_TOLERANCE = 0.02;
+
+/** 逐顶点算出的世界包围盒；粗盒已在累计范围内的网格不会再撑大它，跳过。 */
+function preciseBox(node: Object3D): Box3 {
+  const box = new Box3();
+  const part = new Box3();
+  node.traverse((object) => {
+    if (object instanceof Mesh && !box.containsBox(part.setFromObject(object))) box.union(part.setFromObject(object, true));
+  });
+  return box;
+}
+
+/** 世界包围盒与 `bounds` 最吻合的节点，可能是子装配；都不够吻合时为 `undefined`。 */
+export function findByBounds(root: Object3D, bounds: Box3): Object3D | undefined {
+  let least = bounds.getSize(new Vector3()).length() * BOUNDS_TOLERANCE;
+  const inner = bounds.clone().expandByScalar(-least);
+  const rough = new Box3();
+  let found: Object3D | undefined;
+  root.traverse((node) => {
+    // 粗盒总比精确盒大，套不住的不必逐顶点算。
+    if (!rough.setFromObject(node).containsBox(inner)) return;
+    const box = preciseBox(node);
+    const off = Math.max(...box.min.sub(bounds.min).toArray().map(Math.abs), ...box.max.sub(bounds.max).toArray().map(Math.abs));
+    if (off >= least) return;
+    least = off;
+    found = node;
+  });
+  return found;
 }

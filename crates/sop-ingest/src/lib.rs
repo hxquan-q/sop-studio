@@ -21,7 +21,11 @@ use ts_rs::TS;
 
 pub use assembly::{Occurrence, read_defined_occurrences, read_occurrences};
 pub use bom::{BomBook, BomField, BomLine, BomSheet, read_bom};
-pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
+pub use matching::{
+    BomMatch, Judgement, MatchBasis, MatchCandidate, MatchReport, apply_reviews,
+    confirmed_elsewhere, judge_bom, match_bom, only_unsettled_shown, refresh_matches, same_part,
+    same_part_no, unassigned_components, unsettled_claim,
+};
 pub use office_format::{CompoundExcelFormat, classify_compound_excel};
 pub use reference_directory::{REFERENCE_ROUTE_DRAFT, ReferenceDirectory, reference_directory};
 pub use route::{RouteDraft, read_route, read_route_csv, recognize_route};

@@ -1,7 +1,8 @@
 //! 只读列出工序页各物料的实例依据：已登记路径、可靠候选、争用、关联草稿和待指认状态。
 
 use super::*;
-use sop_model::{FieldRef, MaterialAttr, Quantity};
+use sop_ingest::unsettled_claim;
+use sop_model::{BomLineReview, BomMatchState, FieldRef, MaterialAttr, Quantity};
 
 pub(super) mod graph_route;
 pub(super) mod group_route;
@@ -83,7 +84,7 @@ pub(super) fn allocation(
             continue;
         }
         for m in &page.materials {
-            let source = archived_material(&record, m).map(|l| l.row);
+            let source = record.material_line(m).map(|l| l.row);
             let registered = registered_paths(m);
             let current = registered
                 .iter()
@@ -117,6 +118,8 @@ pub(super) fn basis_name(basis: &MatchBasis) -> &'static str {
         } => "partialDrawing",
         MatchBasis::ControlledAlias { .. } => "controlledAlias",
         MatchBasis::Name { .. } => "nameOnly",
+        MatchBasis::Similar { .. } => "similarText",
+        MatchBasis::Confirmed { .. } => "engineerConfirmed",
     }
 }
 
@@ -133,16 +136,6 @@ fn candidate_entry(candidate: &MatchCandidate) -> Value {
     })
 }
 
-fn is_weak_basis(basis: &MatchBasis) -> bool {
-    matches!(
-        basis,
-        MatchBasis::Drawing {
-            needs_confirmation: true,
-            ..
-        } | MatchBasis::Name { .. }
-    )
-}
-
 #[derive(Default)]
 struct CandidateLists {
     reliable: Vec<String>,
@@ -152,25 +145,24 @@ struct CandidateLists {
     contested_total: usize,
 }
 
-/// 与 cad_choice::choices 同一口径：有实体（或含子件实体的子装配）、未争用、完整图号或受控别名。
-fn candidates(record: &IngestRecord, row: u32) -> CandidateLists {
-    let mut lists = CandidateLists::default();
+/// 可靠实例只取该行的判定结论；其余有实体的候选分为争用和待核。
+fn candidates(record: &IngestRecord, rows: &[BomLineReview], row: u32) -> CandidateLists {
+    let mut lists = CandidateLists {
+        reliable: cad_choice::settled(rows, row),
+        ..CandidateLists::default()
+    };
     for (candidate, is_contested) in ranked_candidates(record, row) {
-        if candidate.effective_body_count() > 0 {
-            if is_contested {
-                lists.contested.push(candidate_entry(candidate));
-            } else if is_weak_basis(&candidate.basis) {
-                lists.weak.push(candidate_entry(candidate));
-            }
-        }
-        if cad_choice::reliable(candidate, is_contested)
-            && let Ok(path) = sop_render::canonical_occurrence_path(&candidate.occurrence_id)
+        if candidate.effective_body_count() == 0
+            || lists.reliable.contains(&candidate.occurrence_id)
         {
-            lists.reliable.push(path);
+            continue;
+        }
+        if is_contested {
+            lists.contested.push(candidate_entry(candidate));
+        } else {
+            lists.weak.push(candidate_entry(candidate));
         }
     }
-    lists.reliable.sort_unstable();
-    lists.reliable.dedup();
     lists.weak_total = lists.weak.len();
     lists.contested_total = lists.contested.len();
     lists.weak.truncate(LISTED_CANDIDATES);
@@ -178,7 +170,10 @@ fn candidates(record: &IngestRecord, row: u32) -> CandidateLists {
     lists
 }
 
-fn designation_draft<'a>(targets: impl IntoIterator<Item = &'a FieldRef>, part_no: &str) -> bool {
+pub(super) fn designation_draft<'a>(
+    targets: impl IntoIterator<Item = &'a FieldRef>,
+    part_no: &str,
+) -> bool {
     targets.into_iter().any(|target| {
         matches!(
             target,
@@ -203,29 +198,23 @@ fn insufficient(reason: &'static str) -> Resolution {
     }
 }
 
-/// 本行 STEP 候选的分级结果，决定没有可靠实例时的 reason。
-#[derive(Debug, Clone, Copy)]
-struct Found<'a> {
-    reliable: &'a [String],
-    weak: bool,
-    contested: bool,
-}
-
+/// `registered` 为假表示页上登记的实例有的已不被 BOM 判定认可。
 fn resolution(
-    registered: bool,
+    registered: Option<bool>,
     step_available: bool,
     has_line: bool,
     qty: &Quantity,
-    found: Found<'_>,
-    has_proposal: bool,
+    (match_state, reliable): (Option<BomMatchState>, &[String]),
     designated: bool,
 ) -> Resolution {
-    let Found {
-        reliable,
-        weak: has_weak,
-        contested: has_contested,
-    } = found;
-    if registered {
+    if match_state == Some(BomMatchState::NeedsReview) {
+        return Resolution {
+            status: "needsReview",
+            pending: true,
+            reason: None,
+        };
+    }
+    if registered == Some(true) {
         return Resolution {
             status: "registered",
             pending: false,
@@ -243,14 +232,6 @@ fn resolution(
         Quantity::Count { value } if *value > 0 => Some(*value),
         _ => None,
     };
-    // 草稿即使只有一个实例或正好全量分配，也要等工程师指认，不能按已选处理。
-    if has_proposal {
-        return Resolution {
-            status: "draft",
-            pending: count.is_some(),
-            reason: None,
-        };
-    }
     if !step_available {
         return insufficient("stepUnavailable");
     }
@@ -265,14 +246,13 @@ fn resolution(
         });
     };
     match reliable.len() {
-        0 => insufficient(if has_weak {
-            "onlyWeakCandidates"
-        } else if has_contested {
-            "noReliableInstance"
-        } else {
-            "noCandidates"
-        }),
+        0 => insufficient("noCandidates"),
         n if n < count as usize => insufficient("tooFewReliableInstances"),
+        _ if registered == Some(false) => Resolution {
+            status: "needsDesignation",
+            pending: true,
+            reason: None,
+        },
         1 => Resolution {
             status: "uniqueReliable",
             pending: false,
@@ -312,22 +292,34 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
     } else {
         Vec::new()
     };
+    let rows = bom_rows(store, pid)?;
     let drafts = store.page_drafts(pid, &a.page_id)?;
     let mut items = Vec::with_capacity(page.materials.len());
     for material in &page.materials {
         let registered = registered_paths(material);
         let line = record
             .as_ref()
-            .and_then(|record| archived_material(record, material));
+            .and_then(|record| record.material_line(material));
         let proposal =
             line.and_then(|line| proposals.iter().find(|draft| draft.bom_row == line.row));
+        // 没有自己的 BOM 行时，登记的实例可能还是未对上行的候选。
+        let review = match line {
+            Some(line) => rows.iter().find(|row| row.bom_row == line.row),
+            None => record.as_ref().and_then(|record| {
+                registered
+                    .iter()
+                    .find_map(|path| unsettled_claim(&rows, &record.matches, path, &[]))
+            }),
+        };
+        let drafted =
+            designation_draft(drafts.iter().map(|draft| &draft.target), &material.part_no);
         let lists = match (step_available, record.as_ref(), line) {
-            (true, Some(record), Some(line)) => candidates(record, line.row),
+            (true, Some(record), Some(line)) => candidates(record, &rows, line.row),
             _ => CandidateLists::default(),
         };
         let scope = match (step_available, record.as_ref(), line) {
             (true, Some(record), Some(_)) => {
-                cad_choice::scope(store, pid, page, record, material.seq, &proposals)?
+                cad_choice::scope(store, pid, page, record, material.seq, &rows)?
             }
             _ => None,
         };
@@ -336,16 +328,15 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
             None => None,
         };
         let state = resolution(
-            !registered.is_empty(),
+            (!registered.is_empty()).then(|| {
+                line.is_none_or(|line| {
+                    cad_choice::registered(material, line.row, &rows) == registered
+                })
+            }),
             step_available,
             line.is_some(),
             &material.qty_page,
-            Found {
-                reliable: &lists.reliable,
-                weak: lists.weak_total > 0,
-                contested: lists.contested_total > 0,
-            },
-            proposal.is_some(),
+            (review.map(|review| review.state), &lists.reliable),
             confirmed.is_some(),
         );
         let CandidateLists {
@@ -363,18 +354,18 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
             "qtyPage": &material.qty_page,
             "qtyProduct": &material.qty_product,
             "bomRow": line.map(|line| line.row),
+            "reviewRow": review.map(|review| review.bom_row),
             "drawingNo": line.and_then(|line| line.drawing_no.as_deref()),
             "specification": line.and_then(|line| line.specification.as_deref()),
+            "matchState": review.map(|review| review.state),
+            "differences": review.map(|review| &review.differences),
             "occurrences": registered,
             "reliable": reliable,
             "weak": weak,
             "weakTotal": weak_total,
             "contested": contested,
             "contestedTotal": contested_total,
-            "designationDraft": designation_draft(
-                drafts.iter().map(|draft| &draft.target),
-                &material.part_no,
-            ),
+            "designationDraft": drafted,
             "materialProposal": proposal,
             "cadSelection": &confirmed,
             "status": state.status,
@@ -394,6 +385,7 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::cad_choice::judged;
     use sop_ingest::{BomMatch, MatchCandidate, MatchReport};
 
     fn paths(items: &[&str]) -> Vec<String> {
@@ -444,6 +436,7 @@ mod tests {
             matches: MatchReport {
                 lines,
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
         }
     }
@@ -472,35 +465,37 @@ mod tests {
             },
         ]);
 
-        let seven = candidates(&record, 7);
+        let rows = [
+            judged(7, BomMatchState::Matched, &["2/2"]),
+            judged(8, BomMatchState::NeedsReview, &["2/2", "2/3", "2/6"]),
+        ];
+        let listed = |entries: &[Value]| -> Vec<(String, String)> {
+            entries
+                .iter()
+                .map(|e| [&e["occurrence"], &e["basis"]].map(|v| v.as_str().unwrap_or_default()))
+                .map(|[occurrence, basis]| (occurrence.to_owned(), basis.to_owned()))
+                .collect()
+        };
+        let pair = |occurrence: &str, basis: &str| (occurrence.to_owned(), basis.to_owned());
+
+        let seven = candidates(&record, &rows, 7);
         assert_eq!(seven.reliable, paths(&["2/2"]));
         assert_eq!(seven.weak_total, 1);
-        assert_eq!(seven.weak.len(), 1);
-        assert_eq!(seven.weak[0]["occurrence"], "2/4");
-        assert_eq!(seven.weak[0]["basis"], "nameOnly");
+        assert_eq!(listed(&seven.weak), [pair("2/4", "nameOnly")]);
         assert_eq!(seven.weak[0]["bodyCount"], 1);
         assert_eq!(seven.weak[0]["rank"], 4);
         assert_eq!(seven.weak[0]["path"], "装配 / 垫片");
         assert_eq!(seven.contested_total, 1);
-        assert_eq!(seven.contested.len(), 1);
-        assert_eq!(seven.contested[0]["occurrence"], "2/3");
-        assert_eq!(seven.contested[0]["basis"], "exactDrawing");
-        assert_eq!(seven.contested[0]["bodyCount"], 1);
-        assert_eq!(seven.contested[0]["rank"], 2);
-        assert_eq!(seven.contested[0]["path"], "2/3");
+        assert_eq!(listed(&seven.contested), [pair("2/3", "exactDrawing")]);
 
-        let eight = candidates(&record, 8);
-        assert_eq!(eight.reliable, paths(&["2/3"]));
-        assert_eq!(eight.contested_total, 1);
-        assert_eq!(eight.contested.len(), 1);
-        assert_eq!(eight.contested[0]["occurrence"], "2/2");
-        assert_eq!(eight.contested[0]["path"], "2/2");
-        assert_eq!(eight.weak_total, 1);
-        assert_eq!(eight.weak.len(), 1);
-        assert_eq!(eight.weak[0]["occurrence"], "2/6");
-        assert_eq!(eight.weak[0]["basis"], "partialDrawing");
-        assert_eq!(eight.weak[0]["rank"], 3);
-        assert_eq!(eight.weak[0]["path"], "2/6");
+        // 图号一致但整行没对上，不能列为可靠。
+        let eight = candidates(&record, &rows, 8);
+        assert!(eight.reliable.is_empty());
+        assert_eq!(listed(&eight.contested), [pair("2/2", "exactDrawing")]);
+        assert_eq!(
+            listed(&eight.weak),
+            [pair("2/3", "exactDrawing"), pair("2/6", "partialDrawing")]
+        );
     }
 
     #[test]
@@ -525,7 +520,8 @@ mod tests {
             },
         ]);
 
-        let one = candidates(&record, 1);
+        let rows = [judged(1, BomMatchState::Matched, &["3/3"])];
+        let one = candidates(&record, &rows, 1);
         assert_eq!(one.reliable, paths(&["3/3"]));
         assert_eq!(one.weak_total, 0);
         assert!(one.weak.is_empty());
@@ -557,16 +553,12 @@ mod tests {
             },
         ]);
 
-        let one = candidates(&record, 1);
+        let one = candidates(&record, &[], 1);
         assert_eq!(one.weak_total, 0);
         assert_eq!(one.contested_total, 30);
         assert_eq!(one.contested.len(), 24);
 
-        let two = candidates(&record, 2);
-        assert_eq!(two.reliable.len(), 30);
-        assert_eq!(two.contested_total, 0);
-
-        let three = candidates(&record, 3);
+        let three = candidates(&record, &[], 3);
         assert_eq!(three.weak_total, 30);
         assert_eq!(three.weak.len(), 24);
         assert_eq!(three.contested_total, 0);
@@ -601,294 +593,135 @@ mod tests {
 
     #[test]
     fn resolution_matches_the_render_entry_states() {
-        let one = Quantity::Count { value: 1 };
-        let two = Quantity::Count { value: 2 };
-        let zero = Quantity::Count { value: 0 };
+        use BomMatchState::{Confirmed, Matched, NeedsReview, NotFound};
+        let count = |value| Quantity::Count { value };
         let measured = Quantity::Measured {
             value: 1.0,
             unit: "g".into(),
         };
-        let a = "2/4".to_owned();
-        let b = "2/5".to_owned();
-
-        let at = |status, pending, reason| Resolution {
+        let at = |status, pending| Resolution {
             status,
             pending,
-            reason,
+            reason: None,
         };
-        assert_eq!(
+        let none: &[&str] = &[];
+
+        let resolve = |registered, state, reliable: &[&str], designated| {
             resolution(
-                true,
-                false,
-                false,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                true,
-                true
-            ),
-            at("registered", false, None)
-        );
-        assert_eq!(
-            resolution(
-                false,
+                registered,
                 true,
                 true,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                false,
-                true
-            ),
-            at("designated", false, None)
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                true,
-                false
-            ),
-            at("draft", true, None)
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &zero,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                true,
-                false
-            ),
-            at("draft", false, None)
-        );
-        assert_eq!(
-            resolution(
-                false,
-                false,
-                true,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("insufficient", false, Some("stepUnavailable"))
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                false,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("insufficient", false, Some("noBomRow"))
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &measured,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("insufficient", false, Some("notCounted"))
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &zero,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("insufficient", false, Some("zeroAllocated"))
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("insufficient", false, Some("noCandidates"))
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: false,
-                    contested: true
-                },
-                false,
-                false
-            ),
-            at("insufficient", false, Some("noReliableInstance"))
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: true,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("insufficient", false, Some("onlyWeakCandidates"))
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &one,
-                Found {
-                    reliable: &[],
-                    weak: true,
-                    contested: true
-                },
-                false,
-                false
-            ),
-            at("insufficient", false, Some("onlyWeakCandidates"))
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &one,
-                Found {
-                    reliable: &paths(&["2/4"]),
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("uniqueReliable", false, None)
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &two,
-                Found {
-                    reliable: &paths(&["2/4", "2/5"]),
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("allAllocated", false, None)
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &one,
-                Found {
-                    reliable: &paths(&["2/4", "2/5"]),
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            at("needsDesignation", true, None)
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &two,
-                Found {
-                    reliable: std::slice::from_ref(&a),
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
-            ),
-            insufficient("tooFewReliableInstances")
-        );
-        assert_eq!(
-            resolution(
-                false,
-                true,
-                true,
-                &one,
-                Found {
-                    reliable: &[a, b],
-                    weak: false,
-                    contested: false
-                },
-                false,
-                false
+                &count(1),
+                (Some(state), &paths(reliable)),
+                designated,
             )
-            .status,
-            "needsDesignation"
+        };
+        // 判定先于页上的登记和对话里的选件。
+        for state in [Matched, Confirmed] {
+            assert_eq!(
+                resolve(Some(true), state, &["2/4"], false),
+                at("registered", false)
+            );
+            assert_eq!(
+                resolve(None, state, &["2/4", "2/5"], true),
+                at("designated", false)
+            );
+            assert_eq!(
+                resolve(Some(false), state, &["2/4"], false),
+                at("needsDesignation", true)
+            );
+        }
+        for registered in [None, Some(true), Some(false)] {
+            assert_eq!(
+                resolve(registered, NeedsReview, none, true),
+                at("needsReview", true)
+            );
+        }
+        assert_eq!(
+            resolve(Some(false), NotFound, none, false),
+            insufficient("noCandidates")
         );
+        for (step, line, qty, state, reliable, wanted) in [
+            (
+                false,
+                true,
+                count(1),
+                None,
+                none,
+                insufficient("stepUnavailable"),
+            ),
+            (true, false, count(1), None, none, insufficient("noBomRow")),
+            (
+                true,
+                true,
+                measured,
+                Some(Matched),
+                &["2/4"][..],
+                insufficient("notCounted"),
+            ),
+            (
+                true,
+                true,
+                count(0),
+                Some(Matched),
+                &["2/4"],
+                insufficient("zeroAllocated"),
+            ),
+            (
+                true,
+                true,
+                count(1),
+                Some(NotFound),
+                none,
+                insufficient("noCandidates"),
+            ),
+            (
+                true,
+                true,
+                count(1),
+                Some(NeedsReview),
+                none,
+                at("needsReview", true),
+            ),
+            (
+                true,
+                true,
+                count(1),
+                Some(Matched),
+                &["2/4"],
+                at("uniqueReliable", false),
+            ),
+            (
+                true,
+                true,
+                count(2),
+                Some(Matched),
+                &["2/4", "2/5"],
+                at("allAllocated", false),
+            ),
+            (
+                true,
+                true,
+                count(1),
+                Some(Confirmed),
+                &["2/4", "2/5"],
+                at("needsDesignation", true),
+            ),
+            (
+                true,
+                true,
+                count(2),
+                Some(Confirmed),
+                &["2/4"],
+                insufficient("tooFewReliableInstances"),
+            ),
+        ] {
+            assert_eq!(
+                resolution(None, step, line, &qty, (state, &paths(reliable)), false),
+                wanted,
+                "{state:?} {qty:?}"
+            );
+        }
     }
 
     #[test]

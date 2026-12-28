@@ -7,6 +7,7 @@
 
 mod artifacts;
 mod author;
+mod bom_review;
 mod chat;
 mod comments;
 mod create;
@@ -25,6 +26,7 @@ mod store;
 mod views;
 
 pub use author::{RecipeMaterial, RecipeUpdate};
+pub use bom_review::NO_CANDIDATES;
 pub use chat::{
     ConversationActivity, ConversationMatch, ConversationUpdate, DraftCell, NewTask,
     OperationDraft, StoreModelUsage, StoreUsage, TaskChange,

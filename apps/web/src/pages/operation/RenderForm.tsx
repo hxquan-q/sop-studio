@@ -221,6 +221,7 @@ export function RenderForm({ page, ingest, slots, start, close, fill, currentVie
               {candidates.map((candidate) => <option key={candidate.occurrenceId} value={`${bomRow}:${candidate.occurrenceId}`}>
                 {candidate.path.slice(1).join(" / ") || candidate.path[0]} · {candidate.occurrenceId}
                 {candidate.basis.kind === "name" ? "（仅名称匹配）"
+                  : candidate.basis.kind === "similar" ? "（写法相近）"
                   : candidate.basis.kind === "drawing" && candidate.basis.needsConfirmation ? "（核对版次）" : ""}
               </option>)}
             </optgroup>)}

@@ -8,11 +8,11 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
-    Actor, AnswerChoice, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride, FieldRef,
-    Finding, FlowStep, HeaderField, JobState, LedgerTask, MaterialAttr, MaterialRole, ModelRef,
-    Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED, Severity, Source,
-    SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn, TurnOutcome,
-    UserMessage, WriteState,
+    Actor, AnswerChoice, BomReviewVerdict, ChatEvent, ChatMode, Conversation, EventBody,
+    FieldOverride, FieldRef, Finding, FlowStep, HeaderField, JobState, LedgerTask, MaterialAttr,
+    MaterialLine, MaterialRole, ModelRef, Operation, OperationKind, Page, PageWrite, Quantity,
+    RENDER_RESTART_UNCONFIRMED, Severity, Source, SourceKind, SubAgentInfo, SubAgentState,
+    TaskState, TextSection, Turn, TurnOutcome, UserMessage, WriteState,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1399,6 +1399,29 @@ impl Store {
                 _ => {}
             }
         }
+        // 工程师确认了对应实例，这一行关于图号、名称和归属的待核项随之了结；件数相等时才了结件数。
+        let reviews = self.current_bom_reviews(pid)?;
+        if !reviews.is_empty() {
+            let record = self.ingest_record(pid)?;
+            for review in reviews {
+                let row = review.bom_row;
+                let confirmed = review.occurrences(BomReviewVerdict::Confirmed).count();
+                if confirmed == 0 {
+                    continue;
+                }
+                settled.extend(
+                    ["drawing-variant", "name-only", "ambiguous"]
+                        .map(|code| format!("bom:{row}:{code}")),
+                );
+                if let Some(Quantity::Count { value }) = record
+                    .bom_line(None, row)
+                    .and_then(|line| line.qty_product.as_ref())
+                    && usize::try_from(*value).ok() == Some(confirmed)
+                {
+                    settled.insert(format!("bom:{row}:count"));
+                }
+            }
+        }
         Ok(settled)
     }
 
@@ -1473,6 +1496,30 @@ impl Store {
             let Some(before) = field_value(&page, &cell.target, &f) else {
                 return Err(StoreError::Invalid("这个位置不能用文字修改".into()));
             };
+            // 指认草稿按料号登记，改了料号就对不上是给哪行物料写的。
+            if let FieldRef::Material {
+                part_no,
+                attr: MaterialAttr::PartNo,
+            } = &cell.target
+                && cell.after.trim() != before.trim()
+                && page
+                    .materials
+                    .iter()
+                    .any(|m| m.part_no == *part_no && !m.occurrences.is_empty())
+            {
+                return Err(StoreError::Invalid(format!(
+                    "物料 {part_no} 已登记 STEP 实例，不能改料号；换物料用 draft_operation 重新分料"
+                )));
+            }
+            if let FieldRef::Material {
+                part_no,
+                attr: MaterialAttr::PartNo,
+            } = &cell.target
+                && cell.after.trim() != before.trim()
+                && let Some(material) = page.materials.iter().find(|m| m.part_no == *part_no)
+            {
+                self.check_part_no(id, material, cell.after.trim())?;
+            }
             let ruling = match &cell.answer {
                 Some(question) => Some(self.answer_basis(&cid, &cell.target, question)?),
                 None => None,
@@ -1542,6 +1589,23 @@ impl Store {
         }
         tx.commit()?;
         Ok(writes)
+    }
+
+    /// Agent 不能把物料改成别的 BOM 行的料号：来源仍是原来那一行，会拿原行的零件冒充另一行。
+    fn check_part_no(&self, id: &str, material: &MaterialLine, part_no: &str) -> Result<()> {
+        let record = match self.ingest_record(id) {
+            Ok(record) => record,
+            // 从成品 SOP 导入的项目没有导入记录。
+            Err(StoreError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        match record.foreign_part_no(material, part_no) {
+            Some(line) => Err(StoreError::Invalid(format!(
+                "{part_no} 是 BOM {}的料号，物料 {} 不是从那一行分来的，不能改成它；换物料用 draft_operation 重新分料",
+                line.source.reference, material.part_no
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// 一格所照的工程师答复，作为工程师裁定的依据。只有 HSF 要求和静电防护要求能这样裁定；

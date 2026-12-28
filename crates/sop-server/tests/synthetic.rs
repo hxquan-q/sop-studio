@@ -3630,6 +3630,8 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     assert!(!names.iter().any(|n| n == "cad_tightening_route"));
     assert!(main.iter().any(|n| n == "cad_group_views"));
     assert!(!names.iter().any(|n| n == "cad_group_views"));
+    assert!(main.iter().any(|n| n == "cad_bom_views"));
+    assert!(!names.iter().any(|n| n == "cad_bom_views"));
     for tool in [
         "cad_assembly_groups",
         "cad_assembly_graph",

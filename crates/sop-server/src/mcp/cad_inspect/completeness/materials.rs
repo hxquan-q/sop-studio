@@ -67,6 +67,9 @@ pub(super) fn identify(
             specs.insert(line.row, spec);
         }
         for (c, contested) in ranked_candidates(record, line.row) {
+            if matches!(c.basis, sop_ingest::MatchBasis::Similar { .. }) {
+                continue;
+            }
             claimed
                 .entry(&c.occurrence_id)
                 .or_default()

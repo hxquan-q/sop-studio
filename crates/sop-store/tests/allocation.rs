@@ -88,6 +88,7 @@ fn ingested_bom_is_reconciled_when_a_revision_is_audited() -> TestResult {
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: Vec::new(),
@@ -171,6 +172,7 @@ fn over_allocation_names_the_operations_holding_the_quantity() -> TestResult {
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: Vec::new(),
@@ -244,6 +246,7 @@ fn other_bom_sheet_rows_are_allocated_by_sheet_and_row() -> TestResult {
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: Vec::new(),
@@ -365,6 +368,7 @@ fn check_reports_an_empty_panel_when_a_material_has_a_step_instance() -> TestRes
                     }],
                 }],
                 unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
             },
             allocations: Vec::new(),
             findings: Vec::new(),

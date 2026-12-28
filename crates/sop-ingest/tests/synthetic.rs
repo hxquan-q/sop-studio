@@ -478,7 +478,7 @@ fn export_version_allows_one_final_dash_without_losing_the_drawing_revision() ->
         .collect();
     for (label, revision_a, bare) in [
         ("PRT7321-A_V100-:1", Some(1), Some(3)),
-        ("PRT7321-B_V100-", None, Some(3)),
+        ("PRT7321-B_V100-", Some(3), Some(3)),
         ("PRT7321_V2-", Some(3), Some(1)),
         ("PRT7321_V2--", None, None),
         ("PRT7321_V2-_copy", None, None),

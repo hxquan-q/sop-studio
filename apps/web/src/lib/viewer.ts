@@ -1,4 +1,6 @@
 import { projectPath, request } from "./api";
+import type { BoundsRequest } from "../model/BoundsRequest";
+import type { CadCandidateBounds } from "../model/CadCandidateBounds";
 import type { PickHit } from "../model/PickHit";
 import type { PickRequest } from "../model/PickRequest";
 import type { ViewerJob } from "../model/ViewerJob";
@@ -23,5 +25,14 @@ export function pickInstance(projectId: string, ray: PickRequest) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(ray),
+  });
+}
+
+export function instanceBounds(projectId: string, target: BoundsRequest, signal?: AbortSignal) {
+  return request<CadCandidateBounds>(`${projectPath(projectId)}/viewer/bounds`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(target),
+    signal,
   });
 }

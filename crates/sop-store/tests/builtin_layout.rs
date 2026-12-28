@@ -45,6 +45,7 @@ fn draft(id: &str) -> Result<ProductDraft, Box<dyn Error>> {
         matches: MatchReport {
             lines: Vec::new(),
             unmatched_occurrences: Vec::new(),
+            absorbed: Vec::new(),
         },
         allocations: Vec::new(),
         findings: Vec::new(),

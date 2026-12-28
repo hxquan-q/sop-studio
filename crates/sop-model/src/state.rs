@@ -149,7 +149,7 @@ pub enum MaterialAttr {
     Name,
     QtyPage,
     QtyProduct,
-    /// 本工序这行物料对应的 STEP 实例完整路径，按行分隔；Agent 写入为草稿，工程师确认后作为出图选件依据；不写入工作簿单元格。
+    /// 本工序这行物料对应的 STEP 实例完整路径，按行分隔；Agent 写入为草稿，出图时只认 BOM 行当前认定的实例；不写入工作簿单元格。
     Occurrences,
 }
 

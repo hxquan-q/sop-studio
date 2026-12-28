@@ -183,6 +183,10 @@ enum Request {
     Geometry(cad_query::Query),
     Inspect(cad_inspect::Query),
     Cluster(cad_group::GroupArgs),
+    BomViews(
+        cad_preview::bom_views::Args,
+        Option<cad_preview::bom_views::Prepared>,
+    ),
     Preview(Box<cad_preview::Prepared>),
     Gallery(Vec<cad_preview::Subject>),
 }
@@ -195,6 +199,17 @@ struct Inspection {
 }
 
 impl Request {
+    fn draws(&self) -> bool {
+        matches!(
+            self,
+            Self::Preview(_)
+                | Self::Gallery(_)
+                | Self::Group(..)
+                | Self::Review(_)
+                | Self::BomViews(..)
+        )
+    }
+
     fn inspection_key(&self) -> Option<(String, usize)> {
         match self {
             Self::Inspect(cad_inspect::Query::Completeness(a)) if a.graph => {
@@ -264,6 +279,9 @@ impl Request {
             | "cad_assembly_groups"
             | "cad_assembly_graph" => cad_inspect::parse(name, args).map(Self::Inspect),
             "cad_group" => cad_group::parse(args).map(Self::Cluster),
+            "cad_bom_views" => {
+                cad_preview::bom_views::parse(args).map(|args| Self::BomViews(args, None))
+            }
             _ => Err(RenderError::Invalid("未知的几何查询".into())),
         }
     }
@@ -274,10 +292,9 @@ impl Request {
         record: Option<&IngestRecord>,
         step: &FsPath,
         proposals: &[sop_model::MaterialProposal],
-        source: (&str, &str),
+        origin: cad_preview::Origin<'_>,
         evidence: (Option<&Value>, Option<&tool_envelope::Envelope>),
     ) -> Result<Inspection, RenderError> {
-        let (pid, sha) = source;
         let (review, envelope) = evidence;
         let result = match self {
             Self::Access(q) => {
@@ -305,8 +322,7 @@ impl Request {
                 if let Some(page) = route_page {
                     let (meta, artifact, png) = cad_preview::tightening::render(
                         renderer,
-                        pid,
-                        sha,
+                        origin,
                         group,
                         &request.inspection_id,
                         page,
@@ -322,7 +338,7 @@ impl Request {
                 }
                 let mut views = Vec::new();
                 let mut artifacts = Vec::new();
-                for (meta, artifact, png) in cad_preview::group_views(renderer, pid, sha, group)? {
+                for (meta, artifact, png) in cad_preview::group_views(renderer, origin, group)? {
                     views.push(meta);
                     artifacts.push((artifact, png));
                 }
@@ -361,8 +377,7 @@ impl Request {
                     .map(|v| v * f64::from(target.direction.unwrap_or(1)));
                 let (mut meta, artifact, png) = cad_preview::review_site(
                     renderer,
-                    pid,
-                    sha,
+                    origin,
                     &target.focus,
                     target.point,
                     direction,
@@ -406,8 +421,19 @@ impl Request {
                 }
             }
             Self::Cluster(args) => cad_group::run(renderer, args, record, proposals)?,
+            Self::BomViews(args, prepared) => {
+                let prepared = prepared
+                    .ok_or_else(|| RenderError::Invalid("没有读到生产 BOM 的复核结果".into()))?;
+                let (meta, artifacts) =
+                    cad_preview::bom_views::run(renderer, args, &prepared, origin)?;
+                return Ok(Inspection {
+                    meta,
+                    artifacts,
+                    preview: None,
+                });
+            }
             Self::Preview(prepared) => {
-                let (meta, png) = cad_preview::run(renderer, &prepared)?;
+                let (meta, png) = cad_preview::run(renderer, &prepared, origin.claims)?;
                 return Ok(Inspection {
                     meta,
                     preview: Some(png),
@@ -418,7 +444,7 @@ impl Request {
                 let mut entries = Vec::with_capacity(subjects.len());
                 let mut artifacts = Vec::with_capacity(subjects.len());
                 for subject in subjects {
-                    let (meta, artifact, png) = subject.render(renderer, pid, sha)?;
+                    let (meta, artifact, png) = subject.render(renderer, origin)?;
                     entries.push(meta);
                     artifacts.push((artifact, png));
                 }
@@ -863,7 +889,23 @@ fn explore(
     };
     // 精查的就绪信号延迟到结果缓存后，冷开和求交合用一次后台通知。
     let fit = target.is_some();
-    let ready = if cold || fit {
+    let bom_report = if let Request::BomViews(args, _) = &request {
+        let report = app
+            .store
+            .lock()
+            .map_err(|_| ApiError::internal("项目存储不可用"))?
+            .bom_review_report(pid)?;
+        if let Some(mut listed) =
+            cad_preview::bom_views::listing(args, &report).map_err(engine_error)?
+        {
+            listed["stepSha256"] = json!(sha);
+            return Ok(Output::json(listed));
+        }
+        Some(report)
+    } else {
+        None
+    };
+    let ready = if cold || fit || bom_report.is_some() {
         Some(ready)
     } else {
         let _ = ready.send(());
@@ -911,6 +953,11 @@ fn explore(
             }
         },
     )?;
+    if let (Request::BomViews(_, prepared), Some(report)) = (&mut request, bom_report) {
+        *prepared = Some(
+            cad_preview::bom_views::prepare(&mut open.renderer, report).map_err(engine_error)?,
+        );
+    }
     let warming = !fit && ready.is_some_and(|sender| sender.send(()).is_err());
     let mut evidence = None;
     let result = if warming {
@@ -940,6 +987,15 @@ fn explore(
         if let Some((path, offset)) = &target {
             evidence = Some(fit_key(pid, (path, *offset), record.as_ref())?);
         }
+        let claims = if request.draws() {
+            let store = app
+                .store
+                .lock()
+                .map_err(|_| ApiError::internal("项目存储不可用"))?;
+            cad_preview::Claims::load(&store, pid)?
+        } else {
+            cad_preview::Claims::default()
+        };
         let (state, ctx, caller) = (app.clone(), scope.clone(), seat.clone());
         let outcome = open.renderer.with_cancellation(
             move || {
@@ -960,7 +1016,11 @@ fn explore(
                     record.as_ref(),
                     open.step.as_path(),
                     &proposals,
-                    (pid, &sha),
+                    cad_preview::Origin {
+                        project: pid,
+                        sha256: &sha,
+                        claims: &claims,
+                    },
                     (
                         open.completeness.as_ref().map(|p| &p.meta),
                         envelope.as_ref(),

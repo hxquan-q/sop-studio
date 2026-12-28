@@ -3,8 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
+use sop_ingest::apply_reviews;
 use sop_model::{Actor, MaterialProposal, MaterialProposalDraft};
 
+use crate::bom_review::overruled;
 use crate::folder::digest;
 use crate::store::{now, to_json};
 use crate::{IngestRecord, Result, Store, StoreError, sha256_hex};
@@ -32,7 +34,7 @@ impl Store {
             return Err(StoreError::Invalid("缺少材料关联的判断理由".into()));
         }
 
-        let (record, step_sha256) = self.material_sources(id)?;
+        let (mut record, step_sha256) = self.material_sources(id)?;
         if step_sha256 != proposal.step_sha256 {
             return Err(StoreError::Conflict(
                 "调查所用 STEP 不是当前归档原件".into(),
@@ -55,6 +57,17 @@ impl Store {
             conversation_id: cid.to_owned(),
             at: now()?,
         };
+        let reviews = self.current_bom_reviews(id)?;
+        if !draft.occurrences.is_empty()
+            && reviews
+                .iter()
+                .any(|review| overruled(review, draft.bom_row, &draft.occurrences))
+        {
+            return Err(StoreError::Conflict(
+                "工程师已经裁定过该行或这些实例，不能再用草稿改动；请把依据告诉工程师".into(),
+            ));
+        }
+        apply_reviews(&mut record.matches, &reviews);
         let others = current.iter().filter(|p| p.bom_row != draft.bom_row);
         check_claims(&record, others.chain([&draft]))?;
         tx.execute(
@@ -72,7 +85,7 @@ impl Store {
         if drafts.is_empty() {
             return Ok(drafts);
         }
-        let (record, step_sha256) =
+        let (mut record, step_sha256) =
             self.material_sources(project_id)
                 .map_err(|error| match error {
                     StoreError::NotFound(_) | StoreError::Io { .. } => {
@@ -91,11 +104,15 @@ impl Store {
                 )));
             }
         }
+        apply_reviews(&mut record.matches, &self.current_bom_reviews(project_id)?);
         check_claims(&record, drafts.iter())?;
         Ok(drafts)
     }
 
-    fn stored_material_proposals(&self, project_id: &str) -> Result<Vec<MaterialProposal>> {
+    pub(crate) fn stored_material_proposals(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<MaterialProposal>> {
         // 空路径只保留撤回者和理由，不再占用实例或参与选件。
         let mut drafts: Vec<MaterialProposal> = self.bodies(
             "SELECT body FROM material_proposals WHERE project_id = ?1 ORDER BY bom_row",
@@ -125,7 +142,7 @@ impl Store {
         Ok(Some((self.project_file(id, &rel)?, bom.sha256.clone())))
     }
 
-    fn material_sources(&self, id: &str) -> Result<(IngestRecord, String)> {
+    pub(crate) fn material_sources(&self, id: &str) -> Result<(IngestRecord, String)> {
         let record = self.ingest_record(id)?;
         if let Some((path, expected)) = self.bom_source_file(id, &record)?
             && digest(&path)? != expected
@@ -140,7 +157,7 @@ impl Store {
     }
 }
 
-fn bom_evidence(record: &IngestRecord, row: u32) -> Result<String> {
+pub(crate) fn bom_evidence(record: &IngestRecord, row: u32) -> Result<String> {
     let line = record
         .bom_line(None, row)
         .ok_or_else(|| StoreError::NotFound(format!("生产物料清单第 {row} 行")))?;
@@ -150,13 +167,14 @@ fn bom_evidence(record: &IngestRecord, row: u32) -> Result<String> {
     ))?))
 }
 
-fn paths_overlap(a: &str, b: &str) -> bool {
+pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
         || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn check_claims<'a>(
+/// `record` 已带上工程师的裁定：否认后空出来的实例可以改提给别的行。
+pub(crate) fn check_claims<'a>(
     record: &IngestRecord,
     drafts: impl Iterator<Item = &'a MaterialProposal>,
 ) -> Result<()> {
@@ -171,6 +189,9 @@ fn check_claims<'a>(
     let mut named = HashMap::new();
     for line in &record.matches.lines {
         for c in &line.candidates {
+            if matches!(c.basis, sop_ingest::MatchBasis::Similar { .. }) {
+                continue;
+            }
             let owner = (c.effective_body_count() > 0
                 && matches!(c.basis, sop_ingest::MatchBasis::Name { .. }))
             .then_some(line.row);
@@ -233,7 +254,7 @@ fn check_claims<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::path::Path;
 
@@ -242,9 +263,9 @@ mod tests {
 
     use super::*;
 
-    type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    pub(crate) type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn setup(root: &Path) -> TestResult<(Store, String, Actor, MaterialProposalDraft)> {
+    pub(crate) fn setup(root: &Path) -> TestResult<(Store, String, Actor, MaterialProposalDraft)> {
         let mut store = Store::open(root.join("studio"))?;
         let project = store.open_folder(&root.join("input").to_string_lossy())?;
         let id = &project.id;
@@ -346,7 +367,8 @@ mod tests {
         };
         archive["matches"]["lines"] = json!([
             {"row":4,"candidates":[candidate("2",1),candidate("3",1),candidate("4",0)]},
-            {"row":5,"candidates":[candidate("3",1)]}
+            {"row":5,"candidates":[candidate("3",1), {"occurrenceId":"2","bodyCount":1,"path":["垫片"],
+                "basis":{"kind":"similar","name":true,"size":false},"rank":6}]}
         ]);
         fs::write(path, serde_json::to_vec(&archive)?)?;
         for (row, occurrence) in [(5, "2"), (4, "3"), (5, "3"), (4, "4")] {

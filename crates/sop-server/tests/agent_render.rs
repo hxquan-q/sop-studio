@@ -63,6 +63,73 @@ fn peer_screenshot(args: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// 按真实相机把场景里正在显示的件画成矩形，近的盖住远的。
+fn scene_screenshot(args: &Value, scene: &Value, shown: &[Value]) -> Result<Vec<u8>> {
+    let side = |key: &str| {
+        args[key]
+            .as_u64()
+            .map(|n| n as usize)
+            .ok_or("screenshot size")
+    };
+    let (width, height) = (side("width")?, side("height")?);
+    let camera = &args["camera"];
+    let number = |key: &str| camera[key].as_f64().ok_or("camera");
+    let target: [f64; 3] = serde_json::from_value(camera["target"].clone())?;
+    let ((sy, cy), (sp, cp)) = (number("yaw")?.sin_cos(), number("pitch")?.sin_cos());
+    let axes = [
+        [cy, -sy, 0.0],
+        [sy * sp, cy * sp, cp],
+        [sy * cp, cy * cp, -sp],
+    ];
+    let density = height as f64 / (0.8 * number("distance")?);
+    let mut boxes = Vec::new();
+    for part in scene["properties"]
+        .as_object()
+        .ok_or("properties")?
+        .values()
+    {
+        if !shown.contains(&part["path"]) {
+            continue;
+        }
+        let bbox = &part["bodies"][0]["bbox"];
+        let mut span = [[f64::MAX, f64::MIN]; 3];
+        for corner in 0..8 {
+            let mut offset = [0.0; 3];
+            for (i, value) in offset.iter_mut().enumerate() {
+                let end = if corner >> i & 1 == 0 { "min" } else { "max" };
+                *value = bbox[end][i].as_f64().ok_or("bbox")? - target[i];
+            }
+            for (axis, [low, high]) in axes.iter().zip(&mut span) {
+                let along: f64 = (0..3).map(|i| axis[i] * offset[i]).sum();
+                *low = low.min(along);
+                *high = high.max(along);
+            }
+        }
+        boxes.push((span, part["occurrence"].as_u64().ok_or("occurrence")?));
+    }
+    boxes.sort_by(|a, b| b.0[2][0].total_cmp(&a.0[2][0]));
+    // 背景和真实引擎一样是竖直渐变。
+    let mut pixels: Vec<u8> = (0..height)
+        .flat_map(|row| std::iter::repeat_n(240 - (row * 36 / height) as u8, width * 3))
+        .collect();
+    for ([across, up, _], id) in boxes {
+        let edge = |v: f64, end: usize| v.clamp(0.0, end as f64) as usize;
+        let x = |v: f64| edge(width as f64 / 2.0 + v * density, width);
+        let y = |v: f64| edge(height as f64 / 2.0 - v * density, height);
+        for row in y(up[1])..y(up[0]) {
+            let line = &mut pixels[row * width * 3..][..width * 3];
+            line[x(across[0]) * 3..x(across[1]) * 3].fill(20 * id as u8);
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&pixels)?;
+    writer.finish()?;
+    Ok(bytes)
+}
+
 fn last_screenshot_request(dir: &Path) -> Result<Value> {
     let trace = fs::read_to_string(dir.join("rpc.jsonl"))?;
     for line in trace.lines().rev() {
@@ -408,6 +475,17 @@ fn solidcraft_stdio_peer() -> Result {
                     topology
                 }
             }
+            (Some("tools/call"), Some("call_command"))
+                if args["id"] == "view.pick" && trace_path.with_extension("nopick").exists() =>
+            {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"refused"}})
+                )?;
+                out.flush()?;
+                continue;
+            }
             (Some("tools/call"), Some("call_command")) => {
                 let params = &args["params"];
                 if matches!(
@@ -432,6 +510,33 @@ fn solidcraft_stdio_peer() -> Result {
                         let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
                         scene["components"].clone()
                     }
+                    Some("inspect.measure")
+                        if trace_path.with_extension("scene").is_file()
+                            && (params["names_only"] == true || params["within"].is_object()) =>
+                    {
+                        let scene_file = trace_path.with_extension("scene");
+                        let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
+                        let mut bodies = Vec::new();
+                        for part in scene["properties"].as_object().ok_or("scene")?.values() {
+                            let body = &part["bodies"][0];
+                            let name = body["name"].as_str().ok_or("body")?;
+                            let inside = (0..3).all(|i| {
+                                let at = |v: &Value, end: &str| v[end][i].as_f64();
+                                let within = &params["within"];
+                                within.is_null()
+                                    || (at(&body["bbox"], "min") <= at(within, "max")
+                                        && at(within, "min") <= at(&body["bbox"], "max"))
+                            });
+                            if inside {
+                                bodies.push(json!({
+                                    "name": name, "definition": name.split(" (").next(),
+                                    "closed": true, "bbox": body["bbox"],
+                                }));
+                            }
+                        }
+                        json!({"body_count": bodies.len(), "bodies": bodies})
+                    }
+                    Some("component.set_color" | "inspect.colored_components") => json!({}),
                     Some("occurrence.properties")
                         if trace_path.with_extension("parts").exists()
                             && (params["path"] == json!([2]) || params["path"] == json!([3])) =>
@@ -524,6 +629,11 @@ fn solidcraft_stdio_peer() -> Result {
                             {"id":92,"name":if trace_path.with_extension("headconflict").exists(){"沉头"}else if trace_path.with_extension("unnamed").exists(){"Part"}else{"螺钉"},"bodies":["Rod"],"occurrences":[{"id":5,"parent":0},{"id":7,"parent":0},{"id":8,"parent":0}]},
                             {"id":93,"name":"垫圈","bodies":["Ring"],"occurrences":[{"id":9,"parent":0},{"id":10,"parent":0},{"id":11,"parent":0}]}]})
                     }
+                    Some("inspect.measure") if params["bodies"].is_array() => {
+                        let bodies = params["bodies"].as_array().ok_or("bodies")?;
+                        json!({"bodies":bodies.iter().map(|name| json!({"name":name,"kernel":{"faces":1}})).collect::<Vec<_>>()})
+                    }
+                    Some("model.faces") => json!({"faces":[{"name":"F1:face:0","point":[0,0,0]}]}),
                     Some("inspect.measure") if params["within"].is_object() => {
                         assert_eq!(params["mode"], "intersects");
                         assert!(params["within"]["max"][2].as_f64().ok_or("max")? >= 14.);
@@ -909,6 +1019,10 @@ fn solidcraft_stdio_peer() -> Result {
                         }
                         json!({})
                     }
+                    Some("appearance.assign") if params["faces"].is_array() => {
+                        assert!(params["faces"][0]["body"].is_string());
+                        json!({})
+                    }
                     Some("appearance.assign") => {
                         if trace_path.with_extension("pattern").exists() {
                             let components = params["components"].as_array().ok_or("components")?;
@@ -1065,6 +1179,52 @@ fn solidcraft_stdio_peer() -> Result {
                         }
                         json!({"hits":hits})
                     }
+                    Some("view.pick") if trace_path.with_extension("scene").is_file() => {
+                        let scene: Value =
+                            serde_json::from_slice(&fs::read(trace_path.with_extension("scene"))?)?;
+                        let mut answers = Vec::new();
+                        for ray in params["rays"].as_array().ok_or("rays")? {
+                            let origin: [f64; 3] = serde_json::from_value(ray["origin"].clone())?;
+                            let dir: [f64; 3] = serde_json::from_value(ray["dir"].clone())?;
+                            let mut hits = Vec::new();
+                            for part in scene["properties"]
+                                .as_object()
+                                .ok_or("properties")?
+                                .values()
+                            {
+                                let bbox = &part["bodies"][0]["bbox"];
+                                let (mut enter, mut leave) = (f64::MIN, f64::MAX);
+                                for i in 0..3 {
+                                    let at = |side: &str| {
+                                        (bbox[side][i].as_f64().unwrap_or_default() - origin[i])
+                                            / dir[i]
+                                    };
+                                    enter = enter.max(at("min").min(at("max")));
+                                    leave = leave.min(at("min").max(at("max")));
+                                }
+                                let asked = params["bodies"]
+                                    .as_array()
+                                    .is_none_or(|own| own.contains(&part["bodies"][0]["name"]));
+                                if enter <= leave
+                                    && enter >= 0.0
+                                    && asked
+                                    && isolated.contains(&part["path"])
+                                {
+                                    hits.push((enter, part["path"].clone()));
+                                }
+                            }
+                            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            answers.push(
+                                hits.into_iter()
+                                    .map(|(t, path)| {
+                                        let point = [0, 1, 2].map(|i| origin[i] + t * dir[i]);
+                                        json!({"occurrence": path, "point": point})
+                                    })
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                        json!({"hits": answers})
+                    }
                     Some("view.pick") => {
                         let count = params["rays"].as_array().ok_or("pick rays")?.len();
                         // 装配组图只对首个焦点件拾取，其余隔离件仅作参照。
@@ -1074,38 +1234,12 @@ fn solidcraft_stdio_peer() -> Result {
                             isolated.len()
                         };
                         assert!(!isolated.is_empty() && count.is_multiple_of(focus_count));
-                        let scene_file = trace_path.with_extension("scene");
-                        let props = if scene_file.is_file() {
-                            let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
-                            Some(scene["properties"].clone())
-                        } else {
-                            None
-                        };
                         let hits: Vec<_> = (0..count)
                             .map(|i| {
                                 let k = i / (count / focus_count);
-                                if let Some(ref props) = props {
-                                    let key = isolated[k]
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .map(|n| n.as_u64().unwrap_or_default().to_string())
-                                        .collect::<Vec<_>>()
-                                        .join("/");
-                                    let bbox = &props[&key]["bodies"][0]["bbox"];
-                                    let cx = (bbox["min"][0].as_f64().unwrap_or(0.0)
-                                        + bbox["max"][0].as_f64().unwrap_or(4.0))
-                                        * 0.5;
-                                    let cy = (bbox["min"][1].as_f64().unwrap_or(0.0)
-                                        + bbox["max"][1].as_f64().unwrap_or(4.0))
-                                        * 0.5;
-                                    let cz = bbox["max"][2].as_f64().unwrap_or(4.0);
-                                    json!([{"point":[cx,cy,cz],"occurrence":isolated[k]}])
-                                } else {
-                                    // 同名件重排或只画第二件时，命中仍在上面声明的实例包围盒中。
-                                    let x = if isolated[k] == json!([2, 6]) { 2 } else { 22 };
-                                    json!([{"point":[x,2,4],"occurrence":isolated[k]}])
-                                }
+                                // 同名件重排或只画第二件时，命中仍在上面声明的实例包围盒中。
+                                let x = if isolated[k] == json!([2, 6]) { 2 } else { 22 };
+                                json!([{"point":[x,2,4],"occurrence":isolated[k]}])
                             })
                             .collect();
                         json!({"hits":hits})
@@ -1141,7 +1275,13 @@ fn solidcraft_stdio_peer() -> Result {
                     }
                 }
                 if !trace_path.with_extension("empty").exists() {
-                    let mut png = peer_screenshot(args)?;
+                    let scene = trace_path.with_extension("scene");
+                    let mut png = if scene.is_file() {
+                        let scene = serde_json::from_slice(&fs::read(scene)?)?;
+                        scene_screenshot(args, &scene, &isolated)?
+                    } else {
+                        peer_screenshot(args)?
+                    };
                     let damage = trace_path.with_extension("damage");
                     if damage.is_file() {
                         match fs::read_to_string(damage)?.as_str() {
@@ -1519,6 +1659,116 @@ impl Studio {
         Ok(())
     }
 
+    /// 图号一致、图纸 2 件而 BOM 写 3 件：第 2 行停在待复核。
+    async fn with_unsettled_row() -> Result<Self> {
+        let studio = Self::new(None)?;
+        studio.recipe(TARGET, 2).await?;
+        studio.archive(|record| {
+            record["bom"][0]["qtyProduct"] = json!({"kind":"count","value":3});
+        })?;
+        Ok(studio)
+    }
+
+    fn store(&self) -> Result<Store> {
+        Ok(Store::open(self.dir.path().join("studio"))?)
+    }
+
+    fn archive(&self, change: impl FnOnce(&mut Value)) -> Result {
+        let path = self.store()?.project_file(PROJECT, "ingest.json")?;
+        let mut record = serde_json::from_slice(&fs::read(&path)?)?;
+        change(&mut record);
+        fs::write(path, serde_json::to_vec(&record)?)?;
+        Ok(())
+    }
+
+    /// 绕过写入校验直接改页，复现升级前留下的数据。
+    fn edit_target(&self, change: impl FnOnce(&mut sop_model::MaterialLine)) -> Result {
+        let mut store = self.store()?;
+        let project = store.project(PROJECT)?;
+        let mut page = store.page(PROJECT, TARGET)?;
+        change(page.materials.first_mut().ok_or("物料行")?);
+        store.put_project(&project, &[page])?;
+        Ok(())
+    }
+
+    /// 工程师在资料页的裁定。
+    async fn review_row(&self, row: u32, verdict: &str, occurrences: &[&str]) -> Result {
+        let table = self.api("bom-reviews", None).await?;
+        let line = table["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|line| line["bomRow"] == row))
+            .ok_or("复核表没有这一行")?;
+        let body = json!({"verdict":verdict,"occurrences":occurrences,"by":"王工",
+            "stepSha256":table["stepSha256"],"bomEvidenceSha256":line["bomEvidenceSha256"]});
+        self.api(&format!("bom-reviews/{row}"), Some(&body)).await?;
+        Ok(())
+    }
+
+    async fn write_materials(&self, cells: &[(&str, &str, &str)], ok: bool) -> Result<Value> {
+        let version = self.targets(TARGET).await?["version"].clone();
+        let cells: Vec<_> = cells
+            .iter()
+            .map(|(part_no, attr, value)| {
+                json!({"target":{"kind":"material","partNo":part_no,"attr":attr},"value":value,
+                    "rationale":"按工艺路线核对","sources":[{"kind":"cad","reference":"2/6"}]})
+            })
+            .collect();
+        self.tool(
+            "write_page",
+            json!({"pageId":TARGET,"baseVersion":version,"cells":cells}),
+            ok,
+        )
+        .await
+    }
+
+    async fn draft_operation(&self, page: &str, change: Value) -> Result {
+        let mut args = json!({"pageId":page,"baseVersion":self.targets(page).await?["version"],
+            "rationale":"按工艺路线分料","sources":[{"kind":"routing","reference":"合成工艺路线"}]});
+        for (key, value) in change.as_object().ok_or("分料")? {
+            args[key] = value.clone();
+        }
+        self.tool("draft_operation", args, true).await?;
+        Ok(())
+    }
+
+    /// 按 BOM 行给 A02 分料，每行 1 件。
+    async fn allocate(&self, rows: &[u32]) -> Result {
+        let materials: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                json!({"kind":"bom","bomRow":row,"quantity":{"kind":"count","value":1},
+                    "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}})
+            })
+            .collect();
+        self.draft_operation(TARGET, json!({"materials":materials}))
+            .await
+    }
+
+    async fn material(&self) -> Result<Value> {
+        let page = self
+            .tool("assembly_materials", json!({"pageId":TARGET}), true)
+            .await?;
+        Ok(page["materials"]["items"][0].clone())
+    }
+
+    async fn render_both(&self) -> Result {
+        let queued = self
+            .tool("render", order(TARGET, &["2/6", "3/6"]), true)
+            .await?;
+        let job = self.finish(&queued["jobId"], 60).await?;
+        assert_eq!(job["state"]["kind"], "done", "{job}");
+        Ok(())
+    }
+
+    /// 正式出图被拒，理由指向 BOM 复核。
+    async fn render_waits_for_review(&self) -> Result {
+        let refused = self
+            .tool("render", order(TARGET, &["2/6", "3/6"]), false)
+            .await?;
+        assert_waits_for_review(&refused);
+        Ok(())
+    }
+
     async fn finish(&self, job_id: &Value, seconds: u64) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(seconds), async {
             loop {
@@ -1686,6 +1936,753 @@ async fn split_bom_focus_does_not_call_the_renderer_without_an_engineer_choice()
         studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
         json!([])
     );
+    Ok(())
+}
+
+/// 图号一致但件数不符时，指认和正式出图都要等工程师确认，撤回后又停下。
+#[tokio::test]
+async fn a_row_that_does_not_match_waits_for_the_engineer_before_designation_and_render() -> Result
+{
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 2).await?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["qtyProduct"] = json!({"kind":"count","value":3});
+    fs::write(&archive, serde_json::to_vec(&record)?)?;
+
+    let materials = studio
+        .tool("assembly_materials", json!({"pageId":TARGET}), true)
+        .await?;
+    let material = &materials["materials"]["items"][0];
+    assert_eq!(material["status"], "needsReview", "{material}");
+    assert_eq!(material["matchState"], "needsReview");
+    assert_eq!(material["pending"], true);
+    assert_eq!(material["reliable"], json!([]));
+    assert_eq!(
+        material["differences"],
+        json!([{"field":"count","bom":"3","model":"2"}])
+    );
+    let designate = async |ok: bool| {
+        let version = studio.targets(TARGET).await?["version"].clone();
+        studio
+            .tool(
+                "write_page",
+                json!({"pageId":TARGET,"baseVersion":version,"cells":[{
+                    "target":{"kind":"material","partNo":material["partNo"],"attr":"occurrences"},
+                    "value":"2/6\n3/6","rationale":"图号一致，两处位置与工艺路线相符",
+                    "sources":[{"kind":"cad","reference":"2/6"}]
+                }]}),
+                ok,
+            )
+            .await
+    };
+    for refused in [
+        designate(false).await?,
+        studio
+            .tool("render", order(TARGET, &["2/6", "3/6"]), false)
+            .await?,
+    ] {
+        assert!(
+            refused
+                .as_str()
+                .is_some_and(|reason| reason.contains("件数 BOM 3，图纸 2")),
+            "{refused}"
+        );
+    }
+
+    let table = studio.api("bom-reviews", None).await?;
+    let mut decision = json!({
+        "verdict":"confirmed","occurrences":["2/6","3/6"],"stepSha256":table["stepSha256"],
+        "bomEvidenceSha256":table["rows"][0]["bomEvidenceSha256"],"by":"王工"
+    });
+    studio.api("bom-reviews/2", Some(&decision)).await?;
+    designate(true).await?;
+    let queued = studio
+        .tool("render", order(TARGET, &["2/6", "3/6"]), true)
+        .await?;
+    let done = studio.finish(&queued["jobId"], 60).await?;
+    assert_eq!(done["state"]["kind"], "done", "{done}");
+
+    decision["verdict"] = json!("withdrawn");
+    decision["occurrences"] = json!([]);
+    studio.api("bom-reviews/2", Some(&decision)).await?;
+    studio
+        .tool("render", order(TARGET, &["2/6", "3/6"]), false)
+        .await?;
+    Ok(())
+}
+
+fn assert_waits_for_review(refused: &Value) {
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|reason| reason.contains("BOM 第 2 行和 STEP 还没对上")),
+        "{refused}"
+    );
+}
+
+/// 物料行属于哪一行 BOM 由分料来源决定，改料号、重新分料和换序都不能让登记过的实例脱离判定。
+#[tokio::test]
+async fn renaming_or_redrafting_a_material_does_not_detach_it_from_its_bom_row() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    studio
+        .write_materials(&[("PART-1", "occurrences", "2/6\n3/6")], true)
+        .await?;
+    let refused = studio
+        .write_materials(&[("PART-1", "partNo", "RENAMED-1")], false)
+        .await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|reason| reason.contains("不能改料号")),
+        "{refused}"
+    );
+    studio.render_both().await?;
+
+    // 升级前已经改过料号的页。
+    studio.edit_target(|line| line.part_no = "RENAMED-1".into())?;
+    assert_eq!(studio.material().await?["bomRow"], 2);
+    studio.render_both().await?;
+    studio.review_row(2, "withdrawn", &[]).await?;
+    studio.render_waits_for_review().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["bomRow"], 2);
+    assert_eq!(material["matchState"], "needsReview");
+    assert_eq!(material["status"], "needsReview");
+    studio.review_row(2, "rejected", &["2/6", "3/6"]).await?;
+    studio.render_waits_for_review().await?;
+    assert_eq!(studio.material().await?["matchState"], "notFound");
+
+    studio.review_row(2, "withdrawn", &[]).await?;
+    let basis = json!({"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"});
+    studio
+        .draft_operation(
+            TARGET,
+            json!({"materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":2},"basis":basis}]}),
+        )
+        .await?;
+    studio.render_waits_for_review().await?;
+    studio
+        .write_materials(&[("PART-1", "partNo", "RENAMED-2")], true)
+        .await?;
+    assert_waits_for_review(
+        &studio
+            .write_materials(&[("RENAMED-2", "occurrences", "2/6\n3/6")], false)
+            .await?,
+    );
+    Ok(())
+}
+
+/// 同一次写入里先对调料号再指认，按改名后的那一行校验。
+#[tokio::test]
+async fn swapping_part_numbers_in_one_write_cannot_borrow_another_rows_instances() -> Result {
+    let studio = Studio::new(None)?;
+    studio.archive(|record| {
+        let mut second = record["bom"][0].clone();
+        second["row"] = json!(3);
+        second["sequence"] = json!("2");
+        second["partNo"] = json!("PART-2");
+        second["name"] = json!("压板");
+        second["drawingNo"] = json!("PL-7700");
+        second["source"]["reference"] = json!("第3行");
+        if let Some(lines) = record["bom"].as_array_mut() {
+            lines.push(second);
+        }
+    })?;
+    let line = |row: u32| {
+        json!({"kind":"bom","bomRow":row,"quantity":{"kind":"count","value":2},
+            "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}})
+    };
+    studio
+        .draft_operation(
+            TARGET,
+            json!({"kind":"assembly","materials":[line(2), line(3)]}),
+        )
+        .await?;
+    let refused = studio
+        .write_materials(
+            &[
+                ("PART-1", "partNo", "SPARE"),
+                ("PART-2", "partNo", "PART-1"),
+                ("PART-1", "occurrences", "2/6\n3/6"),
+            ],
+            false,
+        )
+        .await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|reason| reason.contains("BOM 第 3 行")),
+        "{refused}"
+    );
+    studio
+        .write_materials(&[("PART-1", "occurrences", "2/6\n3/6")], true)
+        .await?;
+    studio.render_both().await?;
+    Ok(())
+}
+
+/// 复述的预制件没有自己的 BOM 行，但它的实例仍是未对上行的候选。
+#[tokio::test]
+async fn a_restated_prefab_cannot_use_candidates_of_an_unsettled_row() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio
+        .draft_operation(OTHER, json!({"kind":"prefabrication"}))
+        .await?;
+    studio
+        .draft_operation(
+            TARGET,
+            json!({"materials":[{"kind":"restated","operationId":OTHER,"name":"支架预制件","count":2,
+                "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02"}}]}),
+        )
+        .await?;
+    let designate = async |value: &str, ok: bool| {
+        studio
+            .write_materials(&[(OTHER, "occurrences", value)], ok)
+            .await
+    };
+    assert_waits_for_review(&designate("2/6\n3/6", false).await?);
+    // 节点里只有未对上的候选，指认节点等于指认候选。
+    assert_waits_for_review(&designate("2\n3", false).await?);
+    studio.edit_target(|line| line.occurrences = vec!["2".into(), "3".into()])?;
+    assert_waits_for_review(
+        &studio
+            .tool("render", order(TARGET, &["2", "3"]), false)
+            .await?,
+    );
+    studio.edit_target(|line| line.occurrences.clear())?;
+    // 节点里还有别的零件时照常指认和出图，但不能把别的零件藏起来只画候选。
+    studio.archive(|record| {
+        if let Some(parts) = record["matches"]["unmatchedOccurrences"].as_array_mut() {
+            for group in ["2", "3"] {
+                parts.push(json!({"occurrenceId":format!("{group}/7"),"path":["PIN:1"],
+                    "componentName":"PIN","bodies":["Pin"],"subtreeBodyCount":1}));
+            }
+        }
+    })?;
+    designate("2\n3", true).await?;
+    studio
+        .tool("render", order(TARGET, &["2", "3"]), true)
+        .await?;
+    let mut hiding = order(TARGET, &["2", "3"]);
+    hiding["order"]["hidden"] = json!(["2/7", "3/7"]);
+    assert_waits_for_review(&studio.tool("render", hiding, false).await?);
+
+    studio.edit_target(|line| line.occurrences = vec!["2/6".into(), "3/6".into()])?;
+    studio.render_waits_for_review().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["status"], "needsReview", "{material}");
+    assert_eq!(material["matchState"], "needsReview");
+    assert_eq!(material["pending"], true);
+
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    designate("2/6\n3/6", true).await?;
+    studio.render_both().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["status"], "registered", "{material}");
+    assert_eq!(material["pending"], false);
+    Ok(())
+}
+
+/// 第 2 行没对上，候选 2/6、3/6；第 3 行组件认定 2（里面还有 2/7）；第 4 行认定 4；5 没人认领。
+/// A02 分了第 3、4 行。
+async fn with_matched_group() -> Result<Studio> {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.archive(|record| {
+        for (row, drawing, name, occurrence, bodies) in [
+            (3, "GR-500", "支架组件", "2", 0),
+            (4, "WS-40", "垫圈", "4", 1),
+        ] {
+            let mut line = record["bom"][0].clone();
+            line["row"] = json!(row);
+            line["sequence"] = json!((row - 1).to_string());
+            line["partNo"] = json!(format!("PART-{}", row - 1));
+            line["name"] = json!(name);
+            line["drawingNo"] = json!(drawing);
+            line["qtyProduct"] = json!({"kind":"count","value":1});
+            line["source"]["reference"] = json!(format!("第{row}行"));
+            let mut found = record["matches"]["lines"][0].clone();
+            found["row"] = json!(row);
+            let mut candidate = found["candidates"][0].clone();
+            candidate["occurrenceId"] = json!(occurrence);
+            candidate["component"] = json!(drawing);
+            candidate["bodyCount"] = json!(bodies);
+            candidate["subtreeBodyCount"] = json!(2);
+            candidate["basis"]["drawingNo"] = json!(drawing);
+            found["candidates"] = json!([candidate]);
+            if let Some(lines) = record["bom"].as_array_mut() {
+                lines.push(line);
+            }
+            if let Some(lines) = record["matches"]["lines"].as_array_mut() {
+                lines.push(found);
+            }
+        }
+        if let Some(parts) = record["matches"]["unmatchedOccurrences"].as_array_mut() {
+            parts.retain(|part| part["occurrenceId"] != "2");
+            for (id, name) in [("2/7", "PIN"), ("5", "COVER")] {
+                parts.push(json!({"occurrenceId":id,"path":[name],"componentName":name,
+                    "bodies":["Solid"],"subtreeBodyCount":1}));
+            }
+        }
+    })?;
+    let table = studio.api("bom-reviews", None).await?;
+    let states: Vec<_> = table["rows"]
+        .as_array()
+        .ok_or("复核表")?
+        .iter()
+        .map(|row| row["state"].clone())
+        .collect();
+    assert_eq!(states, ["needsReview", "matched", "matched"], "{table}");
+    studio.allocate(&[3, 4]).await?;
+    Ok(studio)
+}
+
+/// 对上的上级、空焦点的整机图，藏掉其他零件后只剩没对上的候选，都不能出图。
+#[tokio::test]
+async fn hiding_other_parts_cannot_single_out_an_unsettled_candidate() -> Result {
+    let studio = with_matched_group().await?;
+    let view = |purpose: &str, focus: &[&str], context: &[&str], hidden: &[&str]| {
+        let mut args = order(TARGET, focus);
+        args["order"]["purpose"] = json!(purpose);
+        args["order"]["context"] = json!(context);
+        args["order"]["hidden"] = json!(hidden);
+        args
+    };
+    let mut labelled = view("localAssembly", &["2"], &[], &["2/7"]);
+    labelled["order"]["focus"][0]["label"] = json!("支架");
+    for refused in [
+        labelled,
+        view("localAssembly", &["2", "4"], &[], &["2/7"]),
+        view("localAssembly", &["2"], &["4"], &["2/07"]),
+        view("localAssembly", &["4"], &["3/6"], &["4"]),
+        view("overview", &["2"], &[], &["2/7"]),
+        view("overview", &[], &[], &["2/7", "4", "5"]),
+        view("overview", &[], &["2/6"], &["2/7", "3", "4", "5"]),
+        view("overview", &["4"], &[], &["2/7", "4", "5"]),
+    ] {
+        assert_waits_for_review(&studio.tool("render", refused, false).await?);
+    }
+    assert!(!studio.dir.path().join("rpc.jsonl").exists());
+    for allowed in [
+        view("overview", &[], &[], &[]),
+        view("overview", &[], &[], &["5"]),
+        view("overview", &[], &[], &["3", "4", "5"]),
+        view("localAssembly", &["2"], &[], &[]),
+        view("localAssembly", &["2"], &[], &["2/6"]),
+        view("localAssembly", &["4"], &["5"], &["3"]),
+    ] {
+        let queued = studio.tool("render", allowed, true).await?;
+        studio.finish(&queued["jobId"], 60).await?;
+    }
+    Ok(())
+}
+
+/// 候选装配里的零件被工程师否认后，藏掉别的零件或指认上级节点，画的仍是没对上的装配。
+#[tokio::test]
+async fn rejecting_the_parts_inside_does_not_free_the_candidate_assembly() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.archive(|record| {
+        let base = record["matches"]["lines"][0]["candidates"][0].clone();
+        let part = |id: &str, bodies: u32, subtree: u32| {
+            let mut part = base.clone();
+            part["occurrenceId"] = json!(id);
+            part["bodyCount"] = json!(bodies);
+            part["subtreeBodyCount"] = json!(subtree);
+            part
+        };
+        record["matches"]["lines"][0]["candidates"] = json!([
+            part("2/6", 0, 3),
+            part("2/6/1", 1, 1),
+            part("2/6/2", 1, 1),
+            part("2/6/3", 1, 1)
+        ]);
+        record["matches"]["unmatchedOccurrences"] = json!([]);
+    })?;
+    studio
+        .draft_operation(OTHER, json!({"kind":"prefabrication"}))
+        .await?;
+    studio
+        .draft_operation(
+            TARGET,
+            json!({"materials":[{"kind":"restated","operationId":OTHER,"name":"支架预制件","count":1,
+                "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02"}}]}),
+        )
+        .await?;
+    studio
+        .review_row(2, "rejected", &["2/6/1", "2/6/2", "2/6/3"])
+        .await?;
+    let table = studio.api("bom-reviews", None).await?;
+    assert_eq!(table["rows"][0]["state"], "needsReview", "{table}");
+    assert_eq!(
+        table["rows"][0]["candidates"][0]["occurrences"],
+        json!(["2/6"])
+    );
+    let designate = async |ok: bool| {
+        studio
+            .write_materials(&[(OTHER, "occurrences", "2")], ok)
+            .await
+    };
+    assert_waits_for_review(&designate(false).await?);
+
+    studio.archive(|record| {
+        record["matches"]["unmatchedOccurrences"] = ["2/7", "5"]
+            .map(|id| {
+                json!({"occurrenceId":id,"path":["PIN"],"componentName":"PIN",
+                    "bodies":["Pin"],"subtreeBodyCount":1})
+            })
+            .into();
+    })?;
+    designate(true).await?;
+    let mut hiding = order(TARGET, &["2"]);
+    hiding["order"]["hidden"] = json!(["2/7"]);
+    assert_waits_for_review(&studio.tool("render", hiding, false).await?);
+    let mut whole = order(TARGET, &[]);
+    whole["order"]["purpose"] = json!("overview");
+    whole["order"]["hidden"] = json!(["2/7", "5"]);
+    assert_waits_for_review(&studio.tool("render", whole, false).await?);
+    studio.tool("render", order(TARGET, &["2"]), true).await?;
+    Ok(())
+}
+
+/// 待复核候选可以当参照件，但出图结果要说明它是哪一行的；藏起来或工程师确认后不再提示。
+#[tokio::test]
+async fn unsettled_context_is_drawn_and_reported() -> Result {
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 1).await?;
+    // 第 2 行认定 2/6；第 3 行版次不同，候选 3/6。
+    studio.archive(|record| {
+        let mut line = record["bom"][0].clone();
+        line["row"] = json!(3);
+        line["sequence"] = json!("2");
+        line["partNo"] = json!("PART-2");
+        line["drawingNo"] = json!("BR-1200-A");
+        line["source"]["reference"] = json!("第3行");
+        let mut found = record["matches"]["lines"][0].clone();
+        found["row"] = json!(3);
+        for (found, id) in [
+            (&mut record["matches"]["lines"][0], "2/6"),
+            (&mut found, "3/6"),
+        ] {
+            let mut candidate = found["candidates"][0].clone();
+            candidate["occurrenceId"] = json!(id);
+            found["candidates"] = json!([candidate]);
+        }
+        found["candidates"][0]["basis"]["drawingNo"] = json!("BR-1200-A");
+        found["candidates"][0]["basis"]["needsConfirmation"] = json!(true);
+        found["candidates"][0]["rank"] = json!(3);
+        if let Some(lines) = record["bom"].as_array_mut() {
+            lines.push(line);
+            for line in lines {
+                line["qtyProduct"] = json!({"kind":"count","value":1});
+            }
+        }
+        if let Some(lines) = record["matches"]["lines"].as_array_mut() {
+            lines.push(found);
+        }
+    })?;
+    let table = studio.api("bom-reviews", None).await?;
+    assert_eq!(table["rows"][0]["state"], "matched", "{table}");
+    assert_eq!(table["rows"][1]["state"], "needsReview", "{table}");
+    fs::write(studio.dir.path().join("rpc.split"), b"")?;
+    let notes = async |context: &[&str], hidden: &[&str]| -> Result<Vec<String>> {
+        let mut args = order(TARGET, &["2/6"]);
+        args["order"]["context"] = json!(context);
+        args["order"]["hidden"] = json!(hidden);
+        let queued = studio.tool("render", args, true).await?;
+        let job = studio.finish(&queued["jobId"], 60).await?;
+        assert_eq!(job["state"]["kind"], "done", "{job}");
+        Ok(job["state"]["findings"]
+            .as_array()
+            .ok_or("findings")?
+            .iter()
+            .filter_map(|finding| finding["message"].as_str())
+            .filter(|message| message.contains("待复核候选"))
+            .map(str::to_owned)
+            .collect())
+    };
+    let found = notes(&["3/6"], &[]).await?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("参照件 3/6 对应 BOM 第 3 行的待复核候选"),
+        "{found:?}"
+    );
+    assert!(notes(&[], &[]).await?.is_empty());
+    assert!(notes(&["3/6"], &["3/6"]).await?.is_empty());
+    studio.review_row(3, "confirmed", &["3/6"]).await?;
+    assert!(notes(&["3/6"], &[]).await?.is_empty());
+    Ok(())
+}
+
+/// 参照件自己对上了、藏完只剩里面的候选时，要报候选那一行，不是参照件那一行。
+#[tokio::test]
+async fn a_context_opened_to_its_candidate_reports_the_waiting_row() -> Result {
+    let studio = with_matched_group().await?;
+    fs::write(studio.dir.path().join("rpc.split"), b"")?;
+    let mut args = order(TARGET, &["4"]);
+    args["order"]["context"] = json!(["2"]);
+    args["order"]["hidden"] = json!(["2/7"]);
+    let queued = studio.tool("render", args, true).await?;
+    let job = studio.finish(&queued["jobId"], 60).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    let findings = job["state"]["findings"].to_string();
+    assert!(
+        findings.contains("参照件 2 对应 BOM 第 2 行的待复核候选"),
+        "{findings}"
+    );
+    Ok(())
+}
+
+/// 物料不能改成另一行的料号，拿本行的零件冒充；其他编辑照常。
+#[tokio::test]
+async fn a_material_cannot_take_the_part_number_of_another_bom_row() -> Result {
+    let studio = with_matched_group().await?;
+    studio.allocate(&[4]).await?;
+    for part_no in [
+        "PART-1",
+        " part-1 ",
+        "PART—1",
+        "ＰＡＲＴ－１",
+        "PART\u{200b}-1",
+        "PART\u{202d}-1",
+    ] {
+        let refused = studio
+            .write_materials(
+                &[
+                    ("PART-3", "name", "支架"),
+                    ("PART-3", "partNo", part_no),
+                    (part_no.trim(), "occurrences", "4"),
+                ],
+                false,
+            )
+            .await?;
+        assert!(
+            refused
+                .as_str()
+                .is_some_and(|reason| reason.contains("BOM 第2行的料号")
+                    && reason.contains("draft_operation")),
+            "{refused}"
+        );
+    }
+    studio
+        .write_materials(
+            &[
+                ("PART-3", "name", "平垫圈"),
+                ("PART-3", "partNo", "SPARE-3"),
+                ("SPARE-3", "qtyPage", "1"),
+            ],
+            true,
+        )
+        .await?;
+    assert_eq!(studio.material().await?["bomRow"], 4);
+    // 旧页已经改成别的行的料号：仍对回原行，也能改回来。
+    studio.edit_target(|line| line.part_no = "PART-1".into())?;
+    assert_eq!(studio.material().await?["bomRow"], 4);
+    studio
+        .write_materials(&[("PART-1", "partNo", "PART-3")], true)
+        .await?;
+    studio
+        .write_materials(&[("PART-3", "occurrences", "4")], true)
+        .await?;
+    studio.tool("render", order(TARGET, &["4"]), true).await?;
+    Ok(())
+}
+
+/// 旧页登记的不是该行认定的实例时，说明该行认定的是哪几件。
+#[tokio::test]
+async fn a_misplaced_registration_names_the_settled_instances() -> Result {
+    let studio = with_matched_group().await?;
+    studio.allocate(&[4]).await?;
+    studio.edit_target(|line| line.occurrences = vec!["5".into()])?;
+    let refused = studio.tool("render", order(TARGET, &["5"]), false).await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|reason| reason.contains("5 不是 BOM 第 4 行认定的实例")
+                && reason.contains("认定的是 4。")),
+        "{refused}"
+    );
+    Ok(())
+}
+
+/// 没有候选的行先由 Agent 提出实例，工程师才有可确认的；出图和检查说的是同一句。
+#[tokio::test]
+async fn a_row_without_candidates_asks_for_a_proposal_first() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.archive(|record| {
+        record["bom"][0]["drawingNo"] = json!("ZZ-9999-A");
+        record["bom"][0]["name"] = json!("压板");
+        let candidates = record["matches"]["lines"][0]["candidates"].take();
+        record["matches"]["lines"][0]["candidates"] = json!([]);
+        record["matches"]["unmatchedOccurrences"] = candidates
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                json!({"occurrenceId":c["occurrenceId"],"path":c["path"],"componentName":"BR-1200",
+                    "bodies":["Bracket"],"subtreeBodyCount":1})
+            })
+            .collect();
+    })?;
+    studio.edit_target(|line| line.occurrences = vec!["2/6".into(), "3/6".into()])?;
+    assert_eq!(studio.material().await?["matchState"], "notFound");
+    let refused = studio
+        .tool("render", order(TARGET, &["2/6", "3/6"]), false)
+        .await?;
+    let checked = studio
+        .tool("check", json!({"operationIds":[TARGET]}), true)
+        .await?;
+    for text in [refused.to_string(), checked.to_string()] {
+        assert!(text.contains("BOM 第 2 行和 STEP 还没对上"), "{text}");
+        assert!(text.contains(sop_store::NO_CANDIDATES), "{text}");
+    }
+
+    let step = studio.api("bom-reviews", None).await?["stepSha256"].clone();
+    studio
+        .tool(
+            "propose_material",
+            json!({"bomRow":2,"stepSha256":step,"occurrences":["2/6","3/6"],"reason":"位置与工艺路线相符"}),
+            true,
+        )
+        .await?;
+    studio.render_waits_for_review().await?;
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    studio.render_both().await
+}
+
+/// 工程师确认页面草稿不等于确认 BOM 行；裁定撤回、否认、改归别的行后都不能按旧指认出图。
+#[tokio::test]
+async fn confirming_the_page_does_not_settle_the_bom_row() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    // 升级前写入、从未对上的指认。
+    studio.edit_target(|line| line.occurrences = vec!["2/6".into(), "3/6".into()])?;
+    studio.render_waits_for_review().await?;
+    studio.edit_target(|line| line.occurrences.clear())?;
+
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    studio
+        .write_materials(&[("PART-1", "occurrences", "2/6\n3/6")], true)
+        .await?;
+    studio
+        .store()?
+        .confirm_page_drafts(PROJECT, TARGET, "王工")?;
+    studio.render_both().await?;
+    assert_eq!(studio.material().await?["status"], "registered");
+
+    studio.review_row(2, "withdrawn", &[]).await?;
+    studio.render_waits_for_review().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["matchState"], "needsReview", "{material}");
+    assert_eq!(material["status"], "needsReview");
+    assert_eq!(material["pending"], true);
+
+    studio.review_row(2, "rejected", &["2/6", "3/6"]).await?;
+    studio.render_waits_for_review().await?;
+    let material = studio.material().await?;
+    assert_eq!(material["matchState"], "notFound", "{material}");
+    assert_eq!(material["status"], "insufficient");
+    assert_eq!(material["reason"], "noCandidates");
+
+    // 同一批实例改由另一行认定。
+    studio.archive(|record| {
+        let mut second = record["bom"][0].clone();
+        second["row"] = json!(3);
+        second["sequence"] = json!("2");
+        second["partNo"] = json!("PART-2");
+        second["source"]["reference"] = json!("第3行");
+        if let Some(lines) = record["bom"].as_array_mut() {
+            lines.push(second);
+        }
+        let mut candidates = record["matches"]["lines"][0].clone();
+        candidates["row"] = json!(3);
+        if let Some(lines) = record["matches"]["lines"].as_array_mut() {
+            lines.push(candidates);
+        }
+    })?;
+    studio.review_row(3, "confirmed", &["2/6", "3/6"]).await?;
+    studio.render_waits_for_review().await?;
+    Ok(())
+}
+
+/// Agent 的关联草稿不能靠对话里点选变成出图焦点。
+#[tokio::test]
+async fn a_material_draft_is_not_a_render_choice() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.recipe(TARGET, 1).await?;
+    studio.archive(|record| {
+        record["bom"][0]["drawingNo"] = json!("ZZ-9999-A");
+        record["bom"][0]["name"] = json!("压板");
+        let candidates = record["matches"]["lines"][0]["candidates"].take();
+        record["matches"]["lines"][0]["candidates"] = json!([]);
+        record["matches"]["unmatchedOccurrences"] = candidates
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                json!({"occurrenceId":c["occurrenceId"],"path":c["path"],"componentName":"BR-1200",
+                    "bodies":["Bracket"],"subtreeBodyCount":1})
+            })
+            .collect();
+    })?;
+    let step = studio.api("bom-reviews", None).await?["stepSha256"].clone();
+    studio
+        .tool(
+            "propose_material",
+            json!({"bomRow":2,"stepSha256":step,"occurrences":["2/6"],"reason":"位置与工艺路线相符"}),
+            true,
+        )
+        .await?;
+    let material = studio.material().await?;
+    assert_eq!(material["status"], "needsReview", "{material}");
+    assert_eq!(material["materialProposal"]["occurrences"], json!(["2/6"]));
+    for refused in [
+        studio
+            .tool(
+                "ask",
+                json!({"cadSelection":{"pageId":TARGET,"materialSeq":1}}),
+                false,
+            )
+            .await?,
+        studio
+            .tool("render", order(TARGET, &["2/6"]), false)
+            .await?,
+    ] {
+        assert_waits_for_review(&refused);
+        assert!(refused.to_string().contains("ZZ-9999-A"), "{refused}");
+    }
+
+    studio.review_row(2, "confirmed", &["2/6"]).await?;
+    let queued = studio.tool("render", order(TARGET, &["2/6"]), true).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"], 60).await?["state"]["kind"],
+        "done"
+    );
+    Ok(())
+}
+
+/// 检查的提示和出图的结论一致：没对上的行请工程师复核，对上了才催出图。
+#[tokio::test]
+async fn check_asks_for_review_where_render_would_refuse() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    let hints = async || -> Result<String> {
+        let checked = studio
+            .tool("check", json!({"operationIds":[TARGET]}), true)
+            .await?;
+        Ok(checked.to_string())
+    };
+    for occurrences in [vec![], vec!["2/6".to_owned(), "3/6".to_owned()]] {
+        studio.edit_target(|line| line.occurrences = occurrences)?;
+        studio.render_waits_for_review().await?;
+        let found = hints().await?;
+        assert!(found.contains("BOM 第 2 行和 STEP 还没对上"), "{found}");
+        assert!(!found.contains("按 cad-illustration 出图"), "{found}");
+    }
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    let found = hints().await?;
+    assert!(!found.contains("还没对上"), "{found}");
+    assert!(found.contains("按 cad-illustration 出图"), "{found}");
+    studio.render_both().await?;
     Ok(())
 }
 
@@ -4104,6 +5101,283 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
         studio.finish(&fresh["jobId"], 10).await?["state"]["kind"],
         "done"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Result {
+    let studio = Studio::new(None)?;
+    let part = |id: u64, name: &str, body: &str, placed: &[u64]| {
+        let placed: Vec<_> = placed
+            .iter()
+            .map(|id| json!({"id": id, "parent": 1}))
+            .collect();
+        json!({"id": id, "name": name, "parent": 1, "bodies": [body], "children": [], "occurrences": placed})
+    };
+    let placed = |id: u64, component: u64, body: &str, x: f64, size: f64, height: f64| {
+        json!({
+            "name": format!("part:{id}"), "coordinate_frame": "world", "occurrence": id, "path": [id], "body_count": 1,
+            "bodies": [{"name": body, "component": component, "path": [id],
+                "bbox": {"min": [x, 0.0, 0.0], "max": [x + size, size, height]}}]
+        })
+    };
+    let identity = json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]);
+    let scene = json!({
+        "components": {"components": [
+            {"id": 1, "name": "Root", "parent": null, "bodies": [], "children": [
+                {"id": 1, "component": 10, "name": "Chassis:1", "transform": identity},
+                {"id": 2, "component": 20, "name": "Bracket:1", "transform": identity},
+                {"id": 4, "component": 40, "name": "Screw:1", "transform": identity},
+                {"id": 5, "component": 20, "name": "Bracket:2", "transform": identity},
+                {"id": 7, "component": 50, "name": "Unknown:1", "transform": identity},
+                {"id": 8, "component": 60, "name": "Cover:1", "transform": identity}
+            ]},
+            part(10, "CHASSIS", "ChassisBody", &[1]),
+            part(20, "BR2000", "BracketBody", &[2, 5]),
+            part(40, "SC4000-B", "ScrewBody", &[4]),
+            part(50, "PART_99", "UnknownBody", &[7]),
+            part(60, "CV6000-B", "CoverBody", &[8])
+        ]},
+        "properties": {
+            "1": placed(1, 10, "ChassisBody", 0.0, 400.0, 1.0),
+            "2": placed(2, 20, "BracketBody", 10.0, 4.0, 4.0),
+            "4": placed(4, 40, "ScrewBody", 14.0, 4.0, 4.0),
+            "5": placed(5, 20, "BracketBody (Bracket:2)", 300.0, 4.0, 4.0),
+            "7": placed(7, 50, "UnknownBody", 200.0, 4.0, 4.0),
+            "8": placed(8, 60, "CoverBody", 14.0, 20.0, 2.0)
+        }
+    });
+    fs::write(
+        studio.dir.path().join("rpc.scene"),
+        serde_json::to_vec(&scene)?,
+    )?;
+    let ingest_path =
+        Store::open(studio.dir.path().join("studio"))?.project_file(PROJECT, "ingest.json")?;
+    let mut archive: Value = serde_json::from_slice(&fs::read(&ingest_path)?)?;
+    let bom_line = |row: u32, name: &str, drawing: &str, qty: u32| {
+        json!({
+            "row": row, "sequence": row.to_string(), "partNo": format!("P-{row}"), "drawingNo": drawing, "name": name,
+            "quantity": {"kind": "count", "value": qty}, "qtyProduct": {"kind": "count", "value": qty},
+            "unit": "件", "keyMaterial": false, "source": {"kind": "bom", "reference": format!("第 {row} 行")}
+        })
+    };
+    let candidate = |occurrence: &str, component: &str, drawing: &str, partial: bool| {
+        json!({
+            "occurrenceId": occurrence, "path": [component], "component": component,
+            "bodyCount": 1, "subtreeBodyCount": 1, "rank": if partial { 3 } else { 1 },
+            "basis": {"kind": "drawing", "drawingNo": drawing, "needsConfirmation": partial}
+        })
+    };
+    archive["bom"] = json!([
+        bom_line(10, "支架", "BR2000", 2),
+        bom_line(11, "螺钉", "SC4000-A", 1),
+        bom_line(12, "包装箱", "PK9000", 1),
+        bom_line(13, "盖板", "CV6000-A", 1)
+    ]);
+    archive["matches"] = json!({
+        "lines": [
+            {"row": 10, "candidates": [candidate("2", "BR2000", "BR2000", false), candidate("5", "BR2000", "BR2000", false)]},
+            {"row": 11, "candidates": [candidate("4", "SC4000-B", "SC4000-A", true)]},
+            {"row": 12, "candidates": []},
+            {"row": 13, "candidates": [candidate("8", "CV6000-B", "CV6000-A", true)]}
+        ],
+        "unmatchedOccurrences": [
+            {"occurrenceId": "1", "path": ["Chassis:1"], "componentName": "CHASSIS", "bodies": ["ChassisBody"], "subtreeBodyCount": 1},
+            {"occurrenceId": "7", "path": ["Unknown:1"], "componentName": "PART_99", "bodies": ["UnknownBody"], "subtreeBodyCount": 1}
+        ]
+    });
+    fs::write(&ingest_path, serde_json::to_vec(&archive)?)?;
+
+    let mixed = studio
+        .tool("cad_bom_views", json!({"bomRows": [11, 10, 12]}), true)
+        .await?;
+    let rows = mixed["rows"].as_array().ok_or("rows")?;
+    let states: Vec<_> = rows.iter().map(|row| &row["state"]).collect();
+    assert_eq!(states, ["needsReview", "matched", "notFound"]);
+    assert_eq!(
+        rows[0]["differences"],
+        json!([{"field": "revision", "bom": "A", "model": "B"}])
+    );
+    assert_eq!(rows[0]["candidates"][0]["component"], "SC4000-B");
+    assert!(rows[0]["candidates"][0]["drawn"].is_null());
+    assert!(rows[0]["unassigned"].as_array().is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part["component"] == "PART_99" && part["count"] == 1)
+    }));
+    assert_eq!(
+        rows[1]["drawn"]["instances"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(mixed["reviewNote"].is_string());
+    assert_eq!(
+        mixed["context"],
+        json!({"source": "auto", "occurrences": ["1"]})
+    );
+    let views = mixed["views"].as_array().ok_or("views")?;
+    assert_eq!(views[0]["role"], "location");
+    assert!(views.len() > 1, "支架远小于底板，应另出局部放大: {mixed}");
+    assert_eq!(mixed["detailOmittedRows"], json!([]));
+    assert!(
+        rows[1]["drawn"]["instances"]
+            .as_array()
+            .is_some_and(|all| all.iter().all(|shown| shown["visible"] == true)),
+        "{mixed}"
+    );
+    assert_eq!(views[0]["composition"]["visibleFocus"], 2);
+    assert_eq!(views[0]["risks"], json!([]));
+    for view in views {
+        assert!(
+            !view["reuse"]["focus"].to_string().contains("\"4\""),
+            "没确认的候选不能出现在图里: {view}"
+        );
+    }
+    // 盖板贴着支架，也是待复核的候选：可以当承接件画，但要写明。
+    let touching = "参照件 8 是第13行待复核的候选";
+    let warned = |view: &Value, text: &str| {
+        view["warnings"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|item| item == text))
+    };
+    assert_eq!(views[1]["reuse"]["context"], json!(["1", "8"]), "{mixed}");
+    assert!(warned(&views[1], touching), "{mixed}");
+    assert!(!warned(&views[0], touching), "{mixed}");
+    let calls = || fs::read_to_string(studio.dir.path().join("rpc.jsonl"));
+    assert!(
+        !calls()?.contains("inspect.clearance"),
+        "精确比较遇到大件会超时断掉会话"
+    );
+
+    let refuse = studio.dir.path().join("rpc.nopick");
+    fs::write(&refuse, b"")?;
+    let plain = studio
+        .tool("cad_bom_views", json!({"bomRows": [10]}), true)
+        .await?;
+    fs::remove_file(refuse)?;
+    assert_eq!(plain["views"].as_array().map(Vec::len), Some(2), "{plain}");
+    assert_eq!(plain["views"][1]["reuse"]["context"], json!(["1"]));
+    assert!(
+        warned(
+            &plain["views"][1],
+            "承接件可能未显示：没查出这一件贴着图外的哪个零件"
+        ),
+        "{plain}"
+    );
+
+    let listed = studio
+        .tool("cad_bom_views", json!({"bomRows": [11, 12]}), true)
+        .await?;
+    assert_eq!(listed["views"], json!([]));
+
+    let peek = studio
+        .tool("cad_bom_views", json!({"candidateRow": 11}), true)
+        .await?;
+    assert_eq!(peek["rows"][0]["state"], "needsReview");
+    assert!(peek["rows"][0]["candidates"][0]["drawn"].is_object());
+    let shown = studio.api("artifacts", None).await?;
+    let sha = &peek["views"][0]["sha256"];
+    let artifact = shown
+        .as_array()
+        .ok_or("artifacts")?
+        .iter()
+        .find(|artifact| {
+            &artifact["sha256"] == sha
+                && artifact["title"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("候选，待复核"))
+        })
+        .ok_or_else(|| format!("候选图名: {shown}"))?;
+    assert!(
+        artifact["warnings"][0]
+            .as_str()
+            .is_some_and(|text| text.contains("版次 BOM A，图纸 B"))
+    );
+    studio
+        .tool("cad_bom_views", json!({"candidateRow": 10}), false)
+        .await?;
+
+    // 别的预览入口单独画候选时同样标明；候选只作参照时图名照常。
+    let flagged = |view: &Value| {
+        view["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("候选，待复核 · "))
+            && view["warnings"][0]
+                .as_str()
+                .is_some_and(|t| t.contains("第11行版次 BOM A，图纸 B"))
+    };
+    let gallery = studio
+        .tool(
+            "cad_gallery",
+            json!({"views": [
+                {"subject": "part", "intent": "看螺钉", "focus": [{"occurrence": "4"}]},
+                {"subject": "assemblyPart", "intent": "支架靠着盖板", "focus": [{"occurrence": "2"}], "context": ["8"]}
+            ]}),
+            true,
+        )
+        .await?;
+    assert!(flagged(&gallery["views"][0]), "{gallery}");
+    assert_eq!(gallery["views"][1]["title"], "支架靠着盖板");
+    assert!(warned(&gallery["views"][1], touching), "{gallery}");
+    let pair = studio
+        .tool(
+            "cad_assembly_views",
+            json!({"intent": "装螺钉", "focus": [{"occurrence": "4"}], "context": ["1"], "detail": ["4"], "detailIsolated": true}),
+            true,
+        )
+        .await?;
+    assert!(
+        flagged(&pair["views"][0]) && flagged(&pair["views"][1]),
+        "{pair}"
+    );
+    let preview = studio
+        .tool(
+            "cad_preview",
+            json!({"purpose": "localAssembly", "intent": "看螺钉", "focus": [{"occurrence": "4"}]}),
+            true,
+        )
+        .await?;
+    assert!(flagged(&preview), "{preview}");
+    let titles = studio.api("artifacts", None).await?.to_string();
+    for title in [
+        "候选，待复核 · 看螺钉",
+        "候选，待复核 · 整机定位 · 装螺钉",
+        "候选，待复核 · 独立结构 · 装螺钉",
+    ] {
+        assert!(titles.contains(title), "{title}: {titles}");
+    }
+
+    let table = studio.api("bom-reviews", None).await?;
+    let mut decision = json!({
+        "verdict": "confirmed", "occurrences": table["rows"][1]["candidates"][0]["occurrences"],
+        "stepSha256": table["stepSha256"], "bomEvidenceSha256": table["rows"][1]["bomEvidenceSha256"], "by": "王工"
+    });
+    let after = studio.api("bom-reviews/11", Some(&decision)).await?;
+    assert_eq!(after["rows"][1]["state"], "confirmed");
+    let drawn = studio
+        .tool("cad_bom_views", json!({"bomRows": [11]}), true)
+        .await?;
+    assert_eq!(drawn["rows"][0]["state"], "confirmed");
+    assert_eq!(drawn["rows"][0]["drawn"]["instances"][0]["occurrence"], "4");
+    assert!(
+        drawn["views"][0]["reuse"]["intent"]
+            .as_str()
+            .is_some_and(|text| text.contains("工程师确认"))
+    );
+    let bom = studio.tool("bom", json!({"occurrence": "4"}), true).await?;
+    assert_eq!(bom["bom"]["items"][0]["matchState"], "confirmed");
+    assert_eq!(
+        bom["bom"]["items"][0]["candidates"][0]["basis"]["kind"],
+        "confirmed"
+    );
+
+    decision["verdict"] = json!("withdrawn");
+    decision["occurrences"] = json!([]);
+    let after = studio.api("bom-reviews/11", Some(&decision)).await?;
+    assert_eq!(after["rows"][1]["state"], "needsReview");
+    let listed = studio
+        .tool("cad_bom_views", json!({"bomRows": [11]}), true)
+        .await?;
+    assert_eq!(listed["views"], json!([]));
     Ok(())
 }
 

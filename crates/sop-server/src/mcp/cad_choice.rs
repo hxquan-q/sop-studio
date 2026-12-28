@@ -1,14 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
-use sop_ingest::BomLine;
+use sop_ingest::{BomLine, only_unsettled_shown, unsettled_claim};
 
-use super::{archived_material, ingest, ranked_candidates};
+use super::assembly_materials::registered_paths;
+use super::cad_preview::bom_views::difference_text;
+use super::{bom_rows, ingest};
 use sop_model::{
-    Actor, AnswerChoice, AskOption, CadRenderQuestion, CadSelectionQuestion, ChatEvent, EventBody,
-    MaterialLine, Page, Quantity, TurnOutcome,
+    Actor, AnswerChoice, AskOption, BomLineReview, BomMatchState, CadRenderQuestion,
+    CadSelectionQuestion, ChatEvent, EventBody, FieldRef, Finding, MaterialLine, Page, Quantity,
+    Severity, TurnOutcome, ViewPurpose,
 };
-use sop_store::{IngestRecord, Result, Store, StoreError};
+use sop_store::{IngestRecord, NO_CANDIDATES, Result, Store, StoreError};
 
 pub(super) fn scope(
     store: &Store,
@@ -16,7 +19,7 @@ pub(super) fn scope(
     page: &Page,
     record: &IngestRecord,
     material_seq: u32,
-    proposals: &[sop_model::MaterialProposal],
+    rows: &[BomLineReview],
 ) -> Result<Option<CadSelectionQuestion>> {
     let Some(material) = page.materials.iter().find(|m| m.seq == material_seq) else {
         return Ok(None);
@@ -24,14 +27,11 @@ pub(super) fn scope(
     let Quantity::Count { value: count } = material.qty_page else {
         return Ok(None);
     };
-    if count == 0 || !material.occurrences.is_empty() {
-        return Ok(None);
-    }
-    let Some(bom_line) = archived_material(record, material) else {
+    let Some(bom_line) = record.material_line(material) else {
         return Ok(None);
     };
-    let choices = choices(record, bom_line.row, proposals);
-    if choices.paths.len() < 2 && choices.proposal_id.is_none() {
+    let occurrences = settled(rows, bom_line.row);
+    if count == 0 || occurrences.len() < 2 || !registered(material, bom_line.row, rows).is_empty() {
         return Ok(None);
     }
     let sha = match store.step_source(project_id) {
@@ -40,49 +40,75 @@ pub(super) fn scope(
         Err(e) => return Err(e),
     };
     Ok(Some(selection_scope(
-        project_id, page, record, material, bom_line, sha, choices,
+        project_id,
+        page,
+        record,
+        material,
+        bom_line,
+        sha,
+        occurrences,
     )?))
 }
 
 pub(super) fn reliable(candidate: &sop_ingest::MatchCandidate, contested: bool) -> bool {
-    candidate.effective_body_count() > 0
-        && !contested
-        && matches!(
-            candidate.basis,
-            sop_ingest::MatchBasis::Drawing {
-                needs_confirmation: false,
-                ..
-            } | sop_ingest::MatchBasis::ControlledAlias { .. }
-        )
+    candidate.effective_body_count() > 0 && !contested && candidate.basis.is_sure()
 }
 
-struct Choices {
-    paths: Vec<String>,
-    proposal_id: Option<String>,
-}
-
-fn choices(
-    record: &IngestRecord,
-    bom_row: u32,
-    proposals: &[sop_model::MaterialProposal],
-) -> Choices {
-    if let Some(draft) = proposals.iter().find(|draft| draft.bom_row == bom_row) {
-        return Choices {
-            paths: draft.occurrences.clone(),
-            proposal_id: Some(draft.id.clone()),
-        };
-    }
-    let mut occurrences: Vec<_> = ranked_candidates(record, bom_row)
-        .into_iter()
-        .filter(|(c, contested)| reliable(c, *contested))
-        .filter_map(|(c, _)| sop_render::canonical_occurrence_path(&c.occurrence_id).ok())
+/// BOM 行已对上或经工程师确认时认定的 STEP 实例；其他状态没有可用的实例。
+pub(super) fn settled(rows: &[BomLineReview], bom_row: u32) -> Vec<String> {
+    let mut paths: Vec<_> = rows
+        .iter()
+        .filter(|row| row.bom_row == bom_row && row.state.is_settled())
+        .flat_map(|row| &row.candidates)
+        .flat_map(|group| &group.occurrences)
+        .filter_map(|path| sop_render::canonical_occurrence_path(path).ok())
         .collect();
-    occurrences.sort_unstable();
-    occurrences.dedup();
-    Choices {
-        paths: occurrences,
-        proposal_id: None,
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+/// 能对回 BOM 行的物料，页上登记的实例只认该行现在认定的，工程师确认过页面草稿也一样。
+pub(super) fn registered(
+    material: &MaterialLine,
+    bom_row: u32,
+    rows: &[BomLineReview],
+) -> Vec<String> {
+    let settled = settled(rows, bom_row);
+    let mut paths = registered_paths(material);
+    paths.retain(|path| settled.contains(path));
+    paths
+}
+
+pub(super) fn unsettled(row: &BomLineReview, action: &str) -> StoreError {
+    let detail = if row.state == BomMatchState::NotFound {
+        NO_CANDIDATES.to_owned()
+    } else {
+        format!(
+            "{}。请工程师在「项目设置 → 资料」复核",
+            difference_text(row)
+        )
+    };
+    let expired = if row.expired {
+        "原裁定因 STEP 原件或 BOM 行有变已失效；"
+    } else {
+        ""
+    };
+    StoreError::Invalid(format!(
+        "BOM 第 {} 行和 STEP 还没对上：{expired}{detail}后再{action}",
+        row.bom_row
+    ))
+}
+
+fn not_settled_for(target: &str, bom_row: u32, settled: &[String]) -> StoreError {
+    const LISTED: usize = 8;
+    let mut list = settled[..settled.len().min(LISTED)].join("、");
+    if settled.len() > LISTED {
+        list.push_str(&format!(" 等 {} 件", settled.len()));
     }
+    StoreError::Invalid(format!(
+        "{target} 不是 BOM 第 {bom_row} 行认定的实例，该行认定的是 {list}。要画其他实例，由工程师在工序页手动出图"
+    ))
 }
 
 fn selection_scope(
@@ -92,7 +118,7 @@ fn selection_scope(
     material: &MaterialLine,
     bom_line: &BomLine,
     step_sha256: String,
-    choices: Choices,
+    occurrences: Vec<String>,
 ) -> Result<CadSelectionQuestion> {
     let allocated_count = match material.qty_page {
         Quantity::Count { value } if value > 1 => Some(value),
@@ -110,8 +136,7 @@ fn selection_scope(
             record.bom_source.as_ref().map(|source| &source.sha256),
         ))?),
         step_sha256,
-        proposal_id: choices.proposal_id,
-        occurrences: choices.paths,
+        occurrences,
     })
 }
 
@@ -161,7 +186,7 @@ pub(crate) fn validate_scope(
         &page,
         &record,
         expected.material_seq,
-        &store.material_proposals(&expected.project_id)?,
+        &bom_rows(store, &expected.project_id)?,
     )?
     .as_ref()
         != Some(expected)
@@ -364,53 +389,67 @@ pub(crate) enum RenderCheck {
     NeedsConfirmation(CadSelectionQuestion),
 }
 
+/// 决定图里看得见哪些实例的部分。
+pub(crate) struct Scene<'a> {
+    pub(crate) purpose: ViewPurpose,
+    pub(crate) focus: &'a [sop_render::FocusTarget],
+    pub(crate) context: &'a [String],
+    pub(crate) hidden: &'a [String],
+}
+
 pub(crate) fn check_render(
     store: &Store,
     cid: &str,
     project_id: &str,
     page: &Page,
     step_sha256: &str,
-    focus: &[sop_render::FocusTarget],
-    hidden: &[String],
+    scene: Scene<'_>,
 ) -> Result<RenderCheck> {
+    let Scene {
+        purpose,
+        focus,
+        context,
+        hidden,
+    } = scene;
     if store.conversation(cid)?.project_id.as_deref() != Some(project_id) {
         return Err(StoreError::Conflict(
             "对话已不在这个项目，请重新核对工序".into(),
         ));
     }
-    if focus.is_empty() {
+    if focus.is_empty() && hidden.is_empty() {
         return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     }
     let Some(record) = ingest(store, project_id)? else {
         return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     };
     let targets: HashSet<_> = focus.iter().map(|part| part.occurrence.as_str()).collect();
-    let proposals = store.material_proposals(project_id)?;
+    let rows = bom_rows(store, project_id)?;
+    // 整机图显示没藏的全部零件，其他图只显示焦点和参照件。
+    let shown: Vec<&str> = targets
+        .iter()
+        .copied()
+        .chain(context.iter().map(String::as_str))
+        .collect();
+    let shown = (purpose != ViewPurpose::Overview).then_some(&shown[..]);
+    if !hidden.is_empty()
+        && let Some(row) = only_unsettled_shown(&rows, &record.matches, shown, hidden)
+    {
+        return Err(unsettled(row, "出图"));
+    }
+    if focus.is_empty() {
+        return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
+    }
     let mut allowed = HashSet::new();
     let mut ambiguous = Vec::new();
     for material in &page.materials {
-        let mut registered: Vec<_> = material
-            .occurrences
-            .iter()
-            .filter_map(|path| sop_render::canonical_occurrence_path(path).ok())
-            .collect();
-        registered.sort_unstable();
-        registered.dedup();
-        allowed.extend(registered.iter().cloned());
-        let Some(line) = archived_material(&record, material) else {
+        let Some(line) = record.material_line(material) else {
+            allowed.extend(registered_paths(material));
             continue;
         };
-        let choices = choices(&record, line.row, &proposals);
-        let proposed = choices.proposal_id.is_some();
-        let count = match material.qty_page {
-            Quantity::Count { value } => value,
-            _ => 0,
-        };
-        if proposed && (count == 0 || !registered.is_empty()) {
-            continue;
-        }
-        allowed.extend(choices.paths.iter().cloned());
-        if count > 0 && (proposed || choices.paths.len() > 1) {
+        let registered = registered(material, line.row, &rows);
+        let possible = settled(&rows, line.row);
+        allowed.extend(possible.iter().cloned());
+        if possible.len() > 1 && matches!(material.qty_page, Quantity::Count { value: 1.. }) {
             let scope = selection_scope(
                 project_id,
                 page,
@@ -418,7 +457,7 @@ pub(crate) fn check_render(
                 material,
                 line,
                 step_sha256.to_owned(),
-                choices,
+                possible,
             )?;
             ambiguous.push(RenderedMaterial {
                 scope,
@@ -428,10 +467,45 @@ pub(crate) fn check_render(
         }
     }
     // 有导入记录时，争用或弱证据可能令候选全部落选；没有待选问题不代表焦点可用。
-    if targets.iter().any(|&target| !allowed.contains(target)) {
+    if let Some(&target) = targets.iter().find(|&&target| !allowed.contains(target)) {
+        let waiting = page.materials.iter().find_map(|material| {
+            let line = record.material_line(material)?;
+            let named = registered_paths(material).iter().any(|path| path == target);
+            rows.iter().find(|row| {
+                row.bom_row == line.row
+                    && !row.state.is_settled()
+                    && (named
+                        || unsettled_claim(
+                            std::slice::from_ref(*row),
+                            &record.matches,
+                            target,
+                            hidden,
+                        )
+                        .is_some())
+            })
+        });
+        if let Some(row) = waiting {
+            return Err(unsettled(row, "出图"));
+        }
+        let misplaced = page.materials.iter().find_map(|material| {
+            let line = record.material_line(material)?;
+            registered_paths(material)
+                .iter()
+                .any(|path| path == target)
+                .then_some(line.row)
+        });
+        if let Some(row) = misplaced {
+            return Err(not_settled_for(target, row, &settled(&rows, row)));
+        }
         return Err(StoreError::Invalid(
             "焦点不在本工序已登记或归档 BOM 的可靠 STEP 实例中；参照件用 context，其他焦点请工程师在工序页指认".into(),
         ));
+    }
+    if let Some(row) = targets
+        .iter()
+        .find_map(|target| unsettled_claim(&rows, &record.matches, target, hidden))
+    {
+        return Err(unsettled(row, "出图"));
     }
     let mut events = None;
     for row in &mut ambiguous {
@@ -444,23 +518,13 @@ pub(crate) fn check_render(
         if selected.is_empty() {
             continue;
         }
-        if selected.iter().any(|path| {
-            hidden.iter().any(|hide| {
-                path.as_str() == hide
-                    || path
-                        .strip_prefix(hide.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
-        }) {
+        if selected.iter().any(|path| is_hidden(path, hidden)) {
             return Err(StoreError::Invalid(
                 "选中的焦点不能用 hidden 隐藏，也不能隐藏其上级装配".into(),
             ));
         }
         let count = row.scope.allocated_count.unwrap_or(1) as usize;
-        // 关联草稿即使只有一个实例或全量分配，也不能当作工程师的指认。
-        if row.scope.proposal_id.is_none()
-            && resolved_without_choice(&row.scope.occurrences, &row.registered, &selected, count)
-        {
+        if resolved_without_choice(&row.scope.occurrences, &row.registered, &selected, count) {
             continue;
         }
         if !row.registered.is_empty() || selected.len() != 1 {
@@ -491,6 +555,71 @@ pub(crate) fn check_render(
     Ok(RenderCheck::Ready(RenderSelectionProof(ambiguous)))
 }
 
+fn is_hidden(path: &str, hidden: &[String]) -> bool {
+    hidden.iter().any(|hide| {
+        path.strip_prefix(hide.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// 参照件是待复核的候选时照常出图，告诉 Agent 是哪几行的；归属相同的参照件并成一条。
+pub(crate) fn waiting_context(
+    store: &Store,
+    project_id: &str,
+    page_id: &str,
+    view_id: &str,
+    context: &[String],
+    hidden: &[String],
+) -> Result<Vec<Finding>> {
+    if context.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(record) = ingest(store, project_id)? else {
+        return Ok(Vec::new());
+    };
+    let rows = bom_rows(store, project_id)?;
+    let mut waiting = BTreeMap::<Vec<u32>, Vec<&str>>::new();
+    for path in context.iter().filter(|path| !is_hidden(path, hidden)) {
+        let Some(row) = unsettled_claim(&rows, &record.matches, path, hidden) else {
+            continue;
+        };
+        let mut claimants: Vec<u32> = rows
+            .iter()
+            .filter(|row| !row.state.is_settled() && row.occurrences().any(|id| id == path))
+            .map(|row| row.bom_row)
+            .collect();
+        // 归属来自上级或里面的候选。
+        if claimants.is_empty() {
+            claimants.push(row.bom_row);
+        }
+        waiting.entry(claimants).or_default().push(path);
+    }
+    Ok(waiting
+        .into_iter()
+        .zip(1..)
+        .map(|((claimants, paths), index)| Finding {
+            id: format!("render:{view_id}:waiting-context-{index}"),
+            severity: Severity::Review,
+            page_id: Some(page_id.to_owned()),
+            target: FieldRef::Panel {
+                id: view_id.to_owned(),
+            },
+            message: format!(
+                "参照件 {} 对应 BOM 第 {} 行的待复核候选，只能用来定位，不能当作已对上的零件；请工程师在「项目设置 → 资料」复核",
+                paths.join("、"),
+                claimants
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+            expected: None,
+            actual: None,
+            sources: Vec::new(),
+        })
+        .collect())
+}
+
 fn resolved_without_choice(
     possibilities: &[String],
     registered: &[String],
@@ -504,8 +633,113 @@ fn resolved_without_choice(
 }
 
 #[cfg(test)]
+pub(super) fn judged(
+    bom_row: u32,
+    state: sop_model::BomMatchState,
+    occurrences: &[&str],
+) -> BomLineReview {
+    BomLineReview {
+        bom_row,
+        part_no: format!("P{bom_row}"),
+        name: format!("物料{bom_row}"),
+        drawing_no: None,
+        specification: None,
+        qty_product: None,
+        bom_evidence_sha256: String::new(),
+        state,
+        candidates: vec![sop_model::BomCandidateGroup {
+            component: "件".into(),
+            count: occurrences.len() as u32,
+            occurrences: occurrences.iter().map(|path| (*path).to_owned()).collect(),
+            reason: "图号一致".into(),
+        }],
+        count: occurrences.len() as u32,
+        differences: Vec::new(),
+        decisions: Vec::new(),
+        expired: false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registration_counts_only_while_its_bom_row_is_settled() {
+        use sop_model::BomMatchState::{Confirmed, NeedsReview};
+        let material = MaterialLine {
+            seq: 1,
+            part_no: "P4".into(),
+            name: "物料4".into(),
+            role: sop_model::MaterialRole::Direct,
+            qty_page: Quantity::Count { value: 1 },
+            qty_product: None,
+            occurrences: vec!["1/2".into()],
+            sources: Vec::new(),
+        };
+        let paths = |row, state| registered(&material, row, &[judged(4, state, &["1/2"])]);
+        assert_eq!(paths(4, Confirmed), ["1/2"]);
+        assert!(paths(4, NeedsReview).is_empty());
+        assert!(paths(5, Confirmed).is_empty());
+    }
+
+    #[test]
+    fn the_nearest_claim_decides_and_any_settled_row_wins() {
+        use sop_model::BomMatchState::{Matched, NeedsReview};
+        let rows = [
+            judged(4, NeedsReview, &["1", "2/1"]),
+            judged(5, NeedsReview, &["3", "4/1", "5/1", "6/1", "7/1"]),
+            judged(6, Matched, &["1/2", "2", "3", "7/2"]),
+        ];
+        let part = |id: &str, bodies: usize| sop_ingest::Occurrence {
+            occurrence_id: id.into(),
+            path: vec![id.into()],
+            component_name: String::new(),
+            bodies: vec!["体".into(); bodies],
+            subtree_body_count: 0,
+        };
+        let report = sop_ingest::MatchReport {
+            lines: Vec::new(),
+            unmatched_occurrences: vec![
+                part("4", 0),
+                part("4/1", 1),
+                part("5", 1),
+                part("5/1", 1),
+                part("6", 0),
+                part("6/1", 1),
+                part("6/2", 1),
+                part("7", 0),
+            ],
+            absorbed: Vec::new(),
+        };
+        let hiding = |path, hidden: &[&str]| {
+            let hidden: Vec<_> = hidden.iter().map(|id| (*id).to_owned()).collect();
+            unsettled_claim(&rows, &report, path, &hidden).map(|row| row.bom_row)
+        };
+        let claim = |path| hiding(path, &[]);
+        assert_eq!(claim("4"), Some(5), "里面只有没对上的候选");
+        assert_eq!(claim("5"), None, "自己还有实体");
+        assert_eq!(claim("6"), None, "里面还有别的零件");
+        assert_eq!(hiding("6", &["6/2"]), Some(5), "别的零件被藏起来");
+        assert_eq!(claim("7"), None, "里面有对上的零件");
+        assert_eq!(claim("1"), Some(4));
+        assert_eq!(claim("1/3"), Some(4), "候选的下级也算候选");
+        assert_eq!(claim("1/2/5"), None);
+        assert_eq!(claim("2"), None);
+        assert_eq!(claim("2/1"), Some(4), "上级对上了，下级仍按自己那一行");
+        assert_eq!(claim("3"), None, "另一行已经认定");
+        assert_eq!(claim("9"), None, "没有行提到它");
+    }
+
+    #[test]
+    fn a_long_list_of_settled_instances_is_cut() {
+        let paths: Vec<_> = (1..=10).map(|n| format!("2/{n}")).collect();
+        let short = not_settled_for("4", 2, &paths[..2]).to_string();
+        assert!(short.contains("认定的是 2/1、2/2。"), "{short}");
+        let long = not_settled_for("4", 2, &paths).to_string();
+        assert!(long.contains("2/8 等 10 件"), "{long}");
+        assert!(!long.contains("2/9"), "{long}");
+    }
 
     #[test]
     fn all_allocated_is_not_the_same_as_focusing_on_all_instances() {
@@ -538,7 +772,6 @@ mod tests {
             material_seq: 1,
             bom_row: 2,
             allocated_count: None,
-            proposal_id: None,
             bom_evidence_sha256: "original-bom".into(),
             step_sha256: "original-step".into(),
             occurrences: vec!["2/4".into(), "2/5".into()],
