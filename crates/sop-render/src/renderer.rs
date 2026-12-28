@@ -11,6 +11,7 @@ use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sop_model::{
@@ -41,12 +42,24 @@ const FOCUS_PALETTE: &[&str] = &[
 /// 子装配内次要实体的浅色等级：与主件同色系但逐件变浅，主件保持饱和强调色。
 const CHILD_TINT_START: f64 = 0.22;
 const CHILD_TINT_END: f64 = 0.72;
-/// accentModel 多焦点装配图按标签前缀分组：1 黄、2 红、3 绿，前缀相同即同色。
-const LABEL_GROUP_COLORS: &[(&str, &str)] =
-    &[("1:", "#EAB308"), ("2:", "#DC2626"), ("3:", "#16A34A")];
+/// accentModel 多焦点装配图按标签前缀分组：前缀、颜色、中文色名，前缀相同即同色。
+pub const LABEL_GROUP_COLORS: &[(&str, &str, &str)] = &[
+    ("1:", "#EAB308", "黄"),
+    ("2:", "#DC2626", "红"),
+    ("3:", "#16A34A", "绿"),
+    ("4:", "#2563EB", "蓝"),
+    ("5:", "#9333EA", "紫"),
+    ("6:", "#E8590C", "橙"),
+    ("7:", "#0891B2", "青"),
+    ("8:", "#DB2777", "粉"),
+];
+/// 单个实体的面数超过它就不逐面着色：几千个面光列出来就要几十秒。
+const MAX_RECOLORED_FACES: u64 = 400;
 /// 局部视图的默认视角：偏高俯角便于看清腔内安装位。
 const DEFAULT_YAW: f64 = 0.52;
 const DEFAULT_PITCH: f64 = 0.78;
+/// 备选视角里的陡俯仰，约 78°：深腔里的零件要从开口侧近乎正对着看才不被腔壁挡住。
+const STEEP_PITCH: f64 = 1.36;
 /// 局部装配视图填充比例：模型占满大部分画面，同时保留引线与标注边距。
 const FILL_LOCAL: f64 = 0.76;
 /// 放大细节白模填充比例：单个零件/组件/预制件放大特写。
@@ -133,6 +146,8 @@ struct Changes {
     isolated: bool,
     hidden: Vec<Vec<u64>>,
     colored: Vec<String>,
+    /// 逐面着色的实体和面名。
+    recolored: Vec<(String, Vec<String>)>,
     /// 爆炸图移动前存的检查点。
     checkpoint: Option<u64>,
     /// 解锁前的刚性组，复原后据此核对锁定状态。
@@ -506,17 +521,33 @@ impl Renderer {
                 STEP_TIMEOUT,
             )?;
         }
+        let bodies = self.recolorable_bodies(&focus_colors)?;
         for group in focus_colors {
+            let pbr = if group.white_pbr {
+                &white_pbr
+            } else {
+                &accent_pbr
+            };
             changes.colored.extend(group.components.iter().cloned());
             self.session.command(
                 "appearance.assign",
-                json!({
-                    "components": group.components,
-                    "color": group.color,
-                    "pbr": if group.white_pbr { white_pbr.clone() } else { accent_pbr.clone() }
-                }),
+                json!({ "components": group.components, "color": group.color, "pbr": pbr }),
                 STEP_TIMEOUT,
             )?;
+            for body in group
+                .components
+                .iter()
+                .filter_map(|id| bodies.get(id))
+                .flatten()
+            {
+                let faces = self.face_names(body)?;
+                changes.recolored.push((body.clone(), faces.clone()));
+                self.session.command(
+                    "appearance.assign",
+                    json!({ "body": body, "faces": faces, "color": group.color, "pbr": pbr }),
+                    STEP_TIMEOUT,
+                )?;
+            }
         }
         changes.colored.sort();
         changes.colored.dedup();
@@ -676,6 +707,79 @@ impl Renderer {
             alternate_side: dot(requested_orbit.forward(), orbit.forward()) <= 0.0,
             size,
         })
+    }
+
+    /// 各焦点定义里要逐面着色的实体：STEP 自带的面颜色盖过组件颜色，给面着色才换得掉。
+    /// 引擎按名字找实体，不同定义里重名的会认错；这种和面太多的实体只按组件着色。
+    fn recolorable_bodies(
+        &mut self,
+        groups: &[ColorGroup],
+    ) -> Result<BTreeMap<String, Vec<String>>, RenderError> {
+        if groups.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let list = self
+            .session
+            .command("component.list", json!({}), STEP_TIMEOUT)?;
+        let DefinitionList { components } = serde_json::from_value(list)
+            .map_err(|e| RenderError::Protocol(format!("component.list 无法识别：{e}")))?;
+        let mut owners = BTreeMap::<&str, usize>::new();
+        for name in components.iter().flat_map(|definition| &definition.bodies) {
+            *owners.entry(name).or_default() += 1;
+        }
+        let focused: BTreeSet<&str> = groups
+            .iter()
+            .flat_map(|group| group.components.iter().map(String::as_str))
+            .collect();
+        let mut bodies = BTreeMap::<String, Vec<String>>::new();
+        for definition in &components {
+            let id = definition.id.to_string();
+            if focused.contains(id.as_str()) {
+                bodies.entry(id).or_default().extend(
+                    definition
+                        .bodies
+                        .iter()
+                        .filter(|name| owners[name.as_str()] == 1)
+                        .cloned(),
+                );
+            }
+        }
+        let names: Vec<&String> = bodies.values().flatten().collect();
+        if names.is_empty() {
+            return Ok(bodies);
+        }
+        let measured =
+            self.session
+                .command("inspect.measure", json!({ "bodies": names }), STEP_TIMEOUT)?;
+        // 引擎量不了的实体没有面数，同样只按组件着色。
+        let small: BTreeSet<&str> = measured["bodies"]
+            .as_array()
+            .ok_or_else(|| RenderError::Protocol("inspect.measure 缺少实体列表".to_owned()))?
+            .iter()
+            .filter(|body| {
+                body["kernel"]["faces"]
+                    .as_u64()
+                    .is_some_and(|count| count <= MAX_RECOLORED_FACES)
+            })
+            .filter_map(|body| body["name"].as_str())
+            .collect();
+        for names in bodies.values_mut() {
+            names.retain(|name| small.contains(name.as_str()));
+        }
+        Ok(bodies)
+    }
+
+    fn face_names(&mut self, body: &str) -> Result<Vec<String>, RenderError> {
+        self.session
+            .command("model.faces", json!({ "body": body }), STEP_TIMEOUT)?["faces"]
+            .as_array()
+            .and_then(|faces| {
+                faces
+                    .iter()
+                    .map(|face| face["name"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .ok_or_else(|| RenderError::Protocol(format!("model.faces 没有列出实体 {body} 的面名")))
     }
 
     /// 存检查点，解开刚性组，再把焦点件沿世界坐标平移，返回移开后重查的焦点件。导入的装配由
@@ -948,6 +1052,17 @@ impl Renderer {
         if !changes.hidden.is_empty() {
             results.push(self.visibility(json!({ "visible": true, "paths": changes.hidden })));
         }
+        for (body, faces) in &changes.recolored {
+            results.push(
+                self.session
+                    .command(
+                        "appearance.assign",
+                        json!({ "body": body, "faces": faces, "color": null }),
+                        STEP_TIMEOUT,
+                    )
+                    .map(drop),
+            );
+        }
         if !changes.colored.is_empty() {
             results.push(
                 self.session
@@ -1195,13 +1310,28 @@ fn definitions_by_id<'a>(
     definitions
 }
 
-fn different_placement_of(
-    focus: &PlacedDefinition,
+/// 参照里还有不属于任何焦点件的同定义放置，这个定义就无法单独着色。
+fn shared_outside_focus(
+    id: u64,
     references: &BTreeMap<u64, BTreeSet<&[u64]>>,
+    own: &BTreeSet<&[u64]>,
 ) -> bool {
     references
-        .get(&focus.id)
-        .is_some_and(|paths| paths.len() > 1 || !paths.contains(focus.path.as_slice()))
+        .get(&id)
+        .is_some_and(|paths| !paths.is_subset(own))
+}
+
+/// `component.list` 里逐面着色要用的部分。
+#[derive(Deserialize)]
+struct DefinitionList {
+    components: Vec<DefinitionBodies>,
+}
+
+#[derive(Deserialize)]
+struct DefinitionBodies {
+    id: u64,
+    #[serde(default)]
+    bodies: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1225,7 +1355,7 @@ struct AppearancePlan {
     shared_focus_definitions: bool,
 }
 
-/// 生成外观着色命令。SolidCraft 0.63 只接受组件定义级的颜色选择，所以先按定义归并，
+/// 生成外观着色命令。SolidCraft 0.63 的颜色落在组件定义及其面上，不分实例，所以先按定义归并，
 /// 有冲突的定义保守保留白模并在出图结果里告警。
 fn plan_appearance(
     style: Option<RenderStyle>,
@@ -1237,11 +1367,16 @@ fn plan_appearance(
 ) -> AppearancePlan {
     let reference_definitions = definitions_by_id(context, hidden);
     let references: Vec<String> = reference_definitions.keys().map(u64::to_string).collect();
+    let own: BTreeSet<&[u64]> = focus
+        .iter()
+        .flat_map(|part| part.visible_definitions(hidden))
+        .map(|body| body.path.as_slice())
+        .collect();
     let neutral_focus: BTreeSet<u64> = focus
         .iter()
         .flat_map(|part| part.visible_definitions(hidden))
-        .filter(|body| different_placement_of(body, &reference_definitions))
         .map(|body| body.id)
+        .filter(|id| shared_outside_focus(*id, &reference_definitions, &own))
         .collect();
     let shared_appearance = !neutral_focus.is_empty();
     if style == Some(RenderStyle::AccentModel) {
@@ -1332,8 +1467,9 @@ struct Entity {
 }
 
 #[derive(Debug, Clone)]
-struct FocusGroup {
+struct FocusGroup<'a> {
     entities: Vec<Entity>,
+    label: Option<&'a str>,
     /// 显式标签前缀指定的固定颜色；普通标签与无标签按既有调色板着色。
     fixed_color: Option<&'static str>,
 }
@@ -1343,24 +1479,24 @@ fn label_group_color(target: Option<&crate::FocusTarget>) -> Option<&'static str
     let label = target?.label.as_deref()?;
     LABEL_GROUP_COLORS
         .iter()
-        .find_map(|(prefix, color)| label.starts_with(prefix).then_some(*color))
+        .find_map(|(prefix, color, _)| label.starts_with(prefix).then_some(*color))
 }
 
 /// 先在整组中固定配色，再从中取局部子集，避免第二张图从首色重新排起。
 pub fn group_assembly_targets(targets: &mut [crate::FocusTarget]) {
     let free: Vec<_> = LABEL_GROUP_COLORS
         .iter()
-        .filter(|(_, color)| {
+        .filter(|(_, color, _)| {
             !targets
                 .iter()
                 .any(|t| label_group_color(Some(t)) == Some(color))
         })
-        .map(|(prefix, _)| *prefix)
+        .map(|(prefix, ..)| *prefix)
         .collect();
     let mut palette = free
         .iter()
         .copied()
-        .chain(LABEL_GROUP_COLORS.iter().map(|(p, _)| *p).cycle());
+        .chain(LABEL_GROUP_COLORS.iter().map(|(p, ..)| *p).cycle());
     let mut groups = BTreeMap::new();
     for target in targets {
         if label_group_color(Some(target)).is_some() {
@@ -1439,7 +1575,7 @@ fn plan_accent(
     neutral_focus: &BTreeSet<u64>,
     shared_appearance: bool,
 ) -> AppearancePlan {
-    let mut raw_groups: Vec<FocusGroup> = Vec::new();
+    let mut raw_groups: Vec<FocusGroup<'_>> = Vec::new();
     for (index, part) in focus.iter().enumerate() {
         let fixed_color = label_group_color(targets.get(index));
         let mut entities: Vec<Entity> = Vec::new();
@@ -1469,13 +1605,17 @@ fn plan_accent(
         if !entities.is_empty() {
             raw_groups.push(FocusGroup {
                 entities,
+                label: targets
+                    .get(index)
+                    .and_then(|target| target.label.as_deref()),
                 fixed_color,
             });
         }
     }
 
-    // 多实例预制件共享同一组定义：定义级着色本来就只能同色，合并成一个色系并告警。
-    let mut groups: Vec<FocusGroup> = Vec::new();
+    // 多实例预制件共享同一组定义：定义级着色本来就只能同色，合并成一个色系并告警；
+    // 标签完全相同且指定了颜色的，本来就要求同色，不告警。
+    let mut groups: Vec<FocusGroup<'_>> = Vec::new();
     let mut shared_focus_definitions = false;
     for group in raw_groups {
         let ids: BTreeSet<u64> = group.entities.iter().map(|entity| entity.id).collect();
@@ -1487,7 +1627,9 @@ fn plan_accent(
                     .all(|entity| ids.contains(&entity.id))
         });
         if let Some(existing) = same {
-            shared_focus_definitions = true;
+            if group.fixed_color.is_none() || existing.label != group.label {
+                shared_focus_definitions = true;
+            }
             if existing.fixed_color == group.fixed_color {
                 continue;
             }
@@ -1749,7 +1891,7 @@ fn explicit_label(target: &crate::FocusTarget, style: Option<RenderStyle>) -> Op
     let text = if style == Some(RenderStyle::AccentModel) {
         LABEL_GROUP_COLORS
             .iter()
-            .find_map(|(prefix, _)| text.strip_prefix(prefix))
+            .find_map(|(prefix, ..)| text.strip_prefix(prefix))
             .unwrap_or(text)
     } else {
         text
@@ -2142,7 +2284,6 @@ fn first_visible(
     Ok(visible_hits(entry, hidden, shown, cut)?.into_iter().next())
 }
 
-/// 焦点件被遮挡时依次尝试的备选视角：先翻到对面（如腔体开口侧），再试正俯视开口侧，局部视图再补其余方位。
 /// 焦点件较多时按等步长抽取代表子集探测视角，再对胜出视角做全量精确 B-Rep 拾取。
 fn probe_sample(focus: &[Part], max: usize) -> Vec<Part> {
     if focus.len() <= max || max == 0 {
@@ -2154,6 +2295,7 @@ fn probe_sample(focus: &[Part], max: usize) -> Vec<Part> {
         .collect()
 }
 
+/// 焦点件被遮挡时依次尝试的备选视角：先翻到对面（如腔体开口侧），局部视图再试两侧的陡视角和其余方位。
 fn fallback_orbits(
     orbit: Orbit,
     isolated_bounds: Option<Bounds>,
@@ -2162,15 +2304,14 @@ fn fallback_orbits(
 ) -> Vec<Orbit> {
     let mut out = vec![orbit.flipped()];
     if let Some(bounds) = isolated_bounds {
-        // 开口侧高俯角（近俯视），减少腔壁遮挡并更贴近工艺图纸视角。
-        let flipped_pitch = if orbit.pitch >= 0.0 { -1.25 } else { 1.25 };
-        out.push(Orbit::framing(
-            bounds,
-            orbit.yaw + std::f64::consts::PI,
-            flipped_pitch,
-            aspect,
-            fill,
-        ));
+        // 开口可能在任一侧；限定观察侧时只有同侧的那个会被采用。
+        let steep = STEEP_PITCH.copysign(orbit.pitch);
+        for (yaw, pitch) in [
+            (orbit.yaw + std::f64::consts::PI, -steep),
+            (orbit.yaw, steep),
+        ] {
+            out.push(Orbit::framing(bounds, yaw, pitch, aspect, fill));
+        }
         let half_pi = std::f64::consts::FRAC_PI_2;
         for delta in [half_pi, -half_pi] {
             out.push(Orbit::framing(
@@ -2231,8 +2372,12 @@ mod tests {
             max: [10.0, 10.0, 5.0],
         };
         let local = fallback_orbits(base, Some(bounds), 1.5, FILL_LOCAL);
-        assert_eq!(local.len(), 6);
+        assert_eq!(local.len(), 7);
         assert_eq!(local[0], base.flipped());
+        assert_eq!(
+            [local[1].pitch, local[2].pitch],
+            [-STEEP_PITCH, STEEP_PITCH]
+        );
     }
 
     #[test]
@@ -2362,17 +2507,18 @@ mod tests {
                 min: [0.; 3],
                 max: [1.; 3],
             },
-            definitions: vec![a.clone(), b, c],
+            definitions: vec![a, b, c],
         }];
-        assert!(different_placement_of(
-            &a,
-            &definitions_by_id(&reference, &[])
-        ));
-        let hidden = [vec![2, 5]];
-        assert!(!different_placement_of(
-            &a,
-            &definitions_by_id(&reference, &hidden)
-        ));
+        let shared = |hidden: &[Vec<u64>], own: &[&[u64]]| {
+            shared_outside_focus(
+                3,
+                &definitions_by_id(&reference, hidden),
+                &own.iter().copied().collect(),
+            )
+        };
+        assert!(shared(&[], &[&[2, 4]]));
+        assert!(!shared(&[vec![2, 5]], &[&[2, 4]]));
+        assert!(!shared(&[], &[&[2, 4], &[2, 5]]));
     }
 
     #[test]
@@ -2484,6 +2630,8 @@ mod tests {
             pub pick: fn(&Value) -> Value,
             /// 所有实体都归到同一个组件定义，模拟共享定义的多个实例。
             pub shared_component: Option<u64>,
+            /// 组件定义编号、直属实体名和面数。
+            pub bodies: Vec<(u64, &'static str, u64)>,
         }
 
         impl Fake {
@@ -2496,6 +2644,7 @@ mod tests {
                     png,
                     pick,
                     shared_component: None,
+                    bodies: Vec::new(),
                 }
             }
 
@@ -2600,6 +2749,35 @@ mod tests {
                             world.colors.push(params);
                         }
                         json!({})
+                    }
+                    "component.list" => {
+                        let components: Vec<Value> = self
+                            .bodies
+                            .iter()
+                            .map(|(id, name, _)| json!({ "id": id, "bodies": [name] }))
+                            .collect();
+                        json!({ "components": components })
+                    }
+                    "inspect.measure" => {
+                        let asked = params["bodies"].as_array().cloned().unwrap_or_default();
+                        let measured: Vec<Value> = self
+                            .bodies
+                            .iter()
+                            .filter(|(_, name, _)| asked.contains(&json!(name)))
+                            .map(|(_, name, faces)| json!({ "name": name, "kernel": { "faces": faces } }))
+                            .collect();
+                        json!({ "bodies": measured })
+                    }
+                    "model.faces" => {
+                        let count = self
+                            .bodies
+                            .iter()
+                            .find(|(_, name, _)| params["body"] == *name)
+                            .map_or(0, |(.., count)| *count);
+                        let faces: Vec<Value> = (0..count)
+                            .map(|index| json!({ "name": format!("F1:face:{index}") }))
+                            .collect();
+                        json!({ "faces": faces })
                     }
                     "edit.checkpoint" => {
                         world.saved = Some((world.offsets.clone(), world.locked));
@@ -2716,6 +2894,15 @@ mod tests {
             ])
         }
 
+        /// 焦点件在深腔里，只有从 -Z 侧近乎正对着看才不被腔壁挡住。
+        pub fn deep_cavity(ray: &Value) -> Value {
+            if vec3(&ray["dir"])[2] > 0.97 {
+                focus_first(ray)
+            } else {
+                context_in_front(ray)
+            }
+        }
+
         /// 射线到达高度 `z` 处的点。
         fn at_height(ray: &Value, z: f64) -> Vec3 {
             let (origin, dir) = (vec3(&ray["origin"]), vec3(&ray["dir"]));
@@ -2793,8 +2980,8 @@ mod tests {
 
     use fake::{
         CHILD, CONTEXT, FIT_DISTANCE, FIT_TARGET, FOCUS, Fake, Quirks, SPREAD_COUNT, SPREAD_FROM,
-        TestResult, World, child_first, context_in_front, cover_above, focus_first, focus_top,
-        nearest_spread, png, request, see,
+        TestResult, World, child_first, context_in_front, cover_above, deep_cavity, focus_first,
+        focus_top, nearest_spread, png, request, see,
     };
 
     const AUTO: Explode = Explode {
@@ -3066,6 +3253,34 @@ mod tests {
             (camera.up, camera.projection),
             (repeat.up, repeat.projection)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn steep_view_from_the_open_side_is_tried_on_either_side() -> TestResult {
+        for (side, same_side) in [
+            (Side::Front, false),
+            (Side::Back, false),
+            (Side::Back, true),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut renderer = Fake::new(&world, png(true)?, deep_cavity).renderer(dir.path());
+            let mut order = request(None, None);
+            order.side = side;
+            let view = if same_side {
+                renderer.render_on_requested_side(&order)?
+            } else {
+                renderer.render(&order)?
+            };
+            assert_eq!(view.metrics.visible_focus, 1, "{side:?}");
+            let camera = recipe_camera(&view)?;
+            let look = unit(sub(camera.target, camera.eye));
+            assert!(
+                (look[2] - STEEP_PITCH.sin()).abs() < 1e-9,
+                "{side:?}：{look:?}"
+            );
+        }
         Ok(())
     }
 
@@ -4085,7 +4300,7 @@ mod tests {
         for targets in [
             [style_target("2", Some("支架:1")), style_target("3", None)],
             [
-                style_target("2", Some("4:其他")),
+                style_target("2", Some("9:其他")),
                 style_target("3", Some("01:引伸柱")),
             ],
             [
@@ -4164,6 +4379,136 @@ mod tests {
             color_map(&plan).get(&10).map(String::as_str),
             Some("#EAB308")
         );
+    }
+
+    #[test]
+    fn accent_plan_colors_repeats_when_the_reference_assembly_adds_no_other_placement() {
+        let screw = |id: u64| {
+            style_part(
+                &[2, id],
+                "螺钉",
+                vec![style_definition(10, &[2, id], [1.0; 3])],
+            )
+        };
+        let targets = [
+            style_target("2/4", Some("1:螺钉")),
+            style_target("2/5", Some("1:螺钉")),
+        ];
+        let plan = |placed: &[u64]| {
+            let mut definitions = vec![style_definition(20, &[2], [9.0; 3])];
+            definitions.extend(
+                placed
+                    .iter()
+                    .map(|id| style_definition(10, &[2, *id], [1.0; 3])),
+            );
+            plan_appearance(
+                Some(RenderStyle::AccentModel),
+                ViewPurpose::LocalAssembly,
+                &[screw(4), screw(5)],
+                &targets,
+                &[style_part(&[2], "腔体组件", definitions)],
+                &[],
+            )
+        };
+
+        let all_focused = plan(&[4, 5]);
+        assert_eq!(
+            color_map(&all_focused),
+            BTreeMap::from([(10, "#EAB308".to_owned())])
+        );
+        assert!(!all_focused.shared_appearance && !all_focused.shared_focus_definitions);
+
+        let one_left_out = plan(&[4, 5, 6]);
+        assert!(one_left_out.shared_appearance);
+        assert_eq!(one_left_out.references, ["10", "20"]);
+        assert!(one_left_out.groups.is_empty(), "{:?}", one_left_out.groups);
+    }
+
+    /// 焦点件 `1/2` 有一个三面实体，参照件 `1/3` 的实体不着色。
+    fn faced(world: &std::sync::Arc<std::sync::Mutex<World>>) -> Result<Fake, png::EncodingError> {
+        let mut fake = Fake::new(world, png(true)?, focus_first);
+        fake.bodies = vec![(2, "Pin", 3), (3, "Plate", 6)];
+        Ok(fake)
+    }
+
+    const PIN_FACES: [&str; 3] = ["F1:face:0", "F1:face:1", "F1:face:2"];
+
+    fn faces_of(assigned: &[Value]) -> Vec<&Value> {
+        assigned
+            .iter()
+            .filter(|value| value.get("faces").is_some())
+            .collect()
+    }
+
+    #[test]
+    fn focus_faces_are_recolored_and_cleared() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut renderer = faced(&world)?.renderer(dir.path());
+        let mut order = request(None, None);
+        order.style = Some(RenderStyle::AccentModel);
+        order.focus = vec![style_target("1/2", Some("2:销"))];
+        renderer.render(&order)?;
+        let state = see(&world);
+        let [painted] = faces_of(&state.colors)[..] else {
+            return Err(format!("只应给焦点实体的面着色：{:?}", state.colors).into());
+        };
+        assert_eq!(painted["body"], "Pin");
+        assert_eq!(painted["faces"], json!(PIN_FACES));
+        assert_eq!(painted["color"], "#DC2626");
+        assert_eq!(
+            faces_of(&state.cleared_colors),
+            [&json!({ "body": "Pin", "faces": PIN_FACES, "color": null })]
+        );
+        assert_eq!(
+            state.calls.iter().filter(|id| *id == "model.faces").count(),
+            1
+        );
+        drop(state);
+        assert!(!renderer.is_broken());
+        Ok(())
+    }
+
+    #[test]
+    fn recolored_faces_are_cleared_when_the_shot_fails() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut fake = faced(&world)?;
+        fake.fail = Some("screenshot");
+        let mut renderer = fake.renderer(dir.path());
+        assert!(renderer.render(&request(None, None)).is_err());
+        assert!(!renderer.is_broken());
+        let state = see(&world);
+        assert_eq!(faces_of(&state.colors).len(), 1);
+        assert_eq!(
+            faces_of(&state.cleared_colors),
+            [&json!({ "body": "Pin", "faces": PIN_FACES, "color": null })]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_or_crowded_bodies_keep_the_component_color_only() -> TestResult {
+        for bodies in [
+            vec![(2, "Pin", 3), (3, "Pin", 6)],
+            vec![(2, "Pin", MAX_RECOLORED_FACES + 1)],
+        ] {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut fake = faced(&world)?;
+            fake.bodies = bodies;
+            fake.renderer(dir.path()).render(&request(None, None))?;
+            let state = see(&world);
+            assert!(
+                state
+                    .colors
+                    .iter()
+                    .any(|value| value["components"] == json!(["2"]))
+            );
+            assert!(faces_of(&state.colors).is_empty(), "{:?}", state.colors);
+            assert_eq!(state.index("model.faces"), None);
+        }
+        Ok(())
     }
 
     #[test]

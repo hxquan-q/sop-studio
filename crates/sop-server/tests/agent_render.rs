@@ -524,6 +524,11 @@ fn solidcraft_stdio_peer() -> Result {
                             {"id":92,"name":if trace_path.with_extension("headconflict").exists(){"沉头"}else if trace_path.with_extension("unnamed").exists(){"Part"}else{"螺钉"},"bodies":["Rod"],"occurrences":[{"id":5,"parent":0},{"id":7,"parent":0},{"id":8,"parent":0}]},
                             {"id":93,"name":"垫圈","bodies":["Ring"],"occurrences":[{"id":9,"parent":0},{"id":10,"parent":0},{"id":11,"parent":0}]}]})
                     }
+                    Some("inspect.measure") if params["bodies"].is_array() => {
+                        let bodies = params["bodies"].as_array().ok_or("bodies")?;
+                        json!({"bodies":bodies.iter().map(|name| json!({"name":name,"kernel":{"faces":1}})).collect::<Vec<_>>()})
+                    }
+                    Some("model.faces") => json!({"faces":[{"name":"F1:face:0"}]}),
                     Some("inspect.measure") if params["within"].is_object() => {
                         assert_eq!(params["mode"], "intersects");
                         assert!(params["within"]["max"][2].as_f64().ok_or("max")? >= 14.);
@@ -907,6 +912,10 @@ fn solidcraft_stdio_peer() -> Result {
                         if params["isolate"] == true {
                             isolated = params["paths"].as_array().ok_or("isolate paths")?.clone();
                         }
+                        json!({})
+                    }
+                    Some("appearance.assign") if params["faces"].is_array() => {
+                        assert!(params["body"].is_string());
                         json!({})
                     }
                     Some("appearance.assign") => {
