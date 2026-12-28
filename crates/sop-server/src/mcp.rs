@@ -469,7 +469,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_bom_views",
         access: Access::Main,
-        description: "传 1 至 8 行生产 BOM 的行号，在 STEP 整机里标出对得上的行并出图：一张定位图，最多两张局部放大，每行一种颜色。rows 逐行给出 state：matched 是图号和件数都对上，confirmed 是工程师确认过，这两种才出图；needsReview 是有候选但对不上，notFound 是没有候选，都不出图，一行也没对上就只返回清单。遇到 needsReview，把 differences 原样告诉工程师，请他在「项目设置 → 资料」确认并等他答复；不得改用别的行，不得用 cad_group 等工具绕过，也不得替他确认。unassigned 是还没归到任何行的组件名和件数，仅供人参考。只有工程师要求看候选长什么样时才传 candidateRow，它只画那一行的候选。只生成预览，不挂工序。",
+        description: "传 1 至 8 行生产 BOM 的行号，在 STEP 整机里标出对得上的行并出图：一张定位图，每行一张局部放大（最多四张，其余行列在 detailOmittedRows），每行一种颜色，图上的圈和标签写 BOM 行号，双圈是局部放大的那一件。半透明的是被挡住的部分，visible 按像素逐件判定。rows 逐行给出 state：matched 是图号和件数都对上，confirmed 是工程师确认过，这两种才出图；needsReview 是有候选但对不上，notFound 是没有候选，都不出图，一行也没对上就只返回清单。遇到 needsReview，把 differences 原样告诉工程师，请他在「项目设置 → 资料」确认并等他答复；不得改用别的行，不得用 cad_group 等工具绕过，也不得替他确认。unassigned 是还没归到任何行的组件名和件数，仅供人参考。只有工程师要求看候选长什么样时才传 candidateRow，它只画那一行的候选。只生成预览，不挂工序。",
     },
     ToolDef {
         name: "assembly_materials",

@@ -12,7 +12,7 @@ use crate::RenderError;
 pub(crate) type Vec3 = [f64; 3];
 
 /// 正交投影下可见区域高度与相机距离之比。
-const VIEW_HEIGHT_PER_DISTANCE: f64 = 0.8;
+pub(crate) const VIEW_HEIGHT_PER_DISTANCE: f64 = 0.8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Orbit {

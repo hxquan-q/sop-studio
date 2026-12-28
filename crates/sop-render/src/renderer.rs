@@ -1,6 +1,7 @@
 //! 一个已打开模型的 SolidCraft 会话，按出图要求截图并定位标注。
 
 pub(crate) mod bores;
+pub(crate) mod marked;
 pub(crate) mod scene;
 pub(crate) mod viewer;
 
@@ -82,10 +83,6 @@ const MIN_SIDE: f64 = 16.0;
 const RAYS_PER_FOCUS: usize = 25;
 /// 一次 `view.pick` 最多 1024 条射线；焦点件多时按整件分批，同一件的射线不拆开。
 const FOCUS_PER_PICK: usize = 1024 / RAYS_PER_FOCUS;
-/// 抽查时每个焦点件的视线数和试视角用的焦点件数。大壳体上一条视线要几十到两百毫秒，
-/// 上百个焦点件逐件用满视线会花几分钟。
-const SAMPLED_RAYS: usize = 5;
-const SAMPLED_PROBES: usize = 3;
 const RING: [f64; 3] = [0.35, 0.7, 0.92];
 const DIRECTIONS: [[f64; 2]; 8] = [
     [1.0, 0.0],
@@ -180,21 +177,11 @@ struct Shot {
     size: [u32; 2],
 }
 
-/// 试视角和核对可见性的范围。
-#[derive(Clone, Copy, Default)]
-struct Sighting<'a> {
-    requested_side_only: bool,
-    /// 只核对这些焦点件；为空时全部核对。
-    sample: Option<&'a [usize]>,
-}
-
 /// 一个焦点件的拾取结果，只算落在截图内的命中。
 #[derive(Clone, Default)]
 struct Sight {
     /// 第一条落在自身可见表面上的命中。
     hit: Option<Hit>,
-    /// 核对用的射线数，0 表示没有核对。
-    rays: usize,
     /// 第一个可见命中落在自身上的射线数。
     seen: usize,
     /// 第一个可见命中落在别的实例上时，按遮挡实例路径计数。
@@ -339,22 +326,7 @@ impl Renderer {
 
     /// 按要求出一张图。模型和显示状态在返回前恢复并核对；恢复失败时会话标记为中断。
     pub fn render(&mut self, request: &ViewRequest) -> Result<RenderedView, RenderError> {
-        self.render_with_direction(request, Sighting::default())
-    }
-
-    /// 焦点件很多时用：只核对 `checked` 列出的焦点件是否可见，其余没有锚点，也不报遮挡。
-    pub fn render_sampled(
-        &mut self,
-        request: &ViewRequest,
-        checked: &[usize],
-    ) -> Result<RenderedView, RenderError> {
-        self.render_with_direction(
-            request,
-            Sighting {
-                sample: Some(checked),
-                ..Sighting::default()
-            },
-        )
+        self.render_with_direction(request, false)
     }
 
     /// 正反双图的每个图位仍可调整取景，但必须保留其请求的观察侧。
@@ -362,19 +334,13 @@ impl Renderer {
         &mut self,
         request: &ViewRequest,
     ) -> Result<RenderedView, RenderError> {
-        self.render_with_direction(
-            request,
-            Sighting {
-                requested_side_only: true,
-                ..Sighting::default()
-            },
-        )
+        self.render_with_direction(request, true)
     }
 
     fn render_with_direction(
         &mut self,
         request: &ViewRequest,
-        sighting: Sighting<'_>,
+        requested_side_only: bool,
     ) -> Result<RenderedView, RenderError> {
         if self.session.is_broken() {
             return Err(RenderError::Broken);
@@ -392,16 +358,31 @@ impl Renderer {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut changes = Changes::default();
-        let staged = self.stage(request, &paths, &focus, &context, &mut changes, sighting);
-        let shot = match (staged, self.restore(&changes)) {
-            (Ok(shot), Ok(())) => shot,
-            (Err(error), Ok(())) => return Err(error),
+        let staged = self.stage(
+            request,
+            &paths,
+            &focus,
+            &context,
+            &mut changes,
+            requested_side_only,
+        );
+        let shot = self.settle(staged, &changes)?;
+        Ok(self.assemble(request, &paths, shot))
+    }
+
+    /// 无论出图成败都恢复显示；恢复失败时会话标记为中断。
+    fn settle<T>(
+        &mut self,
+        staged: Result<T, RenderError>,
+        changes: &Changes,
+    ) -> Result<T, RenderError> {
+        match (staged, self.restore(changes)) {
+            (staged, Ok(())) => staged,
             (staged, Err(restore)) => {
                 self.session.mark_broken();
-                return Err(staged.err().unwrap_or(restore));
+                Err(staged.err().unwrap_or(restore))
             }
-        };
-        Ok(self.assemble(request, &paths, shot))
+        }
     }
 
     fn occurrence_properties(&mut self, path: &[u64]) -> Result<Value, RenderError> {
@@ -494,10 +475,7 @@ impl Renderer {
         focus: &[Part],
         context: &[Part],
         changes: &mut Changes,
-        Sighting {
-            requested_side_only,
-            sample,
-        }: Sighting<'_>,
+        requested_side_only: bool,
     ) -> Result<Shot, RenderError> {
         let size = image_size(request.rect);
         let isolate = request.purpose != ViewPurpose::Overview;
@@ -510,21 +488,9 @@ impl Renderer {
             changes.hidden.clone_from(&paths.hidden);
             self.visibility(json!({ "visible": false, "paths": paths.hidden }))?;
         }
-        let white_pbr = json!({
-            "metallic": 0.04, "roughness": 0.78, "dielectric_ior": 1.45
-        });
-        let accent_pbr = json!({
-            "metallic": 0.06, "roughness": 0.65, "dielectric_ior": 1.45
-        });
         let is_detail = request.purpose == ViewPurpose::Foolproof
             || (request.purpose == ViewPurpose::LocalAssembly && context.is_empty());
-        let AppearancePlan {
-            references,
-            neutral_focus,
-            groups: focus_colors,
-            shared_appearance,
-            shared_focus_definitions,
-        } = plan_appearance(
+        let appearance = plan_appearance(
             request.style,
             request.purpose,
             focus,
@@ -532,63 +498,12 @@ impl Renderer {
             context,
             &paths.hidden,
         );
-        if !references.is_empty() {
-            changes.colored.extend(references.iter().cloned());
-            self.session.command(
-                "appearance.assign",
-                json!({
-                    "components": references,
-                    "color": WHITE_MODEL,
-                    "pbr": white_pbr.clone(),
-                }),
-                STEP_TIMEOUT,
-            )?;
-        }
-        if !neutral_focus.is_empty() {
-            changes.colored.extend(neutral_focus.iter().cloned());
-            self.session.command(
-                "appearance.assign",
-                json!({
-                    "components": neutral_focus,
-                    "color": WHITE_MODEL,
-                    "pbr": white_pbr.clone(),
-                }),
-                STEP_TIMEOUT,
-            )?;
-        }
-        let bodies = self.recolorable_bodies(&focus_colors)?;
-        for group in focus_colors {
-            let pbr = if group.white_pbr {
-                &white_pbr
-            } else {
-                &accent_pbr
-            };
-            changes.colored.extend(group.components.iter().cloned());
-            self.session.command(
-                "appearance.assign",
-                json!({ "components": group.components, "color": group.color, "pbr": pbr }),
-                STEP_TIMEOUT,
-            )?;
-            let mut faces = Vec::new();
-            for body in group
-                .components
-                .iter()
-                .filter_map(|id| bodies.get(id))
-                .flatten()
-            {
-                faces.extend(self.face_spots(body)?);
-            }
-            if !faces.is_empty() {
-                changes.recolored.extend(faces.iter().cloned());
-                self.session.command(
-                    "appearance.assign",
-                    json!({ "faces": faces, "color": group.color, "pbr": pbr }),
-                    STEP_TIMEOUT,
-                )?;
-            }
-        }
-        changes.colored.sort();
-        changes.colored.dedup();
+        let AppearancePlan {
+            shared_appearance,
+            shared_focus_definitions,
+            ..
+        } = appearance;
+        self.dye(appearance, changes)?;
 
         // 爆炸前的焦点件位置，局部图取景时要连同装入位置一起看到。
         let seats = focus.iter().map(|part| part.bounds).reduce(Bounds::union);
@@ -685,30 +600,19 @@ impl Renderer {
 
         let requested_orbit = orbit;
         let visible_scope = isolate.then_some(&shown[..]);
-        let checked: Vec<usize> = sample.map_or_else(|| (0..focus.len()).collect(), <[_]>::to_vec);
-        let (rays, probes) = if sample.is_some() {
-            (SAMPLED_RAYS, SAMPLED_PROBES)
-        } else {
-            (RAYS_PER_FOCUS, 6)
-        };
+        let all: Vec<usize> = (0..focus.len()).collect();
         // 指定了方向就不试别的视角，直接核对全部焦点件。
         let probed = if chosen.is_none() {
-            probe_sample(&checked, probes)
+            probe_sample(&all, 6)
         } else {
-            checked.clone()
+            all.clone()
         };
         let parts = |indexes: &[usize]| -> Vec<Part> {
             indexes.iter().map(|&i| focus[i].clone()).collect()
         };
         let probe_slice = &parts(&probed)[..];
-        let initial_probe = self.pick(
-            orbit,
-            lens,
-            (probe_slice, rays),
-            &paths.hidden,
-            visible_scope,
-            cut,
-        )?;
+        let initial_probe =
+            self.pick(orbit, lens, probe_slice, &paths.hidden, visible_scope, cut)?;
         let mut best_hits = initial_probe.iter().filter(|s| s.hit.is_some()).count();
         let mut winning_probe = initial_probe;
         // 工程师指定的方向不换成备选视角，看不到的焦点件照常列为待核项。
@@ -724,7 +628,7 @@ impl Renderer {
                 let candidate_hits = self.pick(
                     candidate,
                     lens,
-                    (probe_slice, rays),
+                    probe_slice,
                     &paths.hidden,
                     visible_scope,
                     cut,
@@ -740,14 +644,14 @@ impl Renderer {
                 }
             }
         }
-        let rest: Vec<usize> = checked
+        let rest: Vec<usize> = all
             .into_iter()
             .filter(|index| !probed.contains(index))
             .collect();
         let others = self.pick(
             orbit,
             lens,
-            (&parts(&rest), rays),
+            &parts(&rest),
             &paths.hidden,
             visible_scope,
             cut,
@@ -776,6 +680,83 @@ impl Renderer {
             alternate_side: dot(requested_orbit.forward(), orbit.forward()) <= 0.0,
             size,
         })
+    }
+
+    /// 白模和强调色着色，改动先记入 changes。
+    fn dye(
+        &mut self,
+        AppearancePlan {
+            references,
+            neutral_focus,
+            groups: focus_colors,
+            ..
+        }: AppearancePlan,
+        changes: &mut Changes,
+    ) -> Result<(), RenderError> {
+        let white_pbr = json!({
+            "metallic": 0.04, "roughness": 0.78, "dielectric_ior": 1.45
+        });
+        let accent_pbr = json!({
+            "metallic": 0.06, "roughness": 0.65, "dielectric_ior": 1.45
+        });
+        if !references.is_empty() {
+            changes.colored.extend(references.iter().cloned());
+            self.session.command(
+                "appearance.assign",
+                json!({
+                    "components": references,
+                    "color": WHITE_MODEL,
+                    "pbr": white_pbr.clone(),
+                }),
+                STEP_TIMEOUT,
+            )?;
+        }
+        if !neutral_focus.is_empty() {
+            changes.colored.extend(neutral_focus.iter().cloned());
+            self.session.command(
+                "appearance.assign",
+                json!({
+                    "components": neutral_focus,
+                    "color": WHITE_MODEL,
+                    "pbr": white_pbr.clone(),
+                }),
+                STEP_TIMEOUT,
+            )?;
+        }
+        let bodies = self.recolorable_bodies(&focus_colors)?;
+        for group in focus_colors {
+            let pbr = if group.white_pbr {
+                &white_pbr
+            } else {
+                &accent_pbr
+            };
+            changes.colored.extend(group.components.iter().cloned());
+            self.session.command(
+                "appearance.assign",
+                json!({ "components": group.components, "color": group.color, "pbr": pbr }),
+                STEP_TIMEOUT,
+            )?;
+            let mut faces = Vec::new();
+            for body in group
+                .components
+                .iter()
+                .filter_map(|id| bodies.get(id))
+                .flatten()
+            {
+                faces.extend(self.face_spots(body)?);
+            }
+            if !faces.is_empty() {
+                changes.recolored.extend(faces.iter().cloned());
+                self.session.command(
+                    "appearance.assign",
+                    json!({ "faces": faces, "color": group.color, "pbr": pbr }),
+                    STEP_TIMEOUT,
+                )?;
+            }
+        }
+        changes.colored.sort();
+        changes.colored.dedup();
+        Ok(())
     }
 
     /// 各焦点定义里要逐面着色的实体：STEP 自带的面颜色盖过组件颜色，给面着色才换得掉。
@@ -1027,7 +1008,7 @@ impl Renderer {
         &mut self,
         orbit: Orbit,
         lens: Lens,
-        (focus, rays_per_focus): (&[Part], usize),
+        focus: &[Part],
         hidden: &[Vec<u64>],
         shown: Option<&[Vec<u64>]>,
         cut: Option<Cut>,
@@ -1048,7 +1029,7 @@ impl Renderer {
                 .map(|part| part.bounds)
                 .reduce(Bounds::union)
                 .map_or(0.0, |bounds| bounds.diag());
-        let mut rays = Vec::with_capacity(focus.len() * rays_per_focus);
+        let mut rays = Vec::with_capacity(focus.len() * RAYS_PER_FOCUS);
         for part in focus {
             let center = part.bounds.center();
             let (half_width, half_height) = half_extent(part.bounds, right, up);
@@ -1062,7 +1043,7 @@ impl Renderer {
                     targets.push(add(center, shift));
                 }
             }
-            rays.extend(targets.into_iter().take(rays_per_focus).map(|target| {
+            rays.extend(targets.into_iter().map(|target| {
                 let origin = sub(target, scale(forward, reach));
                 let origin = cut.map_or(origin, |cut| cut.clip(origin, forward));
                 json!({ "origin": origin, "dir": forward })
@@ -1086,11 +1067,8 @@ impl Renderer {
         }
 
         let mut sights = Vec::with_capacity(focus.len());
-        for (part, chunk) in focus.iter().zip(entries.chunks(rays_per_focus)) {
-            let mut sight = Sight {
-                rays: rays_per_focus,
-                ..Sight::default()
-            };
+        for (part, chunk) in focus.iter().zip(entries.chunks(RAYS_PER_FOCUS)) {
+            let mut sight = Sight::default();
             for entry in chunk {
                 let hits = visible_hits(entry, hidden, shown, cut)?;
                 let Some(first) = hits.first() else {
@@ -1224,9 +1202,6 @@ impl Renderer {
             .zip(&request.focus)
             .enumerate()
         {
-            if shot.sights.get(index).is_some_and(|sight| sight.rays == 0) {
-                continue;
-            }
             let id = callout_id(&request.callout_prefix, &part.path);
             let hit = shot.sights.get(index).and_then(|sight| sight.hit.clone());
             let point = hit
@@ -1271,7 +1246,7 @@ impl Renderer {
             .sights
             .iter()
             .enumerate()
-            .filter(|(_, sight)| sight.seen < sight.rays && !sight.blockers.is_empty())
+            .filter(|(_, sight)| sight.seen < RAYS_PER_FOCUS && !sight.blockers.is_empty())
             .filter_map(|(index, sight)| {
                 let focus = join(&shot.focus.get(index)?.path);
                 let mut blockers: Vec<(&String, &u32)> = sight.blockers.iter().collect();
@@ -2307,19 +2282,16 @@ fn focus_share(shot: &Shot, [width, height]: [u32; 2]) -> f64 {
         .focus
         .iter()
         .zip(&shot.sights)
-        .filter(|(_, sight)| sight.rays > 0)
         .map(|(part, sight)| {
             let [x, y] = orbit.project(part.bounds.center(), width, height);
             let (half_width, half_height) = half_extent(part.bounds, right, up);
             let (dx, dy) = (half_width * scale, half_height * scale);
             let across = ((x + dx).min(w) - (x - dx).max(0.0)).max(0.0);
             let down = ((y + dy).min(h) - (y - dy).max(0.0)).max(0.0);
-            across * down * sight.seen as f64 / sight.rays as f64
+            across * down * sight.seen as f64 / RAYS_PER_FOCUS as f64
         })
         .sum();
-    // 抽查时按核对过的那几件推算全部。
-    let checked = shot.sights.iter().filter(|sight| sight.rays > 0).count();
-    visible * shot.focus.len() as f64 / checked.max(1) as f64 / (w * h)
+    visible / (w * h)
 }
 
 /// 一条射线由近到远的命中里，第一个在当前显示状态下可见的；被剖掉一侧的命中不算。
@@ -3881,7 +3853,6 @@ mod tests {
             focus: vec![part.clone()],
             sights: vec![Sight {
                 hit: None,
-                rays: RAYS_PER_FOCUS,
                 seen: RAYS_PER_FOCUS,
                 ..Sight::default()
             }],
@@ -4581,6 +4552,34 @@ mod tests {
             faces_of(&state.cleared_colors),
             [&json!({ "faces": pin_faces(), "color": null })]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn marked_rows_are_restored_when_a_shot_fails() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut fake = faced(&world)?;
+        fake.fail = Some("screenshot");
+        let mut renderer = fake.renderer(dir.path());
+        let marked = renderer.mark_rows(&crate::MarkRequest {
+            rows: vec![crate::MarkedRow {
+                number: 7,
+                occurrences: vec!["2".to_owned()],
+            }],
+            backdrop: vec!["3".to_owned()],
+            max_details: 1,
+        });
+        assert!(marked.is_err());
+        assert!(!renderer.is_broken());
+        let state = see(&world);
+        assert_eq!(faces_of(&state.colors).len(), 1);
+        assert_eq!(
+            faces_of(&state.cleared_colors),
+            [&json!({ "faces": pin_faces(), "color": null })]
+        );
+        let toggles = state.calls.iter().filter(|id| *id == "browser.visibility");
+        assert_eq!(toggles.count(), 2, "隔离后要撤回");
         Ok(())
     }
 

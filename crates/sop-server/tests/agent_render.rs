@@ -63,6 +63,70 @@ fn peer_screenshot(args: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// 按真实相机把场景里正在显示的件画成矩形，近的盖住远的。
+fn scene_screenshot(args: &Value, scene: &Value, shown: &[Value]) -> Result<Vec<u8>> {
+    let side = |key: &str| {
+        args[key]
+            .as_u64()
+            .map(|n| n as usize)
+            .ok_or("screenshot size")
+    };
+    let (width, height) = (side("width")?, side("height")?);
+    let camera = &args["camera"];
+    let number = |key: &str| camera[key].as_f64().ok_or("camera");
+    let target: [f64; 3] = serde_json::from_value(camera["target"].clone())?;
+    let ((sy, cy), (sp, cp)) = (number("yaw")?.sin_cos(), number("pitch")?.sin_cos());
+    let axes = [
+        [cy, -sy, 0.0],
+        [sy * sp, cy * sp, cp],
+        [sy * cp, cy * cp, -sp],
+    ];
+    let density = height as f64 / (0.8 * number("distance")?);
+    let mut boxes = Vec::new();
+    for part in scene["properties"]
+        .as_object()
+        .ok_or("properties")?
+        .values()
+    {
+        if !shown.contains(&part["path"]) {
+            continue;
+        }
+        let bbox = &part["bodies"][0]["bbox"];
+        let mut span = [[f64::MAX, f64::MIN]; 3];
+        for corner in 0..8 {
+            let mut offset = [0.0; 3];
+            for (i, value) in offset.iter_mut().enumerate() {
+                let end = if corner >> i & 1 == 0 { "min" } else { "max" };
+                *value = bbox[end][i].as_f64().ok_or("bbox")? - target[i];
+            }
+            for (axis, [low, high]) in axes.iter().zip(&mut span) {
+                let along: f64 = (0..3).map(|i| axis[i] * offset[i]).sum();
+                *low = low.min(along);
+                *high = high.max(along);
+            }
+        }
+        boxes.push((span, part["occurrence"].as_u64().ok_or("occurrence")?));
+    }
+    boxes.sort_by(|a, b| b.0[2][0].total_cmp(&a.0[2][0]));
+    let mut pixels = vec![230; width * height * 3];
+    for ([across, up, _], id) in boxes {
+        let edge = |v: f64, end: usize| v.clamp(0.0, end as f64) as usize;
+        let x = |v: f64| edge(width as f64 / 2.0 + v * density, width);
+        let y = |v: f64| edge(height as f64 / 2.0 - v * density, height);
+        for row in y(up[1])..y(up[0]) {
+            let line = &mut pixels[row * width * 3..][..width * 3];
+            line[x(across[0]) * 3..x(across[1]) * 3].fill(20 * id as u8);
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&pixels)?;
+    writer.finish()?;
+    Ok(bytes)
+}
+
 fn last_screenshot_request(dir: &Path) -> Result<Value> {
     let trace = fs::read_to_string(dir.join("rpc.jsonl"))?;
     for line in trace.lines().rev() {
@@ -1163,7 +1227,13 @@ fn solidcraft_stdio_peer() -> Result {
                     }
                 }
                 if !trace_path.with_extension("empty").exists() {
-                    let mut png = peer_screenshot(args)?;
+                    let scene = trace_path.with_extension("scene");
+                    let mut png = if scene.is_file() {
+                        let scene = serde_json::from_slice(&fs::read(scene)?)?;
+                        scene_screenshot(args, &scene, &isolated)?
+                    } else {
+                        peer_screenshot(args)?
+                    };
                     let damage = trace_path.with_extension("damage");
                     if damage.is_file() {
                         match fs::read_to_string(damage)?.as_str() {
@@ -4304,6 +4374,15 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
     let views = mixed["views"].as_array().ok_or("views")?;
     assert_eq!(views[0]["role"], "location");
     assert!(views.len() > 1, "支架远小于底板，应另出局部放大: {mixed}");
+    assert_eq!(mixed["detailOmittedRows"], json!([]));
+    assert!(
+        rows[1]["drawn"]["instances"]
+            .as_array()
+            .is_some_and(|all| all.iter().all(|shown| shown["visible"] == true)),
+        "{mixed}"
+    );
+    assert_eq!(views[0]["composition"]["visibleFocus"], 2);
+    assert_eq!(views[0]["risks"], json!([]));
     for view in views {
         assert!(
             !view["reuse"]["focus"].to_string().contains("\"4\""),
