@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use rusqlite::{OptionalExtension, params};
-use sop_ingest::{BomLine, MatchBasis};
+use sop_ingest::BomLine;
 use sop_model::{
     Actor, Confirmation, DraftPageMaterials, DraftWorkbookPreview, FieldRef, FileChange, Finding,
     Layout, MaterialLine, MaterialRole, Operation, Page, PageWrite, Project, ReviewHistory,
@@ -20,7 +20,7 @@ use crate::error::{Result, StoreError, io_at};
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
 
-/// 本工序直接装入的物料已登记实例，或它的 BOM 行有图号完全一致或受控别名的 STEP 实例。
+/// 本工序直接装入的物料已登记实例，或它的 BOM 行有图号完全一致、受控别名或工程师确认的 STEP 实例。
 fn has_sure_instance(ingest: &IngestRecord, m: &MaterialLine) -> bool {
     if !matches!(m.role, MaterialRole::Direct) {
         return false;
@@ -44,15 +44,7 @@ fn has_sure_instance(ingest: &IngestRecord, m: &MaterialLine) -> bool {
         .iter()
         .filter(|entry| entry.row == line.row)
         .flat_map(|entry| &entry.candidates)
-        .any(|c| {
-            matches!(
-                c.basis,
-                MatchBasis::Drawing {
-                    needs_confirmation: false,
-                    ..
-                } | MatchBasis::ControlledAlias { .. }
-            )
-        })
+        .any(|c| c.basis.is_sure())
 }
 
 /// 每个修订能否署名，顺序与修订一致。
@@ -577,7 +569,7 @@ impl Store {
     }
 
     fn review_ingest(&self, id: &str) -> Result<Option<IngestRecord>> {
-        match self.ingest_record(id) {
+        match self.reviewed_ingest(id) {
             Ok(record) => Ok(Some(record)),
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),

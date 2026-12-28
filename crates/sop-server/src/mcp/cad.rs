@@ -183,6 +183,10 @@ enum Request {
     Geometry(cad_query::Query),
     Inspect(cad_inspect::Query),
     Cluster(cad_group::GroupArgs),
+    BomViews(
+        cad_preview::bom_views::Args,
+        Option<cad_preview::bom_views::Prepared>,
+    ),
     Preview(Box<cad_preview::Prepared>),
     Gallery(Vec<cad_preview::Subject>),
 }
@@ -264,6 +268,9 @@ impl Request {
             | "cad_assembly_groups"
             | "cad_assembly_graph" => cad_inspect::parse(name, args).map(Self::Inspect),
             "cad_group" => cad_group::parse(args).map(Self::Cluster),
+            "cad_bom_views" => {
+                cad_preview::bom_views::parse(args).map(|args| Self::BomViews(args, None))
+            }
             _ => Err(RenderError::Invalid("未知的几何查询".into())),
         }
     }
@@ -406,6 +413,17 @@ impl Request {
                 }
             }
             Self::Cluster(args) => cad_group::run(renderer, args, record, proposals)?,
+            Self::BomViews(args, prepared) => {
+                let prepared = prepared
+                    .ok_or_else(|| RenderError::Invalid("没有读到生产 BOM 的复核结果".into()))?;
+                let (meta, artifacts) =
+                    cad_preview::bom_views::run(renderer, args, &prepared, source)?;
+                return Ok(Inspection {
+                    meta,
+                    artifacts,
+                    preview: None,
+                });
+            }
             Self::Preview(prepared) => {
                 let (meta, png) = cad_preview::run(renderer, &prepared)?;
                 return Ok(Inspection {
@@ -863,7 +881,23 @@ fn explore(
     };
     // 精查的就绪信号延迟到结果缓存后，冷开和求交合用一次后台通知。
     let fit = target.is_some();
-    let ready = if cold || fit {
+    let bom_report = if let Request::BomViews(args, _) = &request {
+        let report = app
+            .store
+            .lock()
+            .map_err(|_| ApiError::internal("项目存储不可用"))?
+            .bom_review_report(pid)?;
+        if let Some(mut listed) =
+            cad_preview::bom_views::listing(args, &report).map_err(engine_error)?
+        {
+            listed["stepSha256"] = json!(sha);
+            return Ok(Output::json(listed));
+        }
+        Some(report)
+    } else {
+        None
+    };
+    let ready = if cold || fit || bom_report.is_some() {
         Some(ready)
     } else {
         let _ = ready.send(());
@@ -911,6 +945,11 @@ fn explore(
             }
         },
     )?;
+    if let (Request::BomViews(_, prepared), Some(report)) = (&mut request, bom_report) {
+        *prepared = Some(
+            cad_preview::bom_views::prepare(&mut open.renderer, report).map_err(engine_error)?,
+        );
+    }
     let warming = !fit && ready.is_some_and(|sender| sender.send(()).is_err());
     let mut evidence = None;
     let result = if warming {

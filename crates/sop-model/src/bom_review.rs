@@ -1,0 +1,151 @@
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::Quantity;
+
+/// 一行生产 BOM 与 STEP 实例对得上的程度。只有 matched 和 confirmed 能直接出图、当身份依据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BomMatchState {
+    /// 图号（含版次）完全一致或命中受控别名，没有其他行争用；整机用量按件计时件数也相等。
+    Matched,
+    /// 工程师确认过，且 STEP 原件和 BOM 行都没变。
+    Confirmed,
+    /// 有候选但对不上，等工程师复核。
+    NeedsReview,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BomDifferenceField {
+    DrawingNo,
+    Revision,
+    Name,
+    Specification,
+    Count,
+    /// 候选实例也是其他行的候选；model 写那些行。
+    Contested,
+}
+
+/// 一项对不上的内容。为 null 表示那一边没有写。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomDifference {
+    pub field: BomDifferenceField,
+    pub bom: Option<String>,
+    pub model: Option<String>,
+}
+
+/// 同一个组件定义、同一条理由的候选实例。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomCandidateGroup {
+    pub component: String,
+    pub count: u32,
+    pub occurrences: Vec<String>,
+    /// 可直接显示的候选理由。
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BomReviewVerdict {
+    Confirmed,
+    /// 不是这个零件，不再作为这一行的候选。
+    Rejected,
+    /// 撤回这一行此前的全部裁定。
+    Withdrawn,
+}
+
+/// 工程师的一次裁定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomReviewDecision {
+    pub verdict: BomReviewVerdict,
+    pub occurrences: Vec<String>,
+    pub by: String,
+    pub at: String,
+}
+
+/// 提交裁定。两个摘要照抄复核表，原件或 BOM 行变了就拒绝；occurrences 取自该行当前候选，撤回时为空。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct BomReviewRequest {
+    pub verdict: BomReviewVerdict,
+    pub occurrences: Vec<String>,
+    pub step_sha256: String,
+    pub bom_evidence_sha256: String,
+    pub by: String,
+}
+
+/// 存库的一行裁定，绑定 STEP 摘要和 BOM 行证据，证据变了就不再生效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BomReview {
+    pub bom_row: u32,
+    pub bom_evidence_sha256: String,
+    pub step_sha256: String,
+    pub decisions: Vec<BomReviewDecision>,
+}
+
+impl BomReview {
+    pub fn occurrences(&self, verdict: BomReviewVerdict) -> impl Iterator<Item = &str> {
+        self.decisions
+            .iter()
+            .filter(move |decision| decision.verdict == verdict)
+            .flat_map(|decision| &decision.occurrences)
+            .map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomLineReview {
+    pub bom_row: u32,
+    pub part_no: String,
+    pub name: String,
+    pub drawing_no: Option<String>,
+    pub specification: Option<String>,
+    pub qty_product: Option<Quantity>,
+    /// 提交裁定时照抄。
+    pub bom_evidence_sha256: String,
+    pub state: BomMatchState,
+    /// matched 和 confirmed 时是认定的实例，needsReview 时是候选。上下级重复的只留最外层。
+    pub candidates: Vec<BomCandidateGroup>,
+    /// 全部候选的件数。
+    pub count: u32,
+    pub differences: Vec<BomDifference>,
+    /// 现在有效的裁定。
+    pub decisions: Vec<BomReviewDecision>,
+    /// 以前的裁定因 STEP 原件或 BOM 行变化而失效。
+    pub expired: bool,
+}
+
+/// 没有归到任何 BOM 行的组件定义，只供人参考。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnassignedComponent {
+    pub component: String,
+    pub count: u32,
+}
+
+/// 生产 BOM 逐行的复核表。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BomReviewReport {
+    /// 提交裁定时照抄。
+    pub step_sha256: String,
+    pub rows: Vec<BomLineReview>,
+    pub unassigned: Vec<UnassignedComponent>,
+}

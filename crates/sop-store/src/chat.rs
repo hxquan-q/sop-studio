@@ -8,11 +8,11 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
-    Actor, AnswerChoice, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride, FieldRef,
-    Finding, FlowStep, HeaderField, JobState, LedgerTask, MaterialAttr, MaterialRole, ModelRef,
-    Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED, Severity, Source,
-    SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn, TurnOutcome,
-    UserMessage, WriteState,
+    Actor, AnswerChoice, BomReviewVerdict, ChatEvent, ChatMode, Conversation, EventBody,
+    FieldOverride, FieldRef, Finding, FlowStep, HeaderField, JobState, LedgerTask, MaterialAttr,
+    MaterialRole, ModelRef, Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED,
+    Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn,
+    TurnOutcome, UserMessage, WriteState,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1397,6 +1397,19 @@ impl Store {
                     }
                 }
                 _ => {}
+            }
+        }
+        // 工程师确认了对应实例，这一行关于图号、名称、件数和归属的待核项随之了结。
+        for review in self.current_bom_reviews(pid)? {
+            if review
+                .occurrences(BomReviewVerdict::Confirmed)
+                .next()
+                .is_some()
+            {
+                settled.extend(
+                    ["count", "drawing-variant", "name-only", "ambiguous"]
+                        .map(|code| format!("bom:{}:{code}", review.bom_row)),
+                );
             }
         }
         Ok(settled)

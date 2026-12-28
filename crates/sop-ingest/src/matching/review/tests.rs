@@ -1,0 +1,270 @@
+use sop_model::Actor;
+
+use super::super::tests::{line, occurrence};
+use super::*;
+
+fn drawn(row: u32, drawing: &str, name: &str, qty: u32) -> BomLine {
+    BomLine {
+        drawing_no: Some(drawing.into()),
+        qty_product: Some(Quantity::Count { value: qty }),
+        ..line(row, name, None)
+    }
+}
+
+fn judge(bom: &[BomLine], parts: &[Occurrence]) -> Vec<Judgement> {
+    judge_bom(bom, &match_bom(bom, parts, &[]).0, &[], &[])
+}
+
+fn fields(judged: &Judgement) -> Vec<(BomDifferenceField, Option<&str>, Option<&str>)> {
+    judged
+        .differences
+        .iter()
+        .map(|d| (d.field, d.bom.as_deref(), d.model.as_deref()))
+        .collect()
+}
+
+fn decision(verdict: BomReviewVerdict, occurrences: &[&str]) -> BomReviewDecision {
+    BomReviewDecision {
+        verdict,
+        occurrences: occurrences.iter().map(|id| (*id).to_owned()).collect(),
+        by: "王工".into(),
+        at: "2026-01-01T00:00:00Z".into(),
+    }
+}
+
+fn review(bom_row: u32, decisions: Vec<BomReviewDecision>) -> BomReview {
+    BomReview {
+        bom_row,
+        bom_evidence_sha256: String::new(),
+        step_sha256: String::new(),
+        decisions,
+    }
+}
+
+#[test]
+fn only_an_exact_drawing_with_the_right_count_is_matched() {
+    use BomDifferenceField as Field;
+    let bom = [
+        drawn(2, "ABC1234-A", "盖板", 2),
+        drawn(3, "ABC2234-A", "底座", 1),
+        drawn(4, "ABC3234", "支架", 1),
+        drawn(5, "ABC4234-A", "压块", 3),
+        line(6, "垫块", Some("ABC5234 铝")),
+        drawn(7, "ABC6234", "标签", 1),
+    ];
+    let parts = [
+        occurrence("1", "ABC1234-A_V100", "a:1"),
+        occurrence("2", "ABC1234-A_V100", "a:2"),
+        occurrence("3", "ABC2234-D_V100", "b:1"),
+        occurrence("4", "ABC3234-B_V100", "c:1"),
+        occurrence("5", "ABC4234-A", "d:1"),
+        occurrence("6", "ABC5234", "e:1"),
+    ];
+    let judged = judge(&bom, &parts);
+    let states: Vec<_> = judged.iter().map(|j| j.state).collect();
+    use BomMatchState::{Matched, NeedsReview, NotFound};
+    assert_eq!(
+        states,
+        [
+            Matched,
+            NeedsReview,
+            NeedsReview,
+            NeedsReview,
+            NeedsReview,
+            NotFound
+        ]
+    );
+    assert_eq!(judged[0].candidates[0].occurrences, ["1", "2"]);
+    assert!(judged[0].differences.is_empty());
+    assert_eq!(
+        fields(&judged[1]),
+        [(Field::Revision, Some("A"), Some("D"))]
+    );
+    assert_eq!(fields(&judged[2]), [(Field::Revision, None, Some("B"))]);
+    assert_eq!(fields(&judged[3]), [(Field::Count, Some("3"), Some("1"))]);
+    assert_eq!(
+        fields(&judged[4]),
+        [(Field::DrawingNo, None, Some("ABC5234"))]
+    );
+    assert!(judged[5].candidates.is_empty());
+}
+
+#[test]
+fn names_and_spellings_are_only_reasons_to_look() {
+    use BomDifferenceField as Field;
+    let bom = [
+        line(2, "内六角螺钉", Some("M6×20")),
+        BomLine {
+            drawing_no: Some("XYZ9001".into()),
+            ..line(3, "隔热垫", Some("Ø6x21.5"))
+        },
+        BomLine {
+            drawing_no: Some("XYZ9002".into()),
+            ..line(4, "圆柱销", Some("Ø5x31"))
+        },
+    ];
+    let parts = [
+        occurrence("1", "内六角螺钉", "s:1"),
+        occurrence("2", "GEREDIAN_6X21_5", "j:1"),
+        occurrence("3", "PIN_5X31", "p:1"),
+    ];
+    let judged = judge(&bom, &parts);
+    assert!(judged.iter().all(|j| j.state == BomMatchState::NeedsReview));
+    assert_eq!(
+        fields(&judged[0]),
+        [
+            (Field::DrawingNo, None, Some("内六角螺钉")),
+            (Field::Specification, Some("M6×20"), None),
+        ]
+    );
+    assert_eq!(
+        fields(&judged[1]),
+        [(Field::DrawingNo, Some("XYZ9001"), Some("GEREDIAN_6X21_5"))]
+    );
+    assert_eq!(
+        fields(&judged[2]),
+        [
+            (Field::DrawingNo, Some("XYZ9002"), Some("PIN_5X31")),
+            (Field::Name, Some("圆柱销"), Some("PIN_5X31")),
+        ]
+    );
+}
+
+#[test]
+fn another_part_claiming_the_same_instance_is_contested_but_a_process_state_is_not() {
+    let child = BomLine {
+        sequence: "2.1".into(),
+        parent_sequence: Some("2".into()),
+        ..drawn(3, "ABC1234-A", "盖板", 1)
+    };
+    let parts = [occurrence("1", "ABC1234-A", "a:1")];
+    let bom = [drawn(2, "ABC1234-A", "盖板", 1), child];
+    assert!(
+        judge(&bom, &parts)
+            .iter()
+            .all(|j| j.state == BomMatchState::Matched)
+    );
+
+    let bom = [
+        drawn(2, "ABC1234-A", "盖板", 1),
+        drawn(3, "ABC1234-A", "盖板", 1),
+    ];
+    let judged = judge(&bom, &parts);
+    assert_eq!(judged[0].state, BomMatchState::NeedsReview);
+    assert_eq!(
+        fields(&judged[0]),
+        [(BomDifferenceField::Contested, None, Some("第 3 行"))]
+    );
+}
+
+#[test]
+fn a_blank_borrows_its_parent_part_for_review_until_the_engineer_rejects_it() {
+    let bom = [
+        drawn(2, "ABC1234-A", "盖板", 1),
+        BomLine {
+            sequence: "2.1".into(),
+            parent_sequence: Some("2".into()),
+            ..drawn(3, "ABC7777", "盖板毛坯", 1)
+        },
+    ];
+    let parts = [occurrence("1", "ABC1234-A", "a:1")];
+    let mut report = match_bom(&bom, &parts, &[]).0;
+    let judged = judge_bom(&bom, &report, &[], &[]);
+    assert_eq!(judged[0].state, BomMatchState::Matched);
+    assert_eq!(judged[1].state, BomMatchState::NeedsReview);
+    assert_eq!(judged[1].candidates[0].occurrences, ["1"]);
+    assert!(judged[1].candidates[0].reason.contains("第 2 行"));
+
+    let rejected = [review(
+        3,
+        vec![decision(BomReviewVerdict::Rejected, &["1"])],
+    )];
+    let judged = judge_bom(&bom, &report, &[], &rejected);
+    assert_eq!(judged[1].state, BomMatchState::NotFound);
+
+    let confirmed = [review(
+        3,
+        vec![decision(BomReviewVerdict::Confirmed, &["1"])],
+    )];
+    apply_reviews(&mut report, &confirmed);
+    let judged = judge_bom(&bom, &report, &[], &confirmed);
+    assert_eq!(judged[0].state, BomMatchState::Matched);
+    assert_eq!(judged[1].state, BomMatchState::Confirmed);
+}
+
+#[test]
+fn confirmation_replaces_the_candidates_and_contests_other_rows() {
+    let bom = [line(2, "垫片", None), line(3, "垫片", None)];
+    let parts = [
+        occurrence("1", "垫片", "a:1"),
+        occurrence("2", "弹簧", "b:1"),
+    ];
+    let mut report = match_bom(&bom, &parts, &[]).0;
+    let reviews = [review(
+        2,
+        vec![decision(BomReviewVerdict::Confirmed, &["1"])],
+    )];
+    apply_reviews(&mut report, &reviews);
+    let judged = judge_bom(&bom, &report, &[], &reviews);
+    assert_eq!(judged[0].state, BomMatchState::Confirmed);
+    assert!(judged[0].differences.is_empty());
+    assert_eq!(judged[1].state, BomMatchState::NeedsReview);
+    assert!(
+        judged[1]
+            .differences
+            .iter()
+            .any(|d| d.field == BomDifferenceField::Contested)
+    );
+    assert_eq!(
+        unassigned_components(&report, &[]),
+        [UnassignedComponent {
+            component: "弹簧".into(),
+            count: 1
+        }]
+    );
+}
+
+#[test]
+fn an_agent_draft_still_needs_review() {
+    let bom = [line(2, "垫片", None)];
+    let parts = [occurrence("1", "PART_X", "a:1")];
+    let report = match_bom(&bom, &parts, &[]).0;
+    let draft = MaterialProposal {
+        id: "d".into(),
+        project_id: "p".into(),
+        bom_row: 2,
+        bom_evidence_sha256: String::new(),
+        step_sha256: String::new(),
+        occurrences: vec!["1".into()],
+        reason: "外径相同".into(),
+        actor: Actor::Studio,
+        conversation_id: "c".into(),
+        at: String::new(),
+    };
+    let judged = judge_bom(&bom, &report, &[draft], &[]);
+    assert_eq!(judged[0].state, BomMatchState::NeedsReview);
+    assert_eq!(judged[0].candidates[0].reason, "Agent 关联草稿：外径相同");
+}
+
+#[test]
+fn archives_without_clues_are_filled_in_and_current_ones_stay_the_same() {
+    let bom = [
+        drawn(2, "ABC1234-A", "盖板", 1),
+        line(3, "隔热垫", Some("Ø6x21.5")),
+        line(4, "包装箱", None),
+    ];
+    let parts = [
+        occurrence("1", "ABC1234-A", "a:1"),
+        occurrence("2", "GEREDIAN_6X21_5", "j:1"),
+        occurrence("3", "OTHER", "o:1"),
+    ];
+    let current = match_bom(&bom, &parts, &[]).0;
+    let mut same = current.clone();
+    refresh_matches(&bom, &mut same);
+    assert_eq!(same, current);
+
+    let mut old = current.clone();
+    old.lines[1].candidates.clear();
+    refresh_matches(&bom, &mut old);
+    assert_eq!(old, current);
+}

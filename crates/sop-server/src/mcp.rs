@@ -467,6 +467,11 @@ const TOOLS: &[ToolDef] = &[
         description: "按物理接触与对齐孔串把多个小 BOM 行（或种子实例）聚合成独立的复合结构实例簇，供 STEP 拍平或跨节点分布时整组定位并做无背景隔离渲染。用 exclude 排除腔体/大底板可将整机多处同款结构拆成独立分组；返回每组覆盖情况（matchedRows/missingRows）、未纳入的物理近邻（extraNeighbors）以及可直接试拍的 isolatedPreviewReuse。结果只是几何线索，不替代分料或身份裁定。",
     },
     ToolDef {
+        name: "cad_bom_views",
+        access: Access::Main,
+        description: "传 1 至 8 行生产 BOM 的行号，在 STEP 整机里标出对得上的行并出图：一张定位图，最多两张局部放大，每行一种颜色。rows 逐行给出 state：matched 是图号和件数都对上，confirmed 是工程师确认过，这两种才出图；needsReview 是有候选但对不上，notFound 是没有候选，都不出图，一行也没对上就只返回清单。遇到 needsReview，把 differences 原样告诉工程师，请他在「项目设置 → 资料」确认并等他答复；不得改用别的行，不得用 cad_group 等工具绕过，也不得替他确认。unassigned 是还没归到任何行的组件名和件数，仅供人参考。只有工程师要求看候选长什么样时才传 candidateRow，它只画那一行的候选。只生成预览，不挂工序。",
+    },
+    ToolDef {
         name: "assembly_materials",
         access: Access::All,
         description: "按 pageId 查本工序分料、已明确的 STEP 路径、候选争用和待指认项。组装配图时按物料区分，不把候选总数当本工序用量。",
@@ -539,7 +544,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "view_image",
         access: Access::All,
-        description: "看本项目的图片。path 传工序配图路径，或用 artifactSha256 回看 cad_gallery、cad_assembly_views、cad_group_views、cad_tightening_route 或 cad_review_site 的一张归档图，两者只传一项。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
+        description: "看本项目的图片。path 传工序配图路径，或用 artifactSha256 回看 cad_gallery、cad_assembly_views、cad_bom_views、cad_group_views、cad_tightening_route 或 cad_review_site 的一张归档图，两者只传一项。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
     },
     ToolDef {
         name: "write_page",
@@ -709,6 +714,7 @@ fn input_schema(name: &str) -> Value {
         | "cad_assembly_groups"
         | "cad_assembly_graph" => cad_inspect::schema(name),
         "cad_group" => cad_group::schema(),
+        "cad_bom_views" => cad_preview::bom_views::schema(),
         "cad_preview" => cad_preview::schema(),
         "assembly_materials" => assembly_materials::schema(),
         "cad_assembly_views" => cad_preview::assembly_schema(),
@@ -839,7 +845,7 @@ fn input_schema(name: &str) -> Value {
         "view_image" => object(
             json!({
                 "path": text("相对项目目录的路径，如 media/A05-0.png；与 artifactSha256 二选一"),
-                "artifactSha256": {"type":"string","pattern":"^[a-f0-9]{64}$","description":"cad_gallery 的 views[].sha256，不是 STEP 摘要"},
+                "artifactSha256": {"type":"string","pattern":"^[a-f0-9]{64}$","description":"cad_gallery、cad_bom_views 等返回的 views[].sha256，不是 STEP 摘要"},
                 "crop": {
                     "type": "object",
                     "description": "可选：按原图像素范围裁剪后返回 PNG，只支持 PNG 图片",
@@ -1001,6 +1007,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_review_site" => "标记装配复核位置",
         "cad_clearance" => "检查干涉与间距",
         "cad_group" => "聚合复合结构实例",
+        "cad_bom_views" => "按 BOM 行出图",
         "cad_preview" => "试拍工序视图",
         "import_findings" => "查导入待核项",
         "library" => "查公司库",
@@ -2572,7 +2579,7 @@ async fn dispatch(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output>
 }
 
 fn ingest(store: &Store, pid: &str) -> sop_store::Result<Option<IngestRecord>> {
-    match store.ingest_record(pid) {
+    match store.reviewed_ingest(pid) {
         Ok(record) => Ok(Some(record)),
         Err(StoreError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
@@ -2601,6 +2608,8 @@ fn archived_material<'a>(record: &'a IngestRecord, material: &MaterialLine) -> O
     (matches.next().is_none() && material.sources.first() == Some(&line.source)).then_some(line)
 }
 
+/// 每个候选是否被别的行以同级或更强的依据争用。工程师确认过的不再算争用；
+/// 确认给同一零件的另一个加工状态，也不影响本行。
 fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, bool)> {
     let mut best_other = HashMap::new();
     for c in record
@@ -2608,7 +2617,18 @@ fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, b
         .lines
         .iter()
         .filter(|line| line.row != row)
-        .flat_map(|line| &line.candidates)
+        .flat_map(|line| line.candidates.iter().map(|c| (line.row, c)))
+        .filter(|(other, c)| {
+            !matches!(c.basis, MatchBasis::Confirmed { .. })
+                || !sop_ingest::same_part(
+                    &record.bom,
+                    &record.matches,
+                    row,
+                    *other,
+                    &c.occurrence_id,
+                )
+        })
+        .map(|(_, c)| c)
     {
         best_other
             .entry(c.occurrence_id.as_str())
@@ -2624,9 +2644,10 @@ fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, b
         .map(|c| {
             (
                 c,
-                best_other
-                    .get(c.occurrence_id.as_str())
-                    .is_some_and(|&rank| rank <= c.rank),
+                !matches!(c.basis, MatchBasis::Confirmed { .. })
+                    && best_other
+                        .get(c.occurrence_id.as_str())
+                        .is_some_and(|&rank| rank <= c.rank),
             )
         })
         .collect()
@@ -2662,19 +2683,15 @@ fn selection_material_evidence(
             if material.occurrences.iter().any(|path| path == occurrence) {
                 return Some(json!({"seq": material.seq, "bomRow": line.row, "basis": "recordedOccurrence"}));
             }
-            let (basis, rank) = record.matches.lines.iter()
-                .filter(|entry| entry.row == line.row)
-                .flat_map(|entry| &entry.candidates)
-                .filter(|entry| entry.occurrence_id == occurrence && entry.effective_body_count() != 0)
-                .find_map(|entry| match entry.basis {
-                    MatchBasis::Drawing { needs_confirmation: false, .. } => Some(("exactDrawingCandidate", entry.rank)),
-                    MatchBasis::ControlledAlias { .. } => Some(("controlledAliasCandidate", entry.rank)),
+            let (basis, contested) = ranked_candidates(record, line.row)
+                .into_iter()
+                .filter(|(entry, _)| entry.occurrence_id == occurrence && entry.effective_body_count() != 0)
+                .find_map(|(entry, contested)| match entry.basis {
+                    MatchBasis::Drawing { needs_confirmation: false, .. } => Some(("exactDrawingCandidate", contested)),
+                    MatchBasis::ControlledAlias { .. } => Some(("controlledAliasCandidate", contested)),
+                    MatchBasis::Confirmed { .. } => Some(("engineerConfirmedCandidate", contested)),
                     _ => None,
                 })?;
-            let contested = record.matches.lines.iter()
-                .filter(|entry| entry.row != line.row)
-                .flat_map(|entry| &entry.candidates)
-                .any(|other| other.occurrence_id == occurrence && other.rank <= rank);
             Some(json!({"seq": material.seq, "bomRow": line.row, "basis": basis, "contested": contested}))
         })
     }).collect();
@@ -3002,44 +3019,35 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     "remark": line.remark,
                 })
             };
-            let mut by_row = HashMap::<_, Vec<_>>::new();
-            let mut best = HashMap::new();
-            for matched in &record.matches.lines {
-                for c in &matched.candidates {
-                    by_row.entry(matched.row).or_default().push(c);
-                    // 竞争关系按整份归档计算，不能因关键词或分页隐藏另一条同级候选。
-                    let (rank, owner) = best
-                        .entry(c.occurrence_id.as_str())
-                        .or_insert((c.rank, Some(matched.row)));
-                    if c.rank < *rank {
-                        (*rank, *owner) = (c.rank, Some(matched.row));
-                    } else if c.rank == *rank && *owner != Some(matched.row) {
-                        *owner = None;
-                    }
-                }
-            }
+            let reviewed = match store.bom_review_report(pid) {
+                Ok(report) => report.rows,
+                Err(StoreError::NotFound(_)) => Vec::new(),
+                Err(e) => return Err(e),
+            };
             let mut items = Vec::new();
             for line in &record.bom {
                 let proposal = proposals.iter().find(|p| p.bom_row == line.row);
-                let row_candidates = by_row.get(&line.row).into_iter().flatten().copied();
+                // 竞争关系按整份归档计算，不能因关键词或分页隐藏另一条同级候选。
+                let row_candidates = ranked_candidates(&record, line.row);
                 if let Some(path) = &occurrence
-                    && !row_candidates.clone().any(|c| &c.occurrence_id == path)
+                    && !row_candidates.iter().any(|(c, _)| &c.occurrence_id == path)
                     && !proposal.is_some_and(|p| p.occurrences.contains(path))
                 {
                     continue;
                 }
                 let prefix = format!("bom:{}:", line.row);
                 let paths: std::collections::HashSet<_> = row_candidates
-                    .clone()
-                    .map(|c| c.occurrence_id.as_str())
+                    .iter()
+                    .map(|(c, _)| c.occurrence_id.as_str())
                     .collect();
                 let candidates: Vec<Value> = row_candidates
-                    .filter(|c| {
+                    .into_iter()
+                    .filter(|(c, _)| {
                         occurrence
                             .as_ref()
                             .is_none_or(|path| &c.occurrence_id == path)
                     })
-                    .map(|c| {
+                    .map(|(c, contested)| {
                         let ancestor = c
                             .occurrence_id
                             .match_indices('/')
@@ -3049,7 +3057,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                         json!({
                             "occurrenceId": c.occurrence_id,
                             "ancestorCandidate": ancestor,
-                            "contested": best[c.occurrence_id.as_str()].1 != Some(line.row),
+                            "contested": contested,
                             "bodyCount": c.body_count,
                             "subtreeBodyCount": c.effective_body_count(),
                             "isAssembly": c.is_assembly(),
@@ -3076,6 +3084,10 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 let mut item = line_item(None, line);
                 if let Some(proposal) = proposal {
                     item["materialProposal"] = json!(proposal);
+                }
+                if let Some(review) = reviewed.iter().find(|review| review.bom_row == line.row) {
+                    item["matchState"] = json!(review.state);
+                    item["differences"] = json!(review.differences);
                 }
                 item["candidates"] = json!(candidates);
                 item["findings"] = json!(findings);
@@ -4510,6 +4522,7 @@ mod tests {
             assert!(!tools.contains(&"cad_review_site"));
             assert!(tools.contains(&"cad_assembly_groups"));
             assert!(!tools.contains(&"cad_group_views"));
+            assert!(!tools.contains(&"cad_bom_views"));
             assert!(!tools.contains(&"cad_tightening_route"));
             assert!(!tools.contains(&"cad_route_draft"));
             assert!(!tools.contains(&"cad_insertion_path"));

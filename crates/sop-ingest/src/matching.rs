@@ -11,9 +11,14 @@ use crate::{
     bom::{leading_drawing, part_no},
 };
 
+mod review;
 mod similar;
 #[cfg(test)]
 mod tests;
+
+pub use review::{
+    Judgement, apply_reviews, judge_bom, refresh_matches, same_part, unassigned_components,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(
@@ -39,15 +44,33 @@ pub enum MatchBasis {
         name: bool,
         size: bool,
     },
+    /// 工程师确认的实例，裁定单独存库，不写进归档。
+    Confirmed {
+        by: String,
+        at: String,
+    },
 }
 
 impl MatchBasis {
+    /// 完整图号、受控别名或工程师确认，能当身份依据。
+    pub fn is_sure(&self) -> bool {
+        matches!(
+            self,
+            Self::Drawing {
+                needs_confirmation: false,
+                ..
+            } | Self::ControlledAlias { .. }
+                | Self::Confirmed { .. }
+        )
+    }
+
     fn rank(&self) -> u32 {
         match self {
             Self::Drawing {
                 needs_confirmation: false,
                 ..
-            } => 1,
+            }
+            | Self::Confirmed { .. } => 1,
             Self::ControlledAlias { .. } => 2,
             Self::Drawing {
                 needs_confirmation: true,
@@ -210,6 +233,19 @@ fn drawing_variant(label: &str) -> Option<&str> {
         .then_some(stem)
 }
 
+/// 图号主体和版次；已去掉导出版本，看不出版次时为 `None`。
+fn revision_of(label: &str) -> Option<(&str, &str)> {
+    if let Some(stem) = drawing_variant(label) {
+        let revision = label[stem.len() + 1..].trim_end_matches(['-', '_', '.']);
+        return Some((stem, revision));
+    }
+    let (stem, suffix) = label.split_once('_')?;
+    let suffix = suffix.trim_end_matches(['-', '_']);
+    (suffix.bytes().all(|b| b.is_ascii_alphabetic())
+        && stem.bytes().filter(u8::is_ascii_digit).count() >= 4)
+        .then_some((stem, suffix))
+}
+
 struct Prepared<'a> {
     occurrence: &'a Occurrence,
     names: HashSet<String>,
@@ -232,15 +268,7 @@ impl<'a> Prepared<'a> {
             drawings.insert(key(label));
             let no_export_version = without_export_version(label);
             drawings.insert(key(no_export_version));
-            if let Some(stem) = drawing_variant(no_export_version) {
-                stems.insert(key(stem));
-            } else if let Some((stem, suffix)) = no_export_version.split_once('_')
-                && suffix
-                    .trim_end_matches(['-', '_'])
-                    .bytes()
-                    .all(|b| b.is_ascii_alphabetic())
-                && stem.bytes().filter(u8::is_ascii_digit).count() >= 4
-            {
+            if let Some((stem, _)) = revision_of(no_export_version) {
                 stems.insert(key(stem));
             }
         }

@@ -266,9 +266,10 @@ impl BomIndex {
                 let Ok(path) = canonical_occurrence_path(&c.occurrence_id) else {
                     continue;
                 };
-                let contested = best
-                    .get(&path)
-                    .is_some_and(|(_, owner)| *owner != Some(matched.row));
+                let contested = !matches!(c.basis, sop_ingest::MatchBasis::Confirmed { .. })
+                    && best
+                        .get(&path)
+                        .is_some_and(|(_, owner)| *owner != Some(matched.row));
                 let ev = OccurrenceEvidence {
                     bom_row: Some(matched.row),
                     match_basis: basis_name(&c.basis),
@@ -344,7 +345,7 @@ impl BomIndex {
 
 fn rank_of(basis: &str) -> u8 {
     match basis {
-        "exactDrawing" => 1,
+        "exactDrawing" | "engineerConfirmed" => 1,
         "controlledAlias" => 2,
         "materialProposal" => 3,
         "partialDrawing" => 4,
@@ -502,15 +503,19 @@ impl UnionFind {
     }
 }
 
+pub(super) fn union(a: CadCandidateBounds, b: CadCandidateBounds) -> CadCandidateBounds {
+    CadCandidateBounds {
+        min: [0, 1, 2].map(|i| a.min[i].min(b.min[i])),
+        max: [0, 1, 2].map(|i| a.max[i].max(b.max[i])),
+    }
+}
+
 fn union_bounds(
     a: Option<CadCandidateBounds>,
     b: Option<CadCandidateBounds>,
 ) -> Option<CadCandidateBounds> {
     match (a, b) {
-        (Some(x), Some(y)) => Some(CadCandidateBounds {
-            min: [0, 1, 2].map(|i| x.min[i].min(y.min[i])),
-            max: [0, 1, 2].map(|i| x.max[i].max(y.max[i])),
-        }),
+        (Some(x), Some(y)) => Some(union(x, y)),
         (x, y) => x.or(y),
     }
 }
@@ -555,7 +560,7 @@ fn map_occurrence_bodies(
 }
 
 /// 一次 `component.list` 拿到全机所有实例的展开结果，供元数据与外部邻居实体名反查复用。
-fn read_component_occurrences(
+pub(super) fn read_component_occurrences(
     renderer: &mut Renderer,
 ) -> Result<Vec<sop_ingest::Occurrence>, RenderError> {
     let components = renderer.tool(
@@ -715,7 +720,7 @@ fn resolve_external_body_owners(
 
 /// 在同组目标里既命中父子装配节点又命中其多级后代时，始终保留最外层目标节点，
 /// 并把所有后代对应的 BOM 行归并记入该最外层祖先节点的覆盖集合。
-fn rollup_nested_targets(
+pub(super) fn rollup_nested_targets(
     raw_targets: &[String],
     assignments: &mut HashMap<String, Vec<u32>>,
 ) -> Vec<String> {

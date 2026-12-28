@@ -84,6 +84,12 @@ CREATE TABLE IF NOT EXISTS material_proposals (
     body TEXT NOT NULL,
     PRIMARY KEY (project_id, bom_row)
 );
+CREATE TABLE IF NOT EXISTS bom_reviews (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    bom_row INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (project_id, bom_row)
+);
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     project_id TEXT,

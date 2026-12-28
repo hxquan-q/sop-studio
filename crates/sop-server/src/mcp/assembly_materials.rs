@@ -118,6 +118,7 @@ pub(super) fn basis_name(basis: &MatchBasis) -> &'static str {
         MatchBasis::ControlledAlias { .. } => "controlledAlias",
         MatchBasis::Name { .. } => "nameOnly",
         MatchBasis::Similar { .. } => "similarText",
+        MatchBasis::Confirmed { .. } => "engineerConfirmed",
     }
 }
 
@@ -134,17 +135,6 @@ fn candidate_entry(candidate: &MatchCandidate) -> Value {
     })
 }
 
-fn is_weak_basis(basis: &MatchBasis) -> bool {
-    matches!(
-        basis,
-        MatchBasis::Drawing {
-            needs_confirmation: true,
-            ..
-        } | MatchBasis::Name { .. }
-            | MatchBasis::Similar { .. }
-    )
-}
-
 #[derive(Default)]
 struct CandidateLists {
     reliable: Vec<String>,
@@ -154,14 +144,14 @@ struct CandidateLists {
     contested_total: usize,
 }
 
-/// 与 cad_choice::choices 同一口径：有实体（或含子件实体的子装配）、未争用、完整图号或受控别名。
+/// 与 cad_choice::choices 同一口径：有实体（或含子件实体的子装配）、未争用、完整图号、受控别名或工程师确认。
 fn candidates(record: &IngestRecord, row: u32) -> CandidateLists {
     let mut lists = CandidateLists::default();
     for (candidate, is_contested) in ranked_candidates(record, row) {
         if candidate.effective_body_count() > 0 {
             if is_contested {
                 lists.contested.push(candidate_entry(candidate));
-            } else if is_weak_basis(&candidate.basis) {
+            } else if !candidate.basis.is_sure() {
                 lists.weak.push(candidate_entry(candidate));
             }
         }

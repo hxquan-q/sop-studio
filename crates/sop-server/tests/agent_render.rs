@@ -1074,6 +1074,45 @@ fn solidcraft_stdio_peer() -> Result {
                         }
                         json!({"hits":hits})
                     }
+                    Some("view.pick") if trace_path.with_extension("scene").is_file() => {
+                        let scene: Value =
+                            serde_json::from_slice(&fs::read(trace_path.with_extension("scene"))?)?;
+                        let mut answers = Vec::new();
+                        for ray in params["rays"].as_array().ok_or("rays")? {
+                            let origin: [f64; 3] = serde_json::from_value(ray["origin"].clone())?;
+                            let dir: [f64; 3] = serde_json::from_value(ray["dir"].clone())?;
+                            let mut hits = Vec::new();
+                            for part in scene["properties"]
+                                .as_object()
+                                .ok_or("properties")?
+                                .values()
+                            {
+                                let bbox = &part["bodies"][0]["bbox"];
+                                let (mut enter, mut leave) = (f64::MIN, f64::MAX);
+                                for i in 0..3 {
+                                    let at = |side: &str| {
+                                        (bbox[side][i].as_f64().unwrap_or_default() - origin[i])
+                                            / dir[i]
+                                    };
+                                    enter = enter.max(at("min").min(at("max")));
+                                    leave = leave.min(at("min").max(at("max")));
+                                }
+                                if enter <= leave && isolated.contains(&part["path"]) {
+                                    hits.push((enter, part["path"].clone()));
+                                }
+                            }
+                            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            answers.push(
+                                hits.into_iter()
+                                    .map(|(t, path)| {
+                                        let point = [0, 1, 2].map(|i| origin[i] + t * dir[i]);
+                                        json!({"occurrence": path, "point": point})
+                                    })
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                        json!({"hits": answers})
+                    }
                     Some("view.pick") => {
                         let count = params["rays"].as_array().ok_or("pick rays")?.len();
                         // 装配组图只对首个焦点件拾取，其余隔离件仅作参照。
@@ -1083,38 +1122,12 @@ fn solidcraft_stdio_peer() -> Result {
                             isolated.len()
                         };
                         assert!(!isolated.is_empty() && count.is_multiple_of(focus_count));
-                        let scene_file = trace_path.with_extension("scene");
-                        let props = if scene_file.is_file() {
-                            let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
-                            Some(scene["properties"].clone())
-                        } else {
-                            None
-                        };
                         let hits: Vec<_> = (0..count)
                             .map(|i| {
                                 let k = i / (count / focus_count);
-                                if let Some(ref props) = props {
-                                    let key = isolated[k]
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .map(|n| n.as_u64().unwrap_or_default().to_string())
-                                        .collect::<Vec<_>>()
-                                        .join("/");
-                                    let bbox = &props[&key]["bodies"][0]["bbox"];
-                                    let cx = (bbox["min"][0].as_f64().unwrap_or(0.0)
-                                        + bbox["max"][0].as_f64().unwrap_or(4.0))
-                                        * 0.5;
-                                    let cy = (bbox["min"][1].as_f64().unwrap_or(0.0)
-                                        + bbox["max"][1].as_f64().unwrap_or(4.0))
-                                        * 0.5;
-                                    let cz = bbox["max"][2].as_f64().unwrap_or(4.0);
-                                    json!([{"point":[cx,cy,cz],"occurrence":isolated[k]}])
-                                } else {
-                                    // 同名件重排或只画第二件时，命中仍在上面声明的实例包围盒中。
-                                    let x = if isolated[k] == json!([2, 6]) { 2 } else { 22 };
-                                    json!([{"point":[x,2,4],"occurrence":isolated[k]}])
-                                }
+                                // 同名件重排或只画第二件时，命中仍在上面声明的实例包围盒中。
+                                let x = if isolated[k] == json!([2, 6]) { 2 } else { 22 };
+                                json!([{"point":[x,2,4],"occurrence":isolated[k]}])
                             })
                             .collect();
                         json!({"hits":hits})
@@ -4113,6 +4126,181 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
         studio.finish(&fresh["jobId"], 10).await?["state"]["kind"],
         "done"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Result {
+    let studio = Studio::new(None)?;
+    let part = |id: u64, name: &str, body: &str| json!({"id": id, "name": name, "parent": 1, "bodies": [body], "children": []});
+    let placed = |id: u64, component: u64, body: &str, x: f64, size: f64, height: f64| {
+        json!({
+            "name": format!("part:{id}"), "coordinate_frame": "world", "occurrence": id, "path": [id], "body_count": 1,
+            "bodies": [{"name": body, "component": component, "path": [id],
+                "bbox": {"min": [x, 0.0, 0.0], "max": [x + size, size, height]}}]
+        })
+    };
+    let scene = json!({
+        "components": {"components": [
+            {"id": 1, "name": "Root", "parent": null, "bodies": [], "children": [
+                {"id": 1, "component": 10, "name": "Chassis:1"},
+                {"id": 2, "component": 20, "name": "Bracket:1"},
+                {"id": 4, "component": 40, "name": "Screw:1"},
+                {"id": 5, "component": 20, "name": "Bracket:2"},
+                {"id": 7, "component": 50, "name": "Unknown:1"}
+            ]},
+            part(10, "CHASSIS", "ChassisBody"),
+            part(20, "BR2000", "BracketBody"),
+            part(40, "SC4000-B", "ScrewBody"),
+            part(50, "PART_99", "UnknownBody")
+        ]},
+        "properties": {
+            "1": placed(1, 10, "ChassisBody", 0.0, 400.0, 1.0),
+            "2": placed(2, 20, "BracketBody", 10.0, 4.0, 4.0),
+            "4": placed(4, 40, "ScrewBody", 14.0, 4.0, 4.0),
+            "5": placed(5, 20, "BracketBody (Bracket:2)", 300.0, 4.0, 4.0),
+            "7": placed(7, 50, "UnknownBody", 200.0, 4.0, 4.0)
+        }
+    });
+    fs::write(
+        studio.dir.path().join("rpc.scene"),
+        serde_json::to_vec(&scene)?,
+    )?;
+    let ingest_path =
+        Store::open(studio.dir.path().join("studio"))?.project_file(PROJECT, "ingest.json")?;
+    let mut archive: Value = serde_json::from_slice(&fs::read(&ingest_path)?)?;
+    let bom_line = |row: u32, name: &str, drawing: &str, qty: u32| {
+        json!({
+            "row": row, "sequence": row.to_string(), "partNo": format!("P-{row}"), "drawingNo": drawing, "name": name,
+            "quantity": {"kind": "count", "value": qty}, "qtyProduct": {"kind": "count", "value": qty},
+            "unit": "件", "keyMaterial": false, "source": {"kind": "bom", "reference": format!("第 {row} 行")}
+        })
+    };
+    let candidate = |occurrence: &str, component: &str, drawing: &str, partial: bool| {
+        json!({
+            "occurrenceId": occurrence, "path": [component], "component": component,
+            "bodyCount": 1, "subtreeBodyCount": 1, "rank": if partial { 3 } else { 1 },
+            "basis": {"kind": "drawing", "drawingNo": drawing, "needsConfirmation": partial}
+        })
+    };
+    archive["bom"] = json!([
+        bom_line(10, "支架", "BR2000", 2),
+        bom_line(11, "螺钉", "SC4000-A", 1),
+        bom_line(12, "包装箱", "PK9000", 1)
+    ]);
+    archive["matches"] = json!({
+        "lines": [
+            {"row": 10, "candidates": [candidate("2", "BR2000", "BR2000", false), candidate("5", "BR2000", "BR2000", false)]},
+            {"row": 11, "candidates": [candidate("4", "SC4000-B", "SC4000-A", true)]},
+            {"row": 12, "candidates": []}
+        ],
+        "unmatchedOccurrences": [
+            {"occurrenceId": "1", "path": ["Chassis:1"], "componentName": "CHASSIS", "bodies": ["ChassisBody"], "subtreeBodyCount": 1},
+            {"occurrenceId": "7", "path": ["Unknown:1"], "componentName": "PART_99", "bodies": ["UnknownBody"], "subtreeBodyCount": 1}
+        ]
+    });
+    fs::write(&ingest_path, serde_json::to_vec(&archive)?)?;
+
+    let mixed = studio
+        .tool("cad_bom_views", json!({"bomRows": [11, 10, 12]}), true)
+        .await?;
+    let rows = mixed["rows"].as_array().ok_or("rows")?;
+    let states: Vec<_> = rows.iter().map(|row| &row["state"]).collect();
+    assert_eq!(states, ["needsReview", "matched", "notFound"]);
+    assert_eq!(
+        rows[0]["differences"],
+        json!([{"field": "revision", "bom": "A", "model": "B"}])
+    );
+    assert_eq!(rows[0]["candidates"][0]["component"], "SC4000-B");
+    assert!(rows[0]["candidates"][0]["drawn"].is_null());
+    assert!(rows[0]["unassigned"].as_array().is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part["component"] == "PART_99" && part["count"] == 1)
+    }));
+    assert_eq!(
+        rows[1]["drawn"]["instances"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(mixed["reviewNote"].is_string());
+    assert_eq!(
+        mixed["context"],
+        json!({"source": "auto", "occurrences": ["1"]})
+    );
+    let views = mixed["views"].as_array().ok_or("views")?;
+    assert_eq!(views[0]["role"], "location");
+    assert!(views.len() > 1, "支架远小于底板，应另出局部放大: {mixed}");
+    for view in views {
+        assert!(
+            !view["reuse"]["focus"].to_string().contains("\"4\""),
+            "没确认的候选不能出现在图里: {view}"
+        );
+    }
+
+    let listed = studio
+        .tool("cad_bom_views", json!({"bomRows": [11, 12]}), true)
+        .await?;
+    assert_eq!(listed["views"], json!([]));
+
+    let peek = studio
+        .tool("cad_bom_views", json!({"candidateRow": 11}), true)
+        .await?;
+    assert_eq!(peek["rows"][0]["state"], "needsReview");
+    assert!(peek["rows"][0]["candidates"][0]["drawn"].is_object());
+    let shown = studio.api("artifacts", None).await?;
+    let sha = &peek["views"][0]["sha256"];
+    let artifact = shown
+        .as_array()
+        .ok_or("artifacts")?
+        .iter()
+        .find(|artifact| {
+            &artifact["sha256"] == sha
+                && artifact["title"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("候选，待复核"))
+        })
+        .ok_or_else(|| format!("候选图名: {shown}"))?;
+    assert!(
+        artifact["warnings"][0]
+            .as_str()
+            .is_some_and(|text| text.contains("版次 BOM A，图纸 B"))
+    );
+    studio
+        .tool("cad_bom_views", json!({"candidateRow": 10}), false)
+        .await?;
+
+    let table = studio.api("bom-reviews", None).await?;
+    let mut decision = json!({
+        "verdict": "confirmed", "occurrences": table["rows"][1]["candidates"][0]["occurrences"],
+        "stepSha256": table["stepSha256"], "bomEvidenceSha256": table["rows"][1]["bomEvidenceSha256"], "by": "王工"
+    });
+    let after = studio.api("bom-reviews/11", Some(&decision)).await?;
+    assert_eq!(after["rows"][1]["state"], "confirmed");
+    let drawn = studio
+        .tool("cad_bom_views", json!({"bomRows": [11]}), true)
+        .await?;
+    assert_eq!(drawn["rows"][0]["state"], "confirmed");
+    assert_eq!(drawn["rows"][0]["drawn"]["instances"][0]["occurrence"], "4");
+    assert!(
+        drawn["views"][0]["reuse"]["intent"]
+            .as_str()
+            .is_some_and(|text| text.contains("工程师确认"))
+    );
+    let bom = studio.tool("bom", json!({"occurrence": "4"}), true).await?;
+    assert_eq!(bom["bom"]["items"][0]["matchState"], "confirmed");
+    assert_eq!(
+        bom["bom"]["items"][0]["candidates"][0]["basis"]["kind"],
+        "confirmed"
+    );
+
+    decision["verdict"] = json!("withdrawn");
+    decision["occurrences"] = json!([]);
+    let after = studio.api("bom-reviews/11", Some(&decision)).await?;
+    assert_eq!(after["rows"][1]["state"], "needsReview");
+    let listed = studio
+        .tool("cad_bom_views", json!({"bomRows": [11]}), true)
+        .await?;
+    assert_eq!(listed["views"], json!([]));
     Ok(())
 }
 

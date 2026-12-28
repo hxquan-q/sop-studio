@@ -1,6 +1,7 @@
 //! 临时试拍与独立图集共用正式出图的相机和拾取规则。只有图集保存到项目。
 
 use super::*;
+pub(super) mod bom_views;
 pub(super) mod tightening;
 use sop_model::{
     CadCandidateBounds, CadRecipe, Explode, Framing, Rect, RenderStyle, SectionPlane, Side,
@@ -121,7 +122,7 @@ pub(super) fn assembly_schema() -> Value {
                 "type": "array", "minItems": 1,
                 "items": object(json!({
                     "occurrence": text("STEP 实例路径"),
-                    "label": text("标注文字；可在同类件名称前加色组前缀 1: 黄、2: 红、3: 绿，两图沿用同组颜色"),
+                    "label": text("标注文字；可在同类件名称前加色组前缀 1: 黄、2: 红、3: 绿、4: 蓝、5: 紫、6: 橙、7: 青、8: 粉，两图沿用同组颜色"),
                 }), &["occurrence"]),
                 "description": "所装或要核对的实例，保留顺序和标签",
             },

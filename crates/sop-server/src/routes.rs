@@ -20,7 +20,7 @@ use crate::api::{ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
 use crate::runtime::{self, ChatConfig};
-use crate::{chat_api, comments, folders, imports, layouts, mcp, renders};
+use crate::{bom_reviews, chat_api, comments, folders, imports, layouts, mcp, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -167,6 +167,11 @@ impl AppState {
                 get(folders::reference_review).post(folders::omit_reference),
             )
             .route("/projects/{id}/ingest", get(imports::ingest_record))
+            .route("/projects/{id}/bom-reviews", get(bom_reviews::list))
+            .route(
+                "/projects/{id}/bom-reviews/{row}",
+                post(bom_reviews::decide),
+            )
             .route("/projects/{id}/pages", get(pages))
             .route("/projects/{id}/pages/{page}", get(page))
             .route("/projects/{id}/pages/{page}/worksheet", get(page_worksheet))

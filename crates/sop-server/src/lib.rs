@@ -4,6 +4,7 @@
 
 mod api;
 mod assets;
+mod bom_reviews;
 mod chat_api;
 mod comments;
 mod error;

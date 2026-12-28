@@ -7,6 +7,7 @@
 
 mod artifacts;
 mod author;
+mod bom_review;
 mod chat;
 mod comments;
 mod create;

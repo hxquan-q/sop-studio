@@ -5,4 +5,4 @@ export type MatchBasis = { "kind": "drawing", drawingNo: string,
 /**
  * 图号主体一致，但版次或尾缀缺失、不同，或图号只写在规格文字开头。
  */
-needsConfirmation: boolean, } | { "kind": "controlledAlias", alias: Alias, } | { "kind": "name", name: string, } | { "kind": "similar", name: boolean, size: boolean, };
+needsConfirmation: boolean, } | { "kind": "controlledAlias", alias: Alias, } | { "kind": "name", name: string, } | { "kind": "similar", name: boolean, size: boolean, } | { "kind": "confirmed", by: string, at: string, };

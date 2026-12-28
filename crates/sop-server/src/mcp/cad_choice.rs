@@ -45,15 +45,7 @@ pub(super) fn scope(
 }
 
 pub(super) fn reliable(candidate: &sop_ingest::MatchCandidate, contested: bool) -> bool {
-    candidate.effective_body_count() > 0
-        && !contested
-        && matches!(
-            candidate.basis,
-            sop_ingest::MatchBasis::Drawing {
-                needs_confirmation: false,
-                ..
-            } | sop_ingest::MatchBasis::ControlledAlias { .. }
-        )
+    candidate.effective_body_count() > 0 && !contested && candidate.basis.is_sure()
 }
 
 struct Choices {

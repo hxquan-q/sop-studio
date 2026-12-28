@@ -2,7 +2,7 @@ use sop_model::{Source, SourceKind};
 
 use super::*;
 
-fn line(row: u32, name: &str, spec: Option<&str>) -> BomLine {
+pub(super) fn line(row: u32, name: &str, spec: Option<&str>) -> BomLine {
     BomLine {
         row,
         sequence: row.to_string(),
@@ -25,7 +25,7 @@ fn line(row: u32, name: &str, spec: Option<&str>) -> BomLine {
     }
 }
 
-fn occurrence(id: &str, component: &str, placement: &str) -> Occurrence {
+pub(super) fn occurrence(id: &str, component: &str, placement: &str) -> Occurrence {
     Occurrence {
         occurrence_id: id.into(),
         path: vec!["装配体".into(), placement.into()],

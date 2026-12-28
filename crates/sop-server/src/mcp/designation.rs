@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 
-use sop_ingest::MatchBasis;
 use sop_model::{MaterialLine, MaterialProposal, MaterialRole, Page, Quantity};
 use sop_store::{IngestRecord, Result, Store, StoreError};
 
@@ -122,15 +121,6 @@ fn check_candidates(
             material.part_no
         )));
     };
-    let strong = |candidate: &sop_ingest::MatchCandidate| {
-        matches!(
-            candidate.basis,
-            MatchBasis::Drawing {
-                needs_confirmation: false,
-                ..
-            } | MatchBasis::ControlledAlias { .. }
-        )
-    };
     let strong_paths = |own: bool| -> HashSet<String> {
         record
             .matches
@@ -138,7 +128,7 @@ fn check_candidates(
             .iter()
             .filter(|other| (other.row == line.row) == own)
             .flat_map(|other| &other.candidates)
-            .filter(|candidate| strong(candidate))
+            .filter(|candidate| candidate.basis.is_sure())
             .filter_map(|candidate| {
                 sop_render::canonical_occurrence_path(&candidate.occurrence_id).ok()
             })
@@ -212,7 +202,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use sop_ingest::{BomLine, BomMatch, MatchCandidate, MatchReport};
+    use sop_ingest::{BomLine, BomMatch, MatchBasis, MatchCandidate, MatchReport};
     use sop_model::{Actor, DocumentInfo, PageHeader, Signoff, Source, SourceKind};
 
     fn bom_line(row: u32) -> BomLine {
