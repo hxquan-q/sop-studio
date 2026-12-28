@@ -247,6 +247,8 @@ fn spelling_and_size_give_clues_that_stay_unmatched() {
         ("衬套", "M5衬套", "K7-M5", Some((false, true))),
         ("衬套", "M5衬套", "K7-M5X9", None),
         ("弹簧杆", "", "TANHUANG-1", Some((true, false))),
+        ("弹簧杆", "不锈钢304", "TANHUANG", Some((true, false))),
+        ("弹簧杆", "铝6061", "TANHUANG-1", Some((true, false))),
         ("控制板", "FPCA", "FPC", Some((true, false))),
     ] {
         let bom = [line(2, name, Some(spec).filter(|spec| !spec.is_empty()))];

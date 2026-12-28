@@ -6,10 +6,11 @@ use std::fs;
 use rusqlite::{OptionalExtension, params};
 use sop_ingest::BomLine;
 use sop_model::{
-    Actor, Confirmation, DraftPageMaterials, DraftWorkbookPreview, FieldRef, FileChange, Finding,
-    Layout, MaterialLine, MaterialRole, Operation, Page, PageWrite, Project, ReviewHistory,
-    Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetField, SheetKind,
-    SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness, WriteState,
+    Actor, BomLineReview, Confirmation, DraftPageMaterials, DraftWorkbookPreview, FieldRef,
+    FileChange, Finding, Layout, MaterialLine, MaterialRole, Operation, Page, PageWrite, Project,
+    ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetField,
+    SheetKind, SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness,
+    WriteState,
 };
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
@@ -20,8 +21,8 @@ use crate::error::{Result, StoreError, io_at};
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
 
-/// 本工序直接装入的物料已登记实例，或它的 BOM 行有图号完全一致、受控别名或工程师确认的 STEP 实例。
-fn has_sure_instance(ingest: &IngestRecord, m: &MaterialLine) -> bool {
+/// 本工序直接装入的物料已登记实例，或它的 BOM 行已经和 STEP 实例对上。
+fn has_sure_instance(ingest: &IngestRecord, rows: &[BomLineReview], m: &MaterialLine) -> bool {
     if !matches!(m.role, MaterialRole::Direct) {
         return false;
     }
@@ -38,13 +39,8 @@ fn has_sure_instance(ingest: &IngestRecord, m: &MaterialLine) -> bool {
     if m.sources.first() != Some(&line.source) {
         return false;
     }
-    ingest
-        .matches
-        .lines
-        .iter()
-        .filter(|entry| entry.row == line.row)
-        .flat_map(|entry| &entry.candidates)
-        .any(|c| c.basis.is_sure())
+    rows.iter()
+        .any(|row| row.bom_row == line.row && row.state.is_settled())
 }
 
 /// 每个修订能否署名，顺序与修订一致。
@@ -1068,6 +1064,7 @@ impl Store {
             Err(StoreError::NotFound(_)) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         }
+        let rows = self.bom_review_report(id)?.rows;
         let library = self.library()?;
         let mut out = Vec::new();
         for page in pages {
@@ -1078,7 +1075,11 @@ impl Store {
             if !has_slot || page.panels.iter().any(|p| !p.image.trim().is_empty()) {
                 continue;
             }
-            if let Some(m) = page.materials.iter().find(|m| has_sure_instance(ingest, m)) {
+            if let Some(m) = page
+                .materials
+                .iter()
+                .find(|m| has_sure_instance(ingest, &rows, m))
+            {
                 out.push(format!(
                     "工序页 {} 的图位都空着，物料「{}」在 STEP 里有确定实例：按 cad-illustration 出图",
                     page.id, m.name

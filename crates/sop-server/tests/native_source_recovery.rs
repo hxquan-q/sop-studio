@@ -735,7 +735,7 @@ async fn native_name_candidate_needs_engineer_selection_and_withdrawal_invalidat
         .tool("assembly_materials", json!({"pageId":TARGET}))
         .await?;
     let line = &blocked["materials"]["items"][0];
-    assert_eq!(line["status"], "insufficient");
+    assert_eq!(line["status"], "needsReview");
     assert_eq!(line["reliable"], json!([]));
     assert_eq!(line["contested"].as_array().map(Vec::len), Some(2));
     conflicted

@@ -1,5 +1,5 @@
 import { ChevronDown, RotateCcw, Search } from "lucide-react";
-import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -150,8 +150,6 @@ function ReviewPanel({ projectId, report, disabled, refresh, decided }: {
   );
 }
 
-const groupKey = (group: BomCandidateGroup) => JSON.stringify([group.component, group.reason]);
-
 function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refresh, decided, failed }: {
   projectId: string;
   stepSha256: string;
@@ -166,12 +164,14 @@ function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refre
   const id = useId();
   const item = useRef<HTMLLIElement>(null);
   const settled = useRef(false);
-  const [picked, setPicked] = useState<readonly string[]>([]);
+  const [picked, setPicked] = useState<readonly string[]>();
   const [pending, setPending] = useState<BomReviewVerdict>();
   const [error, setError] = useState("");
   const review = row.state === "needsReview";
-  const choosing = review && row.candidates.length > 1;
-  const chosen = choosing ? row.candidates.filter((group) => picked.includes(groupKey(group))) : row.candidates;
+  const instances = row.candidates.flatMap((group) => group.occurrences);
+  const choosing = review && instances.length > 1;
+  // 只有一组候选时默认选中全部，多组时由工程师挑。
+  const chosen = picked ? instances.filter((occurrence) => picked.includes(occurrence)) : row.candidates.length > 1 ? [] : instances;
   const locked = disabled || pending !== undefined;
 
   // 裁定后原按钮不在了，焦点留在这一行。
@@ -194,13 +194,13 @@ function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refre
     try {
       const report = await decideBomLine(projectId, row.bomRow, {
         verdict,
-        occurrences: verdict === "withdrawn" ? [] : chosen.flatMap((group) => group.occurrences),
+        occurrences: verdict === "withdrawn" ? [] : chosen,
         stepSha256,
         bomEvidenceSha256: row.bomEvidenceSha256,
         by: name,
       });
       settled.current = true;
-      setPicked([]);
+      setPicked(undefined);
       decided(report);
       rememberEngineer(name);
       announceWrites([]);
@@ -245,18 +245,14 @@ function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refre
       {row.differences.length > 0 && <Differences differences={row.differences} bomRow={row.bomRow} />}
       {row.candidates.length > 0 && <ul aria-label={review ? "候选" : "对应零件"} className="grid min-w-0 gap-1.5">
         {row.candidates.map((group) => {
-          const key = groupKey(group);
           const text = <>
             <code className="font-mono text-xs wrap-anywhere">{group.component}</code>
             <span className="shrink-0 tabular-nums">{group.count} 件</span>
             {row.state !== "confirmed" && <span className="text-muted-foreground wrap-anywhere">{group.reason}</span>}
           </>;
-          return <li key={key} className="min-w-0 text-xs">
-            {choosing ? <Label className="flex min-w-0 items-start gap-2 text-xs font-normal">
-              <Checkbox checked={picked.includes(key)} disabled={locked}
-                onCheckedChange={(on) => setPicked((all) => on === true ? [...all, key] : all.filter((other) => other !== key))} />
-              <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">{text}</span>
-            </Label> : <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">{text}</div>}
+          return <li key={JSON.stringify([group.component, group.reason])} className="min-w-0 text-xs">
+            {choosing ? <CandidateGroup group={group} chosen={chosen} disabled={locked} choose={setPicked}>{text}</CandidateGroup>
+              : <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">{text}</div>}
           </li>;
         })}
       </ul>}
@@ -272,6 +268,43 @@ function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refre
       </div>}
     </li>
   );
+}
+
+/** 整组勾选；多于一件时可以展开逐件勾选。 */
+function CandidateGroup({ group, chosen, disabled, choose, children }: {
+  group: BomCandidateGroup;
+  chosen: readonly string[];
+  disabled: boolean;
+  choose: (occurrences: readonly string[]) => void;
+  children: ReactNode;
+}) {
+  const count = group.occurrences.filter((occurrence) => chosen.includes(occurrence)).length;
+  const toggle = (occurrences: readonly string[], on: boolean) =>
+    choose([...chosen.filter((other) => !occurrences.includes(other)), ...(on ? occurrences : [])]);
+  return <Collapsible className="grid min-w-0 gap-1.5">
+    <div className="flex min-w-0 items-start gap-2">
+      <Label className="flex min-w-0 items-start gap-2 text-xs font-normal">
+        <Checkbox checked={count === group.occurrences.length || (count > 0 && "indeterminate")} disabled={disabled}
+          onCheckedChange={(on) => toggle(group.occurrences, on === true)} />
+        <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">{children}</span>
+      </Label>
+      {group.occurrences.length > 1 && <CollapsibleTrigger asChild>
+        <Button type="button" size="xs" variant="ghost" aria-label={`逐件选择 ${group.component}`} className="group/pick shrink-0">
+          已选 {count}<ChevronDown data-icon="inline-end" className="transition-transform duration-150 group-data-[state=open]/pick:rotate-180" />
+        </Button>
+      </CollapsibleTrigger>}
+    </div>
+    <CollapsibleContent>
+      <ul aria-label={`${group.component} 的实例`} className="flex max-h-40 flex-wrap gap-x-4 gap-y-1.5 overflow-y-auto p-1 pl-6">
+        {group.occurrences.map((occurrence) => <li key={occurrence}>
+          <Label className="gap-1.5 font-mono text-xs font-normal">
+            <Checkbox checked={chosen.includes(occurrence)} disabled={disabled}
+              onCheckedChange={(on) => toggle([occurrence], on === true)} />{occurrence}
+          </Label>
+        </li>)}
+      </ul>
+    </CollapsibleContent>
+  </Collapsible>;
 }
 
 function Fact({ label, value, mono }: { label: string; value: string | null; mono?: boolean }) {

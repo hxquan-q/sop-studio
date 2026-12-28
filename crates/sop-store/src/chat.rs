@@ -10,9 +10,9 @@ use serde::de::DeserializeOwned;
 use sop_model::{
     Actor, AnswerChoice, BomReviewVerdict, ChatEvent, ChatMode, Conversation, EventBody,
     FieldOverride, FieldRef, Finding, FlowStep, HeaderField, JobState, LedgerTask, MaterialAttr,
-    MaterialRole, ModelRef, Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED,
-    Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn,
-    TurnOutcome, UserMessage, WriteState,
+    MaterialRole, ModelRef, Operation, OperationKind, Page, PageWrite, Quantity,
+    RENDER_RESTART_UNCONFIRMED, Severity, Source, SourceKind, SubAgentInfo, SubAgentState,
+    TaskState, TextSection, Turn, TurnOutcome, UserMessage, WriteState,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1399,17 +1399,27 @@ impl Store {
                 _ => {}
             }
         }
-        // 工程师确认了对应实例，这一行关于图号、名称、件数和归属的待核项随之了结。
-        for review in self.current_bom_reviews(pid)? {
-            if review
-                .occurrences(BomReviewVerdict::Confirmed)
-                .next()
-                .is_some()
-            {
+        // 工程师确认了对应实例，这一行关于图号、名称和归属的待核项随之了结；件数相等时才了结件数。
+        let reviews = self.current_bom_reviews(pid)?;
+        if !reviews.is_empty() {
+            let record = self.ingest_record(pid)?;
+            for review in reviews {
+                let row = review.bom_row;
+                let confirmed = review.occurrences(BomReviewVerdict::Confirmed).count();
+                if confirmed == 0 {
+                    continue;
+                }
                 settled.extend(
-                    ["count", "drawing-variant", "name-only", "ambiguous"]
-                        .map(|code| format!("bom:{}:{code}", review.bom_row)),
+                    ["drawing-variant", "name-only", "ambiguous"]
+                        .map(|code| format!("bom:{row}:{code}")),
                 );
+                if let Some(Quantity::Count { value }) = record
+                    .bom_line(None, row)
+                    .and_then(|line| line.qty_product.as_ref())
+                    && usize::try_from(*value).ok() == Some(confirmed)
+                {
+                    settled.insert(format!("bom:{row}:count"));
+                }
             }
         }
         Ok(settled)

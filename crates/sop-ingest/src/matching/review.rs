@@ -69,8 +69,16 @@ fn replace_line(report: &mut MatchReport, line: BomMatch) {
     }
 }
 
-/// 把工程师的裁定落到匹配结果上：确认的实例成为该行唯一的依据，否认的不再是候选。
+/// 把工程师的裁定落到匹配结果上：确认的实例成为该行唯一的依据，否认的实例连同下级不再是候选。
+/// 因此不属于任何行的实例放回未匹配清单。
 pub fn apply_reviews(report: &mut MatchReport, reviews: &[BomReview]) {
+    let before: Vec<MatchCandidate> = report
+        .lines
+        .iter()
+        .filter(|line| reviews.iter().any(|review| review.bom_row == line.row))
+        .flat_map(|line| &line.candidates)
+        .cloned()
+        .collect();
     let confirmed: Vec<BomMatch> = reviews
         .iter()
         .map(|review| BomMatch {
@@ -88,7 +96,7 @@ pub fn apply_reviews(report: &mut MatchReport, reviews: &[BomReview]) {
         let rejected: HashSet<&str> = review.occurrences(BomReviewVerdict::Rejected).collect();
         if let Some(line) = report.lines.iter_mut().find(|l| l.row == review.bom_row) {
             line.candidates
-                .retain(|candidate| !rejected.contains(candidate.occurrence_id.as_str()));
+                .retain(|candidate| !covered(&rejected, &candidate.occurrence_id));
         }
     }
     let taken: HashSet<&str> = confirmed
@@ -102,6 +110,38 @@ pub fn apply_reviews(report: &mut MatchReport, reviews: &[BomReview]) {
     for line in confirmed {
         replace_line(report, line);
     }
+    release(report, before);
+}
+
+/// 已经归到某行的实例，其下级随它归到该行，不算未匹配。
+fn release(report: &mut MatchReport, candidates: Vec<MatchCandidate>) {
+    let held: HashSet<&str> = report
+        .lines
+        .iter()
+        .flat_map(|line| &line.candidates)
+        .map(|candidate| candidate.occurrence_id.as_str())
+        .collect();
+    let mut listed: HashSet<String> = report
+        .unmatched_occurrences
+        .iter()
+        .map(|occurrence| occurrence.occurrence_id.clone())
+        .collect();
+    let freed: Vec<Occurrence> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            !covered(&held, &candidate.occurrence_id)
+                && listed.insert(candidate.occurrence_id.clone())
+        })
+        .map(|candidate| Occurrence {
+            occurrence_id: candidate.occurrence_id,
+            path: candidate.path,
+            component_name: candidate.component,
+            // 候选只存了几何体个数，名称留空。
+            bodies: vec![String::new(); candidate.body_count],
+            subtree_body_count: candidate.subtree_body_count,
+        })
+        .collect();
+    report.unmatched_occurrences.extend(freed);
 }
 
 fn confirmed_candidates(report: &MatchReport, decision: &BomReviewDecision) -> Vec<MatchCandidate> {
@@ -321,6 +361,11 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(end, _)| &path[..end])
 }
 
+/// 实例本身或它的某个上级在 `roots` 里。
+fn covered(roots: &HashSet<&str>, path: &str) -> bool {
+    roots.contains(path) || ancestors(path).any(|up| roots.contains(up))
+}
+
 /// 同一零件的上级节点已在列时，下级不另算一件。
 fn outermost<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<&'a str> {
     let all: HashSet<&str> = paths.into_iter().collect();
@@ -328,6 +373,22 @@ fn outermost<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<&'a str> {
         .copied()
         .filter(|path| !ancestors(path).any(|up| all.contains(up)))
         .collect()
+}
+
+/// 去掉上下级重复的候选。有图号等可靠依据的优先：只是名称相同的上级不能盖过图号一致的下级。
+fn without_nested(picks: &mut Vec<Pick>) {
+    let of = |sure: bool| {
+        picks
+            .iter()
+            .filter(move |p| p.sure == sure)
+            .map(|p| p.occurrence.as_str())
+    };
+    let sure = outermost(of(true));
+    let containers: HashSet<&str> = sure.iter().flat_map(|path| ancestors(path)).collect();
+    let others =
+        outermost(of(false).filter(|path| !containers.contains(path) && !covered(&sure, path)));
+    let kept: HashSet<String> = sure.into_iter().chain(others).map(str::to_owned).collect();
+    picks.retain(|p| kept.contains(&p.occurrence));
 }
 
 struct Judge<'a> {
@@ -374,45 +435,42 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// 本行自己的草稿或候选。
+    /// 本行自己的候选，加上 Agent 草稿提出的实例。
     fn own(&self, line: &BomLine) -> Vec<Pick> {
-        let mut picks: Vec<Pick> =
-            if let Some(draft) = self.proposals.iter().find(|p| p.bom_row == line.row) {
-                draft
-                    .occurrences
-                    .iter()
-                    .map(|id| {
-                        let component = self.components.get(id.as_str()).copied().unwrap_or(id);
-                        Pick {
-                            occurrence: id.clone(),
-                            component: component.to_owned(),
-                            rank: DRAFT_RANK,
-                            sure: false,
-                            confirmed: false,
-                            reason: format!("Agent 关联草稿：{}", draft.reason),
-                            differences: vec![difference(
-                                BomDifferenceField::DrawingNo,
-                                line.drawing_no.as_deref(),
-                                component.to_owned(),
-                            )],
-                        }
-                    })
-                    .collect()
-            } else {
-                self.report
-                    .lines
-                    .iter()
-                    .filter(|entry| entry.row == line.row)
-                    .flat_map(|entry| &entry.candidates)
-                    .filter(|candidate| candidate.effective_body_count() > 0)
-                    .map(|candidate| pick(line, candidate))
-                    .collect()
-            };
-        let outer: HashSet<String> = outermost(picks.iter().map(|p| p.occurrence.as_str()))
-            .into_iter()
-            .map(str::to_owned)
+        let mut picks: Vec<Pick> = self
+            .report
+            .lines
+            .iter()
+            .filter(|entry| entry.row == line.row)
+            .flat_map(|entry| &entry.candidates)
+            .filter(|candidate| candidate.effective_body_count() > 0)
+            .map(|candidate| pick(line, candidate))
             .collect();
-        picks.retain(|p| outer.contains(&p.occurrence));
+        without_nested(&mut picks);
+        let Some(draft) = self.proposals.iter().find(|p| p.bom_row == line.row) else {
+            return picks;
+        };
+        let reason = format!("Agent 关联草稿：{}", draft.reason);
+        for id in &draft.occurrences {
+            if let Some(same) = picks.iter_mut().find(|p| &p.occurrence == id) {
+                same.reason = format!("{}；{reason}", same.reason);
+                continue;
+            }
+            let component = self.components.get(id.as_str()).copied().unwrap_or(id);
+            picks.push(Pick {
+                occurrence: id.clone(),
+                component: component.to_owned(),
+                rank: DRAFT_RANK,
+                sure: false,
+                confirmed: false,
+                reason: reason.clone(),
+                differences: vec![difference(
+                    BomDifferenceField::DrawingNo,
+                    line.drawing_no.as_deref(),
+                    component.to_owned(),
+                )],
+            });
+        }
         picks
     }
 
@@ -449,7 +507,7 @@ impl<'a> Judge<'a> {
             .collect();
         picks
             .into_iter()
-            .filter(|p| !rejected.contains(p.occurrence.as_str()))
+            .filter(|p| !covered(&rejected, &p.occurrence))
             .map(|p| Pick {
                 sure: false,
                 confirmed: false,
@@ -516,7 +574,7 @@ impl<'a> Judge<'a> {
         } else {
             BomMatchState::NeedsReview
         };
-        let count = picks.len() as u32;
+        let count = outermost(picks.iter().map(|p| p.occurrence.as_str())).len() as u32;
         let mut differences = Vec::new();
         if state == BomMatchState::NeedsReview {
             for item in picks.iter().flat_map(|p| &p.differences) {
@@ -524,21 +582,24 @@ impl<'a> Judge<'a> {
                     differences.push(item.clone());
                 }
             }
-            if let Some(value) = expected.filter(|value| *value != count) {
-                differences.push(difference(
-                    BomDifferenceField::Count,
-                    Some(&value.to_string()),
-                    count.to_string(),
-                ));
-            }
-            if !contested.is_empty() {
-                let rows: Vec<String> = contested.iter().map(u32::to_string).collect();
-                differences.push(difference(
-                    BomDifferenceField::Contested,
-                    None,
-                    format!("第 {} 行", rows.join("、")),
-                ));
-            }
+        }
+        // 工程师只确认了一部分实例时，件数差仍要看得到。
+        if matches!(state, BomMatchState::NeedsReview | BomMatchState::Confirmed)
+            && let Some(value) = expected.filter(|value| *value != count)
+        {
+            differences.push(difference(
+                BomDifferenceField::Count,
+                Some(&value.to_string()),
+                count.to_string(),
+            ));
+        }
+        if state == BomMatchState::NeedsReview && !contested.is_empty() {
+            let rows: Vec<String> = contested.iter().map(u32::to_string).collect();
+            differences.push(difference(
+                BomDifferenceField::Contested,
+                None,
+                format!("第 {} 行", rows.join("、")),
+            ));
         }
         let mut candidates = Vec::<BomCandidateGroup>::new();
         for p in picks {

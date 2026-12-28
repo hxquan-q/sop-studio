@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 
 use rusqlite::params;
-use sop_ingest::{apply_reviews, judge_bom, refresh_matches, unassigned_components};
+use sop_ingest::{apply_reviews, judge_bom, refresh_matches, same_part, unassigned_components};
 use sop_model::{
     Actor, BomLineReview, BomReview, BomReviewDecision, BomReviewReport, BomReviewRequest,
     BomReviewVerdict,
 };
 
-use crate::material_proposal::{bom_evidence, paths_overlap};
+use crate::material_proposal::{bom_evidence, check_claims, paths_overlap};
 use crate::store::{now, to_json};
 use crate::{IngestRecord, Result, Store, StoreError};
 
@@ -129,6 +129,7 @@ impl Store {
                 )));
             }
             if request.verdict == BomReviewVerdict::Confirmed {
+                self.check_confirmed(id, row, &request.occurrences)?;
                 decisions.retain(|decision| decision.verdict != BomReviewVerdict::Confirmed);
             }
             for decision in &mut decisions {
@@ -155,8 +156,12 @@ impl Store {
              ON CONFLICT(project_id, bom_row) DO UPDATE SET body = excluded.body",
             params![id, row, to_json(&review)?],
         )?;
+        let mut decided = record;
+        apply_reviews(&mut decided.matches, &self.current_bom_reviews(id)?);
         for draft in self.stored_material_proposals(id)? {
-            if overruled(&review, draft.bom_row, &draft.occurrences) {
+            if overruled(&review, draft.bom_row, &draft.occurrences)
+                || check_claims(&decided, std::iter::once(&draft)).is_err()
+            {
                 tx.execute(
                     "DELETE FROM material_proposals WHERE project_id = ?1 AND bom_row = ?2",
                     params![id, draft.bom_row],
@@ -165,6 +170,39 @@ impl Store {
         }
         tx.commit()?;
         self.bom_review_report(id)
+    }
+
+    /// 一件实例只能确认给一个零件；同一零件的不同加工状态行可以共用。
+    fn check_confirmed(&self, id: &str, row: u32, occurrences: &[String]) -> Result<()> {
+        for (index, path) in occurrences.iter().enumerate() {
+            if let Some(other) = occurrences[..index]
+                .iter()
+                .find(|other| paths_overlap(other, path))
+            {
+                return Err(StoreError::Invalid(format!(
+                    "实例 {path} 与 {other} 重复或存在父子包含，不能同时确认"
+                )));
+            }
+        }
+        let record = self.reviewed_ingest(id)?;
+        for review in self.current_bom_reviews(id)? {
+            if review.bom_row == row {
+                continue;
+            }
+            if let Some(path) = review
+                .occurrences(BomReviewVerdict::Confirmed)
+                .find(|path| {
+                    occurrences.iter().any(|own| own == path)
+                        && !same_part(&record.bom, &record.matches, row, review.bom_row, path)
+                })
+            {
+                return Err(StoreError::Conflict(format!(
+                    "实例 {path} 已确认给生产物料清单第 {} 行，请先撤回那一行的裁定",
+                    review.bom_row
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 证据没变、仍然有效的裁定。原件读不到或与归档不符时无从核实，全部不生效。
@@ -331,6 +369,89 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.ingest_record(&id)?, archived);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rejected_instance_can_be_proposed_for_another_row() -> TestResult<()> {
+        let (_root, mut store, id, cid, agent) = project()?;
+        let report = store.bom_review_report(&id)?;
+        let draft = MaterialProposalDraft {
+            step_sha256: report.step_sha256.clone(),
+            bom_row: 5,
+            occurrences: vec!["3".into()],
+            reason: "形状一致".into(),
+        };
+        assert!(
+            store
+                .propose_material(&id, &cid, &agent, draft.clone())
+                .is_err()
+        );
+        let rejected = request(&report, 4, BomReviewVerdict::Rejected, &["3"])?;
+        let report = store.review_bom_line(&id, 4, &engineer(), &rejected)?;
+        assert!(
+            report
+                .unassigned
+                .iter()
+                .any(|part| part.component == "垫片")
+        );
+        store.propose_material(&id, &cid, &agent, draft)?;
+        let report = store.bom_review_report(&id)?;
+        assert_eq!(line(&report, 5)?.candidates[0].occurrences, ["3"]);
+
+        // 撤回否认后实例又归原行，占着它的草稿随之删除。
+        let withdrawn = request(&report, 4, BomReviewVerdict::Withdrawn, &[])?;
+        let report = store.review_bom_line(&id, 4, &engineer(), &withdrawn)?;
+        assert_eq!(line(&report, 4)?.count, 2);
+        assert_eq!(line(&report, 5)?.state, BomMatchState::NotFound);
+        assert!(store.material_proposals(&id)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_confirmation_leaves_the_count_open() -> TestResult<()> {
+        let (_root, mut store, id, ..) = project()?;
+        edit(&store, &id, |archive| {
+            archive["bom"][0]["qtyProduct"] = json!({"kind": "count", "value": 2});
+        })?;
+        let report = store.bom_review_report(&id)?;
+        let part = request(&report, 4, BomReviewVerdict::Confirmed, &["2"])?;
+        let report = store.review_bom_line(&id, 4, &engineer(), &part)?;
+        let row = line(&report, 4)?;
+        assert_eq!(row.state, BomMatchState::Confirmed);
+        assert_eq!(row.differences.len(), 1);
+        let settled = store.settled_findings(&id)?;
+        assert!(settled.contains("bom:4:name-only") && !settled.contains("bom:4:count"));
+
+        let withdrawn = request(&report, 4, BomReviewVerdict::Withdrawn, &[])?;
+        let report = store.review_bom_line(&id, 4, &engineer(), &withdrawn)?;
+        let all = request(&report, 4, BomReviewVerdict::Confirmed, &["2", "3"])?;
+        let report = store.review_bom_line(&id, 4, &engineer(), &all)?;
+        assert!(line(&report, 4)?.differences.is_empty());
+        assert!(store.settled_findings(&id)?.contains("bom:4:count"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_instance_is_confirmed_for_one_part_only() -> TestResult<()> {
+        let (_root, mut store, id, ..) = project()?;
+        edit(&store, &id, |archive| {
+            archive["bom"][1]["name"] = json!("垫片");
+            let same = archive["matches"]["lines"][0]["candidates"].clone();
+            archive["matches"]["lines"][1]["candidates"] = same;
+        })?;
+        let report = store.bom_review_report(&id)?;
+        let first = request(&report, 4, BomReviewVerdict::Confirmed, &["2"])?;
+        let report = store.review_bom_line(&id, 4, &engineer(), &first)?;
+        let taken = request(&report, 5, BomReviewVerdict::Confirmed, &["2", "3"])?;
+        assert!(matches!(
+            store.review_bom_line(&id, 5, &engineer(), &taken),
+            Err(StoreError::Conflict(reason)) if reason.contains("第 4 行")
+        ));
+        let rest = request(&report, 5, BomReviewVerdict::Confirmed, &["3"])?;
+        let report = store.review_bom_line(&id, 5, &engineer(), &rest)?;
+        assert_eq!(line(&report, 4)?.state, BomMatchState::Confirmed);
+        assert_eq!(line(&report, 5)?.state, BomMatchState::Confirmed);
         Ok(())
     }
 

@@ -16,6 +16,8 @@ struct Number {
 
 struct Size {
     metric: bool,
+    /// 紧跟汉字，可能是材质牌号（如「不锈钢304」）。
+    attached: bool,
     /// 单个数字带直径符号，或前后没有别的编号字符，才当公称尺寸。
     nominal: bool,
     numbers: Vec<Number>,
@@ -108,6 +110,7 @@ fn sizes(text: &str, label: bool) -> Vec<Size> {
         }
         found.push(Size {
             metric: prefix == Some('M'),
+            attached: prefix.is_some_and(is_han),
             nominal: matches!(prefix, Some('Ø' | 'Φ' | '⌀'))
                 || (prefix.is_none_or(|c| c.is_whitespace() || is_han(c))
                     && chars.get(i).is_none_or(|c| c.is_whitespace())),
@@ -212,6 +215,8 @@ struct Wanted {
     letters: Vec<String>,
     standards: HashSet<String>,
     sizes: Vec<(bool, Vec<f64>)>,
+    /// 写明了尺寸，尺寸不符就不算线索。紧跟汉字的单个数字只能加分，不能否决名称。
+    sized: bool,
     quantity: Option<u32>,
 }
 
@@ -224,6 +229,7 @@ impl Wanted {
         ));
         let nut = text.contains("螺母");
         let mut wanted = Vec::new();
+        let mut sized = false;
         for size in sizes(&without_notes(&text), false) {
             let values: Vec<f64> = size
                 .numbers
@@ -235,6 +241,7 @@ impl Wanted {
                 [a, b] => (a == b || (nut && size.metric)).then_some(*a),
                 _ => None,
             };
+            sized |= values.len() > 1 || (nominal.is_some() && !size.attached);
             wanted.extend(nominal.map(|value| (size.metric, vec![value])));
             if values.len() > 1 {
                 wanted.push((size.metric, values));
@@ -251,6 +258,7 @@ impl Wanted {
                 .collect(),
             standards: standards(&text),
             sizes: wanted,
+            sized,
             quantity: match line.qty_product {
                 Some(Quantity::Count { value }) => Some(value),
                 _ => None,
@@ -269,7 +277,7 @@ impl Wanted {
         };
         let full = fits(false);
         let nominal = !full && part.sizes.iter().all(Size::is_single) && fits(true);
-        if !self.sizes.is_empty() && !full && !nominal {
+        if self.sized && !full && !nominal {
             return None;
         }
 
@@ -288,7 +296,7 @@ impl Wanted {
         });
         let equal = gap == Some(0.0);
         let initials = !named && spelled(true);
-        let prefixed = self.sizes.is_empty()
+        let prefixed = !self.sized
             && part.letters.iter().any(|a| {
                 a.len() > 2
                     && self

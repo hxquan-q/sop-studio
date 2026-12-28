@@ -17,6 +17,13 @@ pub enum BomMatchState {
     NotFound,
 }
 
+impl BomMatchState {
+    /// 可以直接出图、指认和当身份依据。
+    pub fn is_settled(self) -> bool {
+        matches!(self, Self::Matched | Self::Confirmed)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]

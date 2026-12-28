@@ -55,6 +55,10 @@ pub const LABEL_GROUP_COLORS: &[(&str, &str, &str)] = &[
 ];
 /// 单个实体的面数超过它就不逐面着色：几千个面光列出来就要几十秒。
 const MAX_RECOLORED_FACES: u64 = 400;
+/// 一次出图逐面着色的面数和分组上限，超过就整张图只按组件着色。命令次数和面数都要花时间：
+/// 整机约 3000 面、73 个实体逐个着色和清除要 40 多秒，合并后一次着色约 1.6 s、清除约 2.5 s。
+const MAX_RECOLORED_TOTAL: u64 = 2000;
+const MAX_RECOLORED_GROUPS: usize = LABEL_GROUP_COLORS.len();
 /// 局部视图的默认视角：偏高俯角便于看清腔内安装位。
 const DEFAULT_YAW: f64 = 0.52;
 const DEFAULT_PITCH: f64 = 0.78;
@@ -150,8 +154,8 @@ struct Changes {
     isolated: bool,
     hidden: Vec<Vec<u64>>,
     colored: Vec<String>,
-    /// 逐面着色的实体和面名。
-    recolored: Vec<(String, Vec<String>)>,
+    /// 逐面着色的面，写法同 `appearance.assign` 的 `faces`。
+    recolored: Vec<Value>,
     /// 爆炸图移动前存的检查点。
     checkpoint: Option<u64>,
     /// 解锁前的刚性组，复原后据此核对锁定状态。
@@ -565,17 +569,20 @@ impl Renderer {
                 json!({ "components": group.components, "color": group.color, "pbr": pbr }),
                 STEP_TIMEOUT,
             )?;
+            let mut faces = Vec::new();
             for body in group
                 .components
                 .iter()
                 .filter_map(|id| bodies.get(id))
                 .flatten()
             {
-                let faces = self.face_names(body)?;
-                changes.recolored.push((body.clone(), faces.clone()));
+                faces.extend(self.face_spots(body)?);
+            }
+            if !faces.is_empty() {
+                changes.recolored.extend(faces.iter().cloned());
                 self.session.command(
                     "appearance.assign",
-                    json!({ "body": body, "faces": faces, "color": group.color, "pbr": pbr }),
+                    json!({ "faces": faces, "color": group.color, "pbr": pbr }),
                     STEP_TIMEOUT,
                 )?;
             }
@@ -814,34 +821,46 @@ impl Renderer {
             self.session
                 .command("inspect.measure", json!({ "bodies": names }), STEP_TIMEOUT)?;
         // 引擎量不了的实体没有面数，同样只按组件着色。
-        let small: BTreeSet<&str> = measured["bodies"]
+        let small: BTreeMap<&str, u64> = measured["bodies"]
             .as_array()
             .ok_or_else(|| RenderError::Protocol("inspect.measure 缺少实体列表".to_owned()))?
             .iter()
-            .filter(|body| {
-                body["kernel"]["faces"]
-                    .as_u64()
-                    .is_some_and(|count| count <= MAX_RECOLORED_FACES)
-            })
-            .filter_map(|body| body["name"].as_str())
+            .filter_map(|body| Some((body["name"].as_str()?, body["kernel"]["faces"].as_u64()?)))
+            .filter(|(_, count)| *count <= MAX_RECOLORED_FACES)
             .collect();
         for names in bodies.values_mut() {
-            names.retain(|name| small.contains(name.as_str()));
+            names.retain(|name| small.contains_key(name.as_str()));
+        }
+        bodies.retain(|_, names| !names.is_empty());
+        let recolored_groups = groups
+            .iter()
+            .filter(|group| group.components.iter().any(|id| bodies.contains_key(id)))
+            .count();
+        if small.values().sum::<u64>() > MAX_RECOLORED_TOTAL
+            || recolored_groups > MAX_RECOLORED_GROUPS
+        {
+            bodies.clear();
         }
         Ok(bodies)
     }
 
-    fn face_names(&mut self, body: &str) -> Result<Vec<String>, RenderError> {
+    /// 实体每个面上的一点。面名在不同实体间会重复，一条命令里混用几个实体的面只能按点指定。
+    fn face_spots(&mut self, body: &str) -> Result<Vec<Value>, RenderError> {
         self.session
             .command("model.faces", json!({ "body": body }), STEP_TIMEOUT)?["faces"]
             .as_array()
             .and_then(|faces| {
                 faces
                     .iter()
-                    .map(|face| face["name"].as_str().map(str::to_owned))
+                    .map(|face| {
+                        let point = face["point"].as_array()?;
+                        Some(json!({ "body": body, "point": point }))
+                    })
                     .collect()
             })
-            .ok_or_else(|| RenderError::Protocol(format!("model.faces 没有列出实体 {body} 的面名")))
+            .ok_or_else(|| {
+                RenderError::Protocol(format!("model.faces 没有列出实体 {body} 各面上的点"))
+            })
     }
 
     /// 存检查点，解开刚性组，再把焦点件沿世界坐标平移，返回移开后重查的焦点件。导入的装配由
@@ -1117,12 +1136,12 @@ impl Renderer {
         if !changes.hidden.is_empty() {
             results.push(self.visibility(json!({ "visible": true, "paths": changes.hidden })));
         }
-        for (body, faces) in &changes.recolored {
+        if !changes.recolored.is_empty() {
             results.push(
                 self.session
                     .command(
                         "appearance.assign",
-                        json!({ "body": body, "faces": faces, "color": null }),
+                        json!({ "faces": changes.recolored, "color": null }),
                         STEP_TIMEOUT,
                     )
                     .map(drop),
@@ -2832,7 +2851,7 @@ mod tests {
                             .find(|(_, name, _)| params["body"] == *name)
                             .map_or(0, |(.., count)| *count);
                         let faces: Vec<Value> = (0..count)
-                            .map(|index| json!({ "name": format!("F1:face:{index}") }))
+                            .map(|index| json!({ "name": "F1:face:0", "point": [index, 0, 0] }))
                             .collect();
                         json!({ "faces": faces })
                     }
@@ -4489,7 +4508,11 @@ mod tests {
         Ok(fake)
     }
 
-    const PIN_FACES: [&str; 3] = ["F1:face:0", "F1:face:1", "F1:face:2"];
+    fn pin_faces() -> Vec<Value> {
+        (0..3)
+            .map(|index| json!({ "body": "Pin", "point": [index, 0, 0] }))
+            .collect()
+    }
 
     fn faces_of(assigned: &[Value]) -> Vec<&Value> {
         assigned
@@ -4511,12 +4534,11 @@ mod tests {
         let [painted] = faces_of(&state.colors)[..] else {
             return Err(format!("只应给焦点实体的面着色：{:?}", state.colors).into());
         };
-        assert_eq!(painted["body"], "Pin");
-        assert_eq!(painted["faces"], json!(PIN_FACES));
+        assert_eq!(painted["faces"], json!(pin_faces()));
         assert_eq!(painted["color"], "#DC2626");
         assert_eq!(
             faces_of(&state.cleared_colors),
-            [&json!({ "body": "Pin", "faces": PIN_FACES, "color": null })]
+            [&json!({ "faces": pin_faces(), "color": null })]
         );
         assert_eq!(
             state.calls.iter().filter(|id| *id == "model.faces").count(),
@@ -4524,6 +4546,23 @@ mod tests {
         );
         drop(state);
         assert!(!renderer.is_broken());
+        Ok(())
+    }
+
+    #[test]
+    fn faces_of_several_bodies_go_into_one_command() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut fake = faced(&world)?;
+        fake.bodies = vec![(2, "Pin", 3), (2, "Cap", 2)];
+        fake.renderer(dir.path()).render(&request(None, None))?;
+        let state = see(&world);
+        for commands in [&state.colors, &state.cleared_colors] {
+            let [only] = faces_of(commands)[..] else {
+                return Err(format!("应合并成一条命令：{commands:?}").into());
+            };
+            assert_eq!(only["faces"].as_array().map(Vec::len), Some(5));
+        }
         Ok(())
     }
 
@@ -4540,7 +4579,7 @@ mod tests {
         assert_eq!(faces_of(&state.colors).len(), 1);
         assert_eq!(
             faces_of(&state.cleared_colors),
-            [&json!({ "body": "Pin", "faces": PIN_FACES, "color": null })]
+            [&json!({ "faces": pin_faces(), "color": null })]
         );
         Ok(())
     }
@@ -4550,6 +4589,9 @@ mod tests {
         for bodies in [
             vec![(2, "Pin", 3), (3, "Pin", 6)],
             vec![(2, "Pin", MAX_RECOLORED_FACES + 1)],
+            ["A", "B", "C", "D", "E", "F"]
+                .map(|name| (2, name, MAX_RECOLORED_FACES))
+                .to_vec(),
         ] {
             let dir = tempfile::tempdir()?;
             let world = World::locked();

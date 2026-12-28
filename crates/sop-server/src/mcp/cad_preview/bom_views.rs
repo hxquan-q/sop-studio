@@ -196,11 +196,14 @@ fn row_json(row: &BomLineReview, layers: &[Layer<'_>], report: &BomReviewReport)
         "state": row.state,
         "count": row.count,
     });
-    if matches!(row.state, BomMatchState::Matched | BomMatchState::Confirmed) {
+    if row.state.is_settled() {
         if let Some(drawn) = layers.next() {
             out["drawn"] = drawn.drawn();
         }
         out["reason"] = json!(row.candidates.iter().map(|g| &g.reason).collect::<Vec<_>>());
+        if !row.differences.is_empty() {
+            out["differences"] = json!(row.differences);
+        }
         return out;
     }
     if row.state == BomMatchState::NeedsReview {
@@ -371,7 +374,7 @@ fn brief(mut meta: Value) -> Value {
     meta
 }
 
-fn difference_text(row: &BomLineReview) -> String {
+pub(in crate::mcp) fn difference_text(row: &BomLineReview) -> String {
     row.differences
         .iter()
         .map(|item| {
@@ -404,6 +407,12 @@ fn warn<'a>(artifact: &mut StudioArtifact, layers: impl Iterator<Item = &'a Laye
     for layer in layers {
         if layer.candidate.is_some() {
             candidate = Some(layer.row);
+        } else if !layer.row.differences.is_empty() {
+            artifact.warnings.push(format!(
+                "{}：{}",
+                layer.legend(),
+                difference_text(layer.row)
+            ));
         }
         if layer.omitted > 0 {
             artifact.warnings.push(format!(
@@ -447,9 +456,7 @@ fn select<'a>(
                 .collect::<Result<Vec<_>, _>>()?;
             let layers = rows
                 .iter()
-                .filter(|row| {
-                    matches!(row.state, BomMatchState::Matched | BomMatchState::Confirmed)
-                })
+                .filter(|row| row.state.is_settled())
                 .enumerate()
                 .map(|(slot, row)| Layer::new(slot, row, None))
                 .collect();

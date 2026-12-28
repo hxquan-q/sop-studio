@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
+use sop_ingest::apply_reviews;
 use sop_model::{Actor, MaterialProposal, MaterialProposalDraft};
 
 use crate::bom_review::overruled;
@@ -33,7 +34,7 @@ impl Store {
             return Err(StoreError::Invalid("缺少材料关联的判断理由".into()));
         }
 
-        let (record, step_sha256) = self.material_sources(id)?;
+        let (mut record, step_sha256) = self.material_sources(id)?;
         if step_sha256 != proposal.step_sha256 {
             return Err(StoreError::Conflict(
                 "调查所用 STEP 不是当前归档原件".into(),
@@ -56,9 +57,9 @@ impl Store {
             conversation_id: cid.to_owned(),
             at: now()?,
         };
+        let reviews = self.current_bom_reviews(id)?;
         if !draft.occurrences.is_empty()
-            && self
-                .current_bom_reviews(id)?
+            && reviews
                 .iter()
                 .any(|review| overruled(review, draft.bom_row, &draft.occurrences))
         {
@@ -66,6 +67,7 @@ impl Store {
                 "工程师已经裁定过该行或这些实例，不能再用草稿改动；请把依据告诉工程师".into(),
             ));
         }
+        apply_reviews(&mut record.matches, &reviews);
         let others = current.iter().filter(|p| p.bom_row != draft.bom_row);
         check_claims(&record, others.chain([&draft]))?;
         tx.execute(
@@ -83,7 +85,7 @@ impl Store {
         if drafts.is_empty() {
             return Ok(drafts);
         }
-        let (record, step_sha256) =
+        let (mut record, step_sha256) =
             self.material_sources(project_id)
                 .map_err(|error| match error {
                     StoreError::NotFound(_) | StoreError::Io { .. } => {
@@ -102,6 +104,7 @@ impl Store {
                 )));
             }
         }
+        apply_reviews(&mut record.matches, &self.current_bom_reviews(project_id)?);
         check_claims(&record, drafts.iter())?;
         Ok(drafts)
     }
@@ -170,7 +173,8 @@ pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
         || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn check_claims<'a>(
+/// `record` 已带上工程师的裁定：否认后空出来的实例可以改提给别的行。
+pub(crate) fn check_claims<'a>(
     record: &IngestRecord,
     drafts: impl Iterator<Item = &'a MaterialProposal>,
 ) -> Result<()> {

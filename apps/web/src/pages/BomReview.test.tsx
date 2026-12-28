@@ -142,6 +142,19 @@ it("asks which candidate is meant when there are several and rejects only that o
   expect(button(item, "撤回")).toBeVisible();
 });
 
+it("lets the engineer pick single instances out of one group", async () => {
+  const { posted } = serve({ decide: () => Response.json(initial) });
+  mount();
+  const item = await row("第 4 行 压杆");
+  const whole = within(item).getByRole("checkbox", { name: /JIG-02-D/ });
+  expect(whole).toBeChecked();
+  fireEvent.click(button(item, "逐件选择 JIG-02-D"));
+  fireEvent.click(within(item).getByRole("checkbox", { name: "2/3" }));
+  expect(whole).toBePartiallyChecked();
+  fireEvent.click(button(item, "确认"));
+  await waitFor(() => expect(posted.map(({ body }) => [body.verdict, body.occurrences])).toEqual([["confirmed", ["2/1", "2/2"]]]));
+});
+
 it("does not submit without a reviewer name", async () => {
   localStorage.clear();
   const { posted } = serve({ decide: () => Response.json(initial) });

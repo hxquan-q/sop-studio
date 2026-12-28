@@ -528,7 +528,7 @@ fn solidcraft_stdio_peer() -> Result {
                         let bodies = params["bodies"].as_array().ok_or("bodies")?;
                         json!({"bodies":bodies.iter().map(|name| json!({"name":name,"kernel":{"faces":1}})).collect::<Vec<_>>()})
                     }
-                    Some("model.faces") => json!({"faces":[{"name":"F1:face:0"}]}),
+                    Some("model.faces") => json!({"faces":[{"name":"F1:face:0","point":[0,0,0]}]}),
                     Some("inspect.measure") if params["within"].is_object() => {
                         assert_eq!(params["mode"], "intersects");
                         assert!(params["within"]["max"][2].as_f64().ok_or("max")? >= 14.);
@@ -915,7 +915,7 @@ fn solidcraft_stdio_peer() -> Result {
                         json!({})
                     }
                     Some("appearance.assign") if params["faces"].is_array() => {
-                        assert!(params["body"].is_string());
+                        assert!(params["faces"][0]["body"].is_string());
                         json!({})
                     }
                     Some("appearance.assign") => {
@@ -1708,6 +1708,80 @@ async fn split_bom_focus_does_not_call_the_renderer_without_an_engineer_choice()
         studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
         json!([])
     );
+    Ok(())
+}
+
+/// 图号一致但件数不符时，指认和正式出图都要等工程师确认，撤回后又停下。
+#[tokio::test]
+async fn a_row_that_does_not_match_waits_for_the_engineer_before_designation_and_render() -> Result
+{
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 2).await?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["qtyProduct"] = json!({"kind":"count","value":3});
+    fs::write(&archive, serde_json::to_vec(&record)?)?;
+
+    let materials = studio
+        .tool("assembly_materials", json!({"pageId":TARGET}), true)
+        .await?;
+    let material = &materials["materials"]["items"][0];
+    assert_eq!(material["status"], "needsReview", "{material}");
+    assert_eq!(material["matchState"], "needsReview");
+    assert_eq!(material["pending"], true);
+    assert_eq!(material["reliable"], json!([]));
+    assert_eq!(
+        material["differences"],
+        json!([{"field":"count","bom":"3","model":"2"}])
+    );
+    let designate = async |ok: bool| {
+        let version = studio.targets(TARGET).await?["version"].clone();
+        studio
+            .tool(
+                "write_page",
+                json!({"pageId":TARGET,"baseVersion":version,"cells":[{
+                    "target":{"kind":"material","partNo":material["partNo"],"attr":"occurrences"},
+                    "value":"2/6\n3/6","rationale":"图号一致，两处位置与工艺路线相符",
+                    "sources":[{"kind":"cad","reference":"2/6"}]
+                }]}),
+                ok,
+            )
+            .await
+    };
+    for refused in [
+        designate(false).await?,
+        studio
+            .tool("render", order(TARGET, &["2/6", "3/6"]), false)
+            .await?,
+    ] {
+        assert!(
+            refused
+                .as_str()
+                .is_some_and(|reason| reason.contains("件数 BOM 3，图纸 2")),
+            "{refused}"
+        );
+    }
+
+    let table = studio.api("bom-reviews", None).await?;
+    let mut decision = json!({
+        "verdict":"confirmed","occurrences":["2/6","3/6"],"stepSha256":table["stepSha256"],
+        "bomEvidenceSha256":table["rows"][0]["bomEvidenceSha256"],"by":"王工"
+    });
+    studio.api("bom-reviews/2", Some(&decision)).await?;
+    designate(true).await?;
+    let queued = studio
+        .tool("render", order(TARGET, &["2/6", "3/6"]), true)
+        .await?;
+    let done = studio.finish(&queued["jobId"], 60).await?;
+    assert_eq!(done["state"]["kind"], "done", "{done}");
+
+    decision["verdict"] = json!("withdrawn");
+    decision["occurrences"] = json!([]);
+    studio.api("bom-reviews/2", Some(&decision)).await?;
+    studio
+        .tool("render", order(TARGET, &["2/6", "3/6"]), false)
+        .await?;
     Ok(())
 }
 

@@ -50,7 +50,7 @@ open_folder 的 path，文件夹不存在时 Studio 会建；路径只在句中�
 answer 填那个问题的 questionId，每个值照抄答复里括起的那一段，不要从文件名推断。已有工序页时
 改名称或型号会改到每页页眉，不带 answer 会被拒绝。
 
-**无路线调查**：工程师只要求核查物料或装配时，缺工艺路线不妨碍调查。`files` 仅缺 route，BOM、STEP 各一份，未截断也无歧义时，派活或经批准的主 Agent 可用 `start_investigation({})` 归档这两份原件，不需要先补工序。进度为 running 时等 Studio 通知，不轮询。`project` 或 `files` 的 `investigationReady:true` 表示调查资料已就绪，`imported:false` 表示还没有工序；不重复启动。用 `bom`、`import_findings` 和原生 CAD 工具自行取证，按 `bom-allocation` 区分事实、差异和待裁定项。名称、拼音、规格字样和数量只用来找候选；写成已核实的对应要有完整图号、受控别名或原生几何实测（如按实例路径用 `cad_topology` 读圆柱半径，长度量端面距离，方法见 `cad-illustration`），否则列为推测。只要求调查时交回证据和结论即止，不虚构路线、分料、出图或生成。允许写关联草稿时才用 `propose_material`。要继续编制时在同一文件夹补入路线，保持 BOM 和 STEP 不变，用 `files` 查看正式导入结果。
+**无路线调查**：工程师只要求核查物料或装配时，缺工艺路线不妨碍调查。`files` 仅缺 route，BOM、STEP 各一份，未截断也无歧义时，派活或经批准的主 Agent 可用 `start_investigation({})` 归档这两份原件，不需要先补工序。进度为 running 时等 Studio 通知，不轮询。`project` 或 `files` 的 `investigationReady:true` 表示调查资料已就绪，`imported:false` 表示还没有工序；不重复启动。用 `bom`、`import_findings` 和原生 CAD 工具自行取证，按 `bom-allocation` 区分事实、差异和待裁定项。名称、拼音、规格字样和数量只用来找候选；写成已核实的对应，`matchState` 要是 `matched` 或 `confirmed`；其余一律列为推测。原生几何实测（如按实例路径用 `cad_topology` 读圆柱半径，长度量端面距离，方法见 `cad-illustration`）是交给工程师复核的依据，不能代替确认。只要求调查时交回证据和结论即止，不虚构路线、分料、出图或生成。允许写关联草稿时才用 `propose_material`。要继续编制时在同一文件夹补入路线，保持 BOM 和 STEP 不变，用 `files` 查看正式导入结果。
 
 工序页一般按下面的顺序推进。多步的活每一步用 add_task 记一项，step 填对应的步，依赖填前一步（只作说明）。
 project 返回的 imported 为 false、又没有 folder 时（例如从成品 SOP 建的项目）没有导入记录，跳过
@@ -81,7 +81,8 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
    在步骤里写到；改了某页物料表，同一轮里按新物料表重写该页步骤、自检和备注，否则复审报
    「在作业步骤里没有写到」。配图是起草的一部分，不用问工程师配哪几页：每页写完分料
    就用 render_targets 查这页的分料、实例证据和图位，有 STEP 实例的按 cad-illustration 排队出图。
-   装配工序按这个顺序：assembly_materials 看每项物料 → 补齐 occurrences 指认（必要时先 propose_material）→
+   装配工序按这个顺序：assembly_materials 看每项物料 → 给 matched、confirmed 的行补齐 occurrences 指认
+   （needsReview、notFound 和只有关联草稿的行先请工程师复核，变为 confirmed 后再指认和出图）→
    cad_assembly_views 试拍并 view_image 核图 → 用返回的 reuse 补 slot（或 cell）调用 render 正式出图 →
    render_status 与 view_image 核对 → 继续写步骤。
    页上有确定 STEP 实例的物料而图位全空时，check 会报出这一页。工序归属、用量没有任何出处或受控资料

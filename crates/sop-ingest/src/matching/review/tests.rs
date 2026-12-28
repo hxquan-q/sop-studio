@@ -224,26 +224,58 @@ fn confirmation_replaces_the_candidates_and_contests_other_rows() {
     );
 }
 
+fn draft(bom_row: u32, occurrences: &[&str]) -> MaterialProposal {
+    MaterialProposal {
+        id: "d".into(),
+        project_id: "p".into(),
+        bom_row,
+        bom_evidence_sha256: String::new(),
+        step_sha256: String::new(),
+        occurrences: occurrences.iter().map(|id| (*id).to_owned()).collect(),
+        reason: "外径相同".into(),
+        actor: Actor::Studio,
+        conversation_id: "c".into(),
+        at: String::new(),
+    }
+}
+
 #[test]
 fn an_agent_draft_still_needs_review() {
     let bom = [line(2, "垫片", None)];
     let parts = [occurrence("1", "PART_X", "a:1")];
     let report = match_bom(&bom, &parts, &[]).0;
-    let draft = MaterialProposal {
-        id: "d".into(),
-        project_id: "p".into(),
-        bom_row: 2,
-        bom_evidence_sha256: String::new(),
-        step_sha256: String::new(),
-        occurrences: vec!["1".into()],
-        reason: "外径相同".into(),
-        actor: Actor::Studio,
-        conversation_id: "c".into(),
-        at: String::new(),
-    };
-    let judged = judge_bom(&bom, &report, &[draft], &[]);
+    let judged = judge_bom(&bom, &report, &[draft(2, &["1"])], &[]);
     assert_eq!(judged[0].state, BomMatchState::NeedsReview);
     assert_eq!(judged[0].candidates[0].reason, "Agent 关联草稿：外径相同");
+}
+
+#[test]
+fn an_agent_draft_is_listed_beside_the_row_candidates() {
+    use BomDifferenceField as Field;
+    let bom = [drawn(2, "ABC1234-A", "盖板", 1)];
+    let parts = [
+        occurrence("1", "ABC1234-D", "a:1"),
+        occurrence("2", "OTHER", "b:1"),
+    ];
+    let report = match_bom(&bom, &parts, &[]).0;
+    let judged = judge_bom(&bom, &report, &[draft(2, &["2"])], &[]);
+    assert_eq!(judged[0].state, BomMatchState::NeedsReview);
+    let components: Vec<_> = judged[0].candidates.iter().map(|g| &g.component).collect();
+    assert_eq!(components, ["ABC1234-D", "OTHER"]);
+    assert_eq!(
+        fields(&judged[0]),
+        [
+            (Field::Revision, Some("A"), Some("D")),
+            (Field::DrawingNo, Some("ABC1234-A"), Some("OTHER")),
+            (Field::Count, Some("1"), Some("2")),
+        ]
+    );
+    let same = judge_bom(&bom, &report, &[draft(2, &["1"])], &[]);
+    assert_eq!(same[0].count, 1);
+    assert_eq!(
+        same[0].candidates[0].reason,
+        "图号主体相同；Agent 关联草稿：外径相同"
+    );
 }
 
 #[test]
@@ -267,4 +299,69 @@ fn archives_without_clues_are_filled_in_and_current_ones_stay_the_same() {
     old.lines[1].candidates.clear();
     refresh_matches(&bom, &mut old);
     assert_eq!(old, current);
+}
+
+#[test]
+fn an_exact_drawing_below_a_same_named_assembly_is_still_matched() {
+    let bom = [drawn(2, "ABC1234-A", "齿轮箱", 1)];
+    let parts = [
+        occurrence("1", "齿轮箱", "a:1"),
+        occurrence("1/1", "ABC1234-A", "b:1"),
+    ];
+    let judged = judge(&bom, &parts);
+    assert_eq!(judged[0].state, BomMatchState::Matched);
+    assert_eq!(judged[0].candidates[0].occurrences, ["1/1"]);
+}
+
+#[test]
+fn rejecting_an_instance_covers_what_is_inside_it_and_frees_both() {
+    let bom = [line(2, "垫片", None)];
+    let parts = [
+        occurrence("1", "垫片", "a:1"),
+        occurrence("1/1", "垫片", "b:1"),
+        occurrence("2", "垫片", "c:1"),
+    ];
+    let mut report = match_bom(&bom, &parts, &[]).0;
+    let reviews = [review(
+        2,
+        vec![decision(BomReviewVerdict::Rejected, &["1"])],
+    )];
+    apply_reviews(&mut report, &reviews);
+    let judged = judge_bom(&bom, &report, &[], &reviews);
+    assert_eq!(judged[0].candidates.len(), 1);
+    assert_eq!(judged[0].candidates[0].occurrences, ["2"]);
+    let mut freed: Vec<_> = report
+        .unmatched_occurrences
+        .iter()
+        .map(|o| (o.occurrence_id.as_str(), o.effective_body_count()))
+        .collect();
+    freed.sort_unstable();
+    assert_eq!(freed, [("1", 1), ("1/1", 1)]);
+    assert_eq!(unassigned_components(&report, &[])[0].count, 1);
+}
+
+#[test]
+fn a_partial_confirmation_keeps_the_count_difference_and_frees_the_rest() {
+    let bom = [BomLine {
+        qty_product: Some(Quantity::Count { value: 2 }),
+        ..line(2, "垫片", None)
+    }];
+    let parts = [
+        occurrence("1", "垫片", "a:1"),
+        occurrence("2", "垫片", "b:1"),
+        occurrence("2/1", "垫片", "c:1"),
+    ];
+    let mut report = match_bom(&bom, &parts, &[]).0;
+    let reviews = [review(
+        2,
+        vec![decision(BomReviewVerdict::Confirmed, &["1"])],
+    )];
+    apply_reviews(&mut report, &reviews);
+    let judged = judge_bom(&bom, &report, &[], &reviews);
+    assert_eq!(judged[0].state, BomMatchState::Confirmed);
+    assert_eq!(
+        fields(&judged[0]),
+        [(BomDifferenceField::Count, Some("2"), Some("1"))]
+    );
+    assert_eq!(unassigned_components(&report, &[])[0].count, 1);
 }

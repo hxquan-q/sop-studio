@@ -25,9 +25,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sop_ingest::{BomLine, MatchBasis, MatchCandidate};
 use sop_model::{
-    Actor, AnswerChoice, ArtifactKind, AskOption, ChatEvent, ChatMode, Comment, CommentState,
-    EventBody, FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialAttr, MaterialLine,
-    MaterialRole, OperationKind, Page, ProjectPatch, SelectorRole, Severity, Source,
+    Actor, AnswerChoice, ArtifactKind, AskOption, BomLineReview, ChatEvent, ChatMode, Comment,
+    CommentState, EventBody, FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialAttr,
+    MaterialLine, MaterialRole, OperationKind, Page, ProjectPatch, SelectorRole, Severity, Source,
     StudioArtifact, SubAgentInfo, SubAgentScope, TaskState, ToolBlockCode, ToolOutcome, ViewSource,
     WorkState, WorkbookArtifact,
 };
@@ -549,7 +549,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "write_page",
         access: Access::Drafter,
-        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。文字段按条分 index 写（0, 1, 2...，不要自带「1、」序号，系统自动编号）；工具按件分 seq 写（1, 2, 3...，每行一件「名称 × 数量」）。每格都要写理由；改数量或工艺参数必须附出处，没有出处就别写，改用 ask 问工程师。物料的 occurrences 目标写本工序该物料对应的 STEP 实例路径（每行一个，数量等于本工序用量），须附出处，理由里分开实测与推测。HSF 要求、静电防护要求按工程师在本对话里的答复写时，填 answer（问题的 questionId），记为工程师裁定；答复说「无」的也要写「未勾选」，否则仍算未裁定。",
+        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。文字段按条分 index 写（0, 1, 2...，不要自带「1、」序号，系统自动编号）；工具按件分 seq 写（1, 2, 3...，每行一件「名称 × 数量」）。每格都要写理由；改数量或工艺参数必须附出处，没有出处就别写，改用 ask 问工程师。物料的 occurrences 目标写本工序该物料对应的 STEP 实例路径（每行一个，数量等于本工序用量；只接受 bom 的 matchState 为 matched 或 confirmed 的行认定的实例），须附出处，理由里分开实测与推测。HSF 要求、静电防护要求按工程师在本对话里的答复写时，填 answer（问题的 questionId），记为工程师裁定；答复说「无」的也要写「未勾选」，否则仍算未裁定。",
     },
     ToolDef {
         name: "draft_operation",
@@ -2594,6 +2594,15 @@ fn require_ingest(store: &Store, pid: &str) -> sop_store::Result<IngestRecord> {
     })
 }
 
+/// 生产 BOM 逐行的判定。没有导入记录或 STEP 时没有判定。
+fn bom_rows(store: &Store, pid: &str) -> sop_store::Result<Vec<BomLineReview>> {
+    match store.bom_review_report(pid) {
+        Ok(report) => Ok(report.rows),
+        Err(StoreError::NotFound(_)) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 fn archived_material<'a>(record: &'a IngestRecord, material: &MaterialLine) -> Option<&'a BomLine> {
     if !matches!(material.role, MaterialRole::Direct) {
         return None;
@@ -3019,11 +3028,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     "remark": line.remark,
                 })
             };
-            let reviewed = match store.bom_review_report(pid) {
-                Ok(report) => report.rows,
-                Err(StoreError::NotFound(_)) => Vec::new(),
-                Err(e) => return Err(e),
-            };
+            let reviewed = bom_rows(store, pid)?;
             let mut items = Vec::new();
             for line in &record.bom {
                 let proposal = proposals.iter().find(|p| p.bom_row == line.row);
@@ -3372,6 +3377,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             } else {
                 Vec::new()
             };
+            let rows = bom_rows(store, pid)?;
+            let review_for = |row: u32| rows.iter().find(|review| review.bom_row == row);
             let proposal_for = |row: u32| proposals.iter().find(|p| p.bom_row == row);
             if let Some(seq) = a.material_seq {
                 let material = page
@@ -3388,6 +3395,9 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 };
                 out["materialSeq"] = json!(seq);
                 out["bomRow"] = json!(line.map(|line| line.row));
+                let review = line.and_then(|line| review_for(line.row));
+                out["matchState"] = json!(review.map(|review| review.state));
+                out["differences"] = json!(review.map(|review| &review.differences));
                 out["candidates"] = chunk(candidates, a.offset);
                 let can_read_choice = match &ctx.role {
                     SeatRole::Main => true,
@@ -3403,7 +3413,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     && can_read_choice
                     && let Some(record) = &record
                     && let Some(scope) =
-                        cad_choice::scope(store, pid, page, record, seq, &proposals)?
+                        cad_choice::scope(store, pid, page, record, seq, (&rows, &proposals))?
                 {
                     confirmed = cad_choice::confirmed(store, &ctx.cid, &scope)?;
                 }
@@ -3434,6 +3444,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                             "occurrences": m.occurrences,
                             "bomRow": line.map(|line| line.row),
                             "candidateCount": candidate_count,
+                            "matchState": line.and_then(|l| review_for(l.row)).map(|review| review.state),
                             "proposedCount": line.and_then(|l| proposal_for(l.row)).map(|p|p.occurrences.len()),
                         })
                     })
@@ -3843,7 +3854,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     &page,
                     &record,
                     selection.material_seq,
-                    &proposals,
+                    (&bom_rows(store, pid)?, &proposals),
                 )?
                 .ok_or_else(|| {
                     StoreError::Invalid("没有待指认的计件物料、多个可靠实例或关联草稿".into())
