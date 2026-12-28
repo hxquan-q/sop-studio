@@ -4599,6 +4599,7 @@ mod tests {
                 }],
                 backdrop: vec!["3".to_owned()],
                 max_details: 1,
+                time_limited: true,
             },
             &|_, _| Ok(crate::Surroundings::default()),
         );

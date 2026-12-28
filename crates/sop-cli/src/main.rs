@@ -1,14 +1,23 @@
-//! `sop` 命令行：抽取版式模板、独立复审文件，以及对本机存储新建项目、导入、生成、回收、署名和启动服务。
+//! `sop` 命令行：抽取版式模板、独立复审文件，以及对本机存储新建项目、导入、按 BOM 查件出图、
+//! 生成、回收、署名和启动服务。
 
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(feature = "engineer")]
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand, ValueEnum};
+mod bom;
+
+#[cfg(feature = "engineer")]
+use clap::ValueEnum;
+use clap::{Parser, Subcommand};
 use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
-use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, SignRole, Verdict};
+#[cfg(feature = "engineer")]
+use sop_model::SignRole;
+use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, Verdict};
+#[cfg(feature = "engineer")]
 use sop_server::{AppState, ChatConfig, DirAssets, RebonLauncher, WebAssets};
 use sop_store::{SourceFile, Store};
 use sop_writer::{SourceBook, extract_template};
@@ -86,6 +95,16 @@ enum Command {
         #[arg(long)]
         replace: bool,
     },
+    /// 列出存储里的项目
+    Projects {
+        #[command(flatten)]
+        store: StoreArg,
+    },
+    /// 按 BOM 行在图纸里找零件和出图
+    Bom {
+        #[command(subcommand)]
+        command: bom::BomCommand,
+    },
     /// 按当前配方生成工作簿修订并复审
     Generate {
         #[command(flatten)]
@@ -106,6 +125,7 @@ enum Command {
         project: String,
     },
     /// 以某个角色署名最新修订；须给出该修订文件的 SHA-256
+    #[cfg(feature = "engineer")]
     Sign {
         #[command(flatten)]
         store: StoreArg,
@@ -119,6 +139,7 @@ enum Command {
         role: Role,
     },
     /// 启动本机服务，界面和 /api 在同一端口
+    #[cfg(feature = "engineer")]
     Serve {
         #[command(flatten)]
         store: StoreArg,
@@ -151,8 +172,17 @@ impl StoreArg {
     fn open(&self) -> Result<Store, Box<dyn Error>> {
         Ok(Store::open(&self.path)?)
     }
+
+    /// 只读命令用：路径写错时报错，不新建空存储。
+    fn open_existing(&self) -> Result<Store, Box<dyn Error>> {
+        if !self.path.join("studio.sqlite").is_file() {
+            return Err(format!("{} 不是 SOP Studio 的存储目录", self.path.display()).into());
+        }
+        self.open()
+    }
 }
 
+#[cfg(feature = "engineer")]
 #[derive(Clone, Copy, ValueEnum)]
 enum Role {
     Drafter,
@@ -161,6 +191,7 @@ enum Role {
     Approver,
 }
 
+#[cfg(feature = "engineer")]
 impl From<Role> for SignRole {
     fn from(role: Role) -> Self {
         match role {
@@ -318,6 +349,12 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             let report = store.open()?.import(&dir, replace)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Command::Projects { store } => {
+            for project in store.open_existing()?.projects()? {
+                println!("{}  {}", project.id, project.name);
+            }
+        }
+        Command::Bom { command } => return bom::run(command),
         Command::Generate { store, project } => {
             let mut store = store.open()?;
             let revision = store.generate(&project)?;
@@ -358,6 +395,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 print_audit(audit);
             }
         }
+        #[cfg(feature = "engineer")]
         Command::Sign {
             store,
             project,
@@ -371,6 +409,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 .sign(&project, revision, &sha256, &name, role.into())?;
             println!("{}", serde_json::to_string_pretty(&signature)?);
         }
+        #[cfg(feature = "engineer")]
         Command::Serve {
             store,
             port,

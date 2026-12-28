@@ -15,7 +15,7 @@ use super::*;
 use crate::mcp::cad_group::{read_component_occurrences, rollup_nested_targets, union};
 
 /// 每行一种颜色。
-const MAX_ROWS: usize = LABEL_GROUP_COLORS.len();
+pub const MAX_ROWS: usize = LABEL_GROUP_COLORS.len();
 const MAX_CONTEXT: usize = 8;
 /// 每件都逐个列出可见性，再多就超过单次结果的字节上限。
 const MAX_TARGETS: usize = 512;
@@ -36,7 +36,7 @@ enum Selection {
     Candidate(u32),
 }
 
-pub(in crate::mcp) struct Args {
+pub(crate) struct Args {
     selection: Selection,
     context: Vec<String>,
 }
@@ -82,28 +82,38 @@ pub(in crate::mcp) fn parse(args: Value) -> Result<Args, RenderError> {
         #[serde(default)]
         context: Vec<String>,
     }
-    let mut input: Input =
+    let input: Input =
         serde_json::from_value(args).map_err(|e| RenderError::Invalid(e.to_string()))?;
-    let mut seen = HashSet::new();
-    input.bom_rows.retain(|row| seen.insert(*row));
-    let selection = match (input.bom_rows.len(), input.candidate_row) {
-        (0, Some(row)) => Selection::Candidate(row),
-        (1..=MAX_ROWS, None) => Selection::Rows(input.bom_rows),
-        _ => {
+    Args::new(input.bom_rows, input.candidate_row, input.context)
+}
+
+impl Args {
+    pub(crate) fn new(
+        mut rows: Vec<u32>,
+        candidate: Option<u32>,
+        context: Vec<String>,
+    ) -> Result<Self, RenderError> {
+        let mut seen = HashSet::new();
+        rows.retain(|row| seen.insert(*row));
+        let selection = match (rows.len(), candidate) {
+            (0, Some(row)) => Selection::Candidate(row),
+            (1..=MAX_ROWS, None) => Selection::Rows(rows),
+            _ => {
+                return Err(RenderError::Invalid(format!(
+                    "bomRows 一次指定 1 至 {MAX_ROWS} 行，或单独用 candidateRow 看一行的候选"
+                )));
+            }
+        };
+        if context.len() > MAX_CONTEXT {
             return Err(RenderError::Invalid(format!(
-                "bomRows 一次指定 1 至 {MAX_ROWS} 行，或单独用 candidateRow 看一行的候选"
+                "context 最多指定 {MAX_CONTEXT} 个实例"
             )));
         }
-    };
-    if input.context.len() > MAX_CONTEXT {
-        return Err(RenderError::Invalid(format!(
-            "context 最多指定 {MAX_CONTEXT} 个实例"
-        )));
+        Ok(Self {
+            selection,
+            context: canonical_paths(context)?,
+        })
     }
-    Ok(Args {
-        selection,
-        context: canonical_paths(input.context)?,
-    })
 }
 
 struct Shown {
@@ -489,7 +499,8 @@ fn publish(
     Ok((meta, artifact, figure.png))
 }
 
-pub(in crate::mcp) fn difference_text(row: &BomLineReview) -> String {
+/// 一行对不上的各项，可直接显示。
+pub fn difference_text(row: &BomLineReview) -> String {
     row.differences
         .iter()
         .map(|item| {
@@ -610,10 +621,7 @@ fn summary(rows: &[&BomLineReview], layers: &[Layer<'_>], report: &BomReviewRepo
 }
 
 /// 一行都没对上时只有清单，不用打开模型。
-pub(in crate::mcp) fn listing(
-    args: &Args,
-    report: &BomReviewReport,
-) -> Result<Option<Value>, RenderError> {
+pub(crate) fn listing(args: &Args, report: &BomReviewReport) -> Result<Option<Value>, RenderError> {
     let (rows, layers) = select(&args.selection, report)?;
     Ok(layers.is_empty().then(|| summary(&rows, &layers, report)))
 }
@@ -636,11 +644,35 @@ pub(in crate::mcp) fn prepare(
 
 type Drawn = (Value, Vec<(StudioArtifact, Vec<u8>)>);
 
+/// 对话以外的调用方在自己打开的模型上出图，没有客户端在等，不限时。
+pub(crate) fn draw(
+    renderer: &mut Renderer,
+    args: Args,
+    report: BomReviewReport,
+    project: &str,
+    claims: &Claims,
+) -> Result<Drawn, RenderError> {
+    let sha256 = report.step_sha256.clone();
+    let prepared = prepare(renderer, report)?;
+    run(
+        renderer,
+        args,
+        &prepared,
+        Origin {
+            project,
+            sha256: &sha256,
+            claims,
+        },
+        false,
+    )
+}
+
 pub(in crate::mcp) fn run(
     renderer: &mut Renderer,
     args: Args,
     prepared: &Prepared,
     origin: Origin<'_>,
+    time_limited: bool,
 ) -> Result<Drawn, RenderError> {
     let Prepared {
         report,
@@ -696,6 +728,7 @@ pub(in crate::mcp) fn run(
             .collect(),
         backdrop,
         max_details: MAX_DETAILS,
+        time_limited,
     };
     let drawn: Vec<&str> = request
         .rows

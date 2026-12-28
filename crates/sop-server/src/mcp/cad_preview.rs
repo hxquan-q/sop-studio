@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-pub(super) mod bom_views;
+pub(crate) mod bom_views;
 pub(super) mod tightening;
 use sop_ingest::{MatchReport, only_unsettled_shown, unsettled_claim};
 use sop_model::{
@@ -31,10 +31,10 @@ const CANDIDATE_TITLE: &str = "候选，待复核";
 
 /// 认出图里哪些实例是没对上的 BOM 行的候选。没有导入记录时都不是。
 #[derive(Default)]
-pub(super) struct Claims(Option<(Vec<BomLineReview>, MatchReport)>);
+pub(crate) struct Claims(Option<(Vec<BomLineReview>, MatchReport)>);
 
 impl Claims {
-    pub(super) fn load(store: &Store, pid: &str) -> sop_store::Result<Self> {
+    pub(crate) fn load(store: &Store, pid: &str) -> sop_store::Result<Self> {
         Ok(Self(match ingest(store, pid)? {
             Some(record) => Some((bom_rows(store, pid)?, record.matches)),
             None => None,

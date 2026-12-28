@@ -1,6 +1,6 @@
 [package]
 name = "sop-cli"
-description = "SOP Studio 命令行：抽取版式模板、导入项目、生成和复审工作簿、署名、启动本机服务。"
+description = "SOP Studio 命令行：抽取版式模板、导入项目、按 BOM 查件出图、生成和复审工作簿、署名、启动本机服务。"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,11 @@ publish = false
 [[bin]]
 name = "sop"
 path = "src/main.rs"
+
+[features]
+default = ["engineer"]
+# 署名，以及带署名和确认接口的本机服务。随安装包发布的命令行不含它们：外部 Agent 也能调用它，签署只归工程师。
+engineer = []
 
 [dependencies]
 sop-model.workspace = true
