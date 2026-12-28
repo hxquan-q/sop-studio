@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 
 use rusqlite::params;
-use sop_ingest::{apply_reviews, judge_bom, refresh_matches, same_part, unassigned_components};
+use sop_ingest::{
+    apply_reviews, confirmed_elsewhere, judge_bom, refresh_matches, unassigned_components,
+};
 use sop_model::{
     Actor, BomLineReview, BomReview, BomReviewDecision, BomReviewReport, BomReviewRequest,
     BomReviewVerdict,
@@ -172,7 +174,7 @@ impl Store {
         self.bom_review_report(id)
     }
 
-    /// 一件实例只能确认给一个零件；同一零件的不同加工状态行可以共用。
+    /// 一件实例只能确认给一个零件，同图号的上下级也只算一处；同一零件的不同加工状态行可以共用。
     fn check_confirmed(&self, id: &str, row: u32, occurrences: &[String]) -> Result<()> {
         for (index, path) in occurrences.iter().enumerate() {
             if let Some(other) = occurrences[..index]
@@ -185,20 +187,12 @@ impl Store {
             }
         }
         let record = self.reviewed_ingest(id)?;
-        for review in self.current_bom_reviews(id)? {
-            if review.bom_row == row {
-                continue;
-            }
-            if let Some(path) = review
-                .occurrences(BomReviewVerdict::Confirmed)
-                .find(|path| {
-                    occurrences.iter().any(|own| own == path)
-                        && !same_part(&record.bom, &record.matches, row, review.bom_row, path)
-                })
+        for path in occurrences {
+            if let Some((other, taken)) =
+                confirmed_elsewhere(&record.bom, &record.matches, row, path)
             {
                 return Err(StoreError::Conflict(format!(
-                    "实例 {path} 已确认给生产物料清单第 {} 行，请先撤回那一行的裁定",
-                    review.bom_row
+                    "实例 {taken} 已确认给生产物料清单第 {other} 行，请先撤回那一行的裁定"
                 )));
             }
         }
@@ -452,6 +446,49 @@ mod tests {
         let report = store.review_bom_line(&id, 5, &engineer(), &rest)?;
         assert_eq!(line(&report, 4)?.state, BomMatchState::Confirmed);
         assert_eq!(line(&report, 5)?.state, BomMatchState::Confirmed);
+        Ok(())
+    }
+
+    #[test]
+    fn the_lower_level_can_be_confirmed_but_not_together_with_the_upper_one() -> TestResult<()> {
+        let (_root, mut store, id, ..) = project()?;
+        edit(&store, &id, |archive| {
+            let drawn = |id: &str| {
+                json!({"occurrenceId": id, "bodyCount": 1, "path": ["DR-1"], "component": "DR-1",
+                    "basis": {"kind": "drawing", "drawingNo": "DR-1", "needsConfirmation": false}, "rank": 1})
+            };
+            let same = json!([drawn("1"), drawn("1/1"), drawn("1/2")]);
+            for (index, qty) in [(0, 2), (1, 1)] {
+                archive["bom"][index]["drawingNo"] = json!("DR-1");
+                archive["bom"][index]["qtyProduct"] = json!({"kind": "count", "value": qty});
+                archive["matches"]["lines"][index]["candidates"] = same.clone();
+            }
+        })?;
+        let report = store.bom_review_report(&id)?;
+        assert_eq!(line(&report, 4)?.candidates.len(), 2);
+        let mixed = request(&report, 4, BomReviewVerdict::Confirmed, &["1", "1/1"])?;
+        assert!(matches!(
+            store.review_bom_line(&id, 4, &engineer(), &mixed),
+            Err(StoreError::Invalid(reason)) if reason.contains("父子包含")
+        ));
+        let lower = request(&report, 4, BomReviewVerdict::Confirmed, &["1/1", "1/2"])?;
+        let report = store.review_bom_line(&id, 4, &engineer(), &lower)?;
+        assert_eq!(line(&report, 4)?.state, BomMatchState::Confirmed);
+        assert_eq!(line(&report, 5)?.state, BomMatchState::NeedsReview);
+        let upper = request(&report, 5, BomReviewVerdict::Confirmed, &["1"])?;
+        assert!(matches!(
+            store.review_bom_line(&id, 5, &engineer(), &upper),
+            Err(StoreError::Conflict(reason)) if reason.contains("第 4 行")
+        ));
+
+        // 先确认上级时，下级同样不能再确认给别的行。
+        let withdrawn = request(&report, 4, BomReviewVerdict::Withdrawn, &[])?;
+        store.review_bom_line(&id, 4, &engineer(), &withdrawn)?;
+        store.review_bom_line(&id, 5, &engineer(), &upper)?;
+        assert!(matches!(
+            store.review_bom_line(&id, 4, &engineer(), &lower),
+            Err(StoreError::Conflict(reason)) if reason.contains("第 5 行")
+        ));
         Ok(())
     }
 

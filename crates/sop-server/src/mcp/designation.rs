@@ -42,12 +42,15 @@ pub(super) fn normalize(
         }
         Err(e) => return Err(e),
     }
+    let record = ingest(store, project_id)?
+        .ok_or_else(|| StoreError::Invalid("项目没有导入记录，不能指认 STEP 实例".into()))?;
     let rows = bom_rows(store, project_id)?;
     if matches!(&material.role, MaterialRole::Direct) {
-        let record = ingest(store, project_id)?
-            .ok_or_else(|| StoreError::Invalid("项目没有导入记录，不能指认 STEP 实例".into()))?;
         check_candidates(&record, material, &rows, &paths)?;
-    } else if let Some(row) = paths.iter().find_map(|path| unsettled_claim(&rows, path)) {
+    } else if let Some(row) = paths
+        .iter()
+        .find_map(|path| unsettled_claim(&rows, &record.matches, path, &[]))
+    {
         return Err(cad_choice::unsettled(row, "指认"));
     }
     check_unique(pages, page_id, part_no, &paths)?;

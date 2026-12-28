@@ -17,8 +17,8 @@ mod similar;
 mod tests;
 
 pub use review::{
-    Judgement, apply_reviews, judge_bom, refresh_matches, same_part, unassigned_components,
-    unsettled_claim,
+    Judgement, apply_reviews, confirmed_elsewhere, judge_bom, refresh_matches, same_part,
+    unassigned_components, unsettled_claim,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

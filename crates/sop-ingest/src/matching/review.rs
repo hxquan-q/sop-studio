@@ -435,17 +435,49 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// 本行自己的候选，加上 Agent 草稿提出的实例。
-    fn own(&self, line: &BomLine) -> Vec<Pick> {
-        let mut picks: Vec<Pick> = self
-            .report
+    /// 归档给本行的全部候选，上下级重复的都在。
+    fn listed(&self, line: &BomLine) -> Vec<Pick> {
+        self.report
             .lines
             .iter()
             .filter(|entry| entry.row == line.row)
             .flat_map(|entry| &entry.candidates)
             .filter(|candidate| candidate.effective_body_count() > 0)
             .map(|candidate| pick(line, candidate))
-            .collect();
+            .collect()
+    }
+
+    /// 最外层件数对不上、而同样依据的下级某一层件数正好时，把那一层单列出来供工程师选。
+    fn lower_level(&self, line: &BomLine, expected: usize, kept: &[Pick]) -> Vec<Pick> {
+        let mut listed = self.listed(line);
+        for rank in kept.iter().map(|p| p.rank) {
+            let mut left: HashSet<&str> = listed
+                .iter()
+                .filter(|p| p.rank == rank)
+                .map(|p| p.occurrence.as_str())
+                .collect();
+            let mut level = outermost(left.iter().copied());
+            while !level.is_empty() && level.len() != expected {
+                left.retain(|path| !level.contains(path));
+                level = outermost(left.iter().copied());
+            }
+            level.retain(|path| kept.iter().all(|p| p.occurrence != *path));
+            if level.is_empty() {
+                continue;
+            }
+            let level: HashSet<String> = level.into_iter().map(str::to_owned).collect();
+            listed.retain(|p| level.contains(&p.occurrence));
+            for p in &mut listed {
+                p.reason.push_str("，上级候选里的零件");
+            }
+            return listed;
+        }
+        Vec::new()
+    }
+
+    /// 本行自己的候选，加上 Agent 草稿提出的实例。
+    fn own(&self, line: &BomLine) -> Vec<Pick> {
+        let mut picks = self.listed(line);
         without_nested(&mut picks);
         let Some(draft) = self.proposals.iter().find(|p| p.bom_row == line.row) else {
             return picks;
@@ -537,6 +569,12 @@ impl<'a> Judge<'a> {
             }
         }
         rows.extend(
+            picks
+                .iter()
+                .filter_map(|p| confirmed_elsewhere(self.bom, self.report, row, &p.occurrence))
+                .map(|(other, _)| other),
+        );
+        rows.extend(
             self.proposals
                 .iter()
                 .filter(|draft| {
@@ -564,7 +602,7 @@ impl<'a> Judge<'a> {
         if counted {
             picks.retain(|p| p.sure);
         }
-        let contested = self.contesting_rows(line.row, &picks);
+        let mut contested = self.contesting_rows(line.row, &picks);
         let state = if picks.is_empty() {
             BomMatchState::NotFound
         } else if picks.iter().all(|p| p.confirmed) {
@@ -575,6 +613,13 @@ impl<'a> Judge<'a> {
             BomMatchState::NeedsReview
         };
         let count = outermost(picks.iter().map(|p| p.occurrence.as_str())).len() as u32;
+        if state == BomMatchState::NeedsReview
+            && let Some(expected) = expected.filter(|value| *value != count)
+        {
+            let lower = self.lower_level(line, expected as usize, &picks);
+            contested.extend(self.contesting_rows(line.row, &lower));
+            picks.extend(lower);
+        }
         let mut differences = Vec::new();
         if state == BomMatchState::NeedsReview {
             for item in picks.iter().flat_map(|p| &p.differences) {
@@ -638,19 +683,97 @@ pub fn judge_bom(
     bom.iter().map(|line| judge.judge(line, reviews)).collect()
 }
 
-/// 从实例往上找最近一级有 BOM 行列为候选的节点，那些行都没对上时返回其中一行。
-/// 有对上的行认定它，或没有任何行提到它时为空。
-pub fn unsettled_claim<'a>(rows: &'a [BomLineReview], path: &str) -> Option<&'a BomLineReview> {
-    let mut claims = std::iter::successors(Some(path), |at| Some(at.rsplit_once('/')?.0))
-        .map(|at| {
-            rows.iter()
-                .filter(|row| row.occurrences().any(|own| own == at))
-                .collect::<Vec<_>>()
+/// 实例是没对上的行的候选时返回其中一行，有对上的行认定它时为空。没有行提到它时看里面：实体全是
+/// 没对上的候选，画它就等于画候选；再往上找最近一级有行提到的节点。`hidden` 是出图时藏起来的实例。
+pub fn unsettled_claim<'a>(
+    rows: &'a [BomLineReview],
+    report: &MatchReport,
+    path: &str,
+    hidden: &[String],
+) -> Option<&'a BomLineReview> {
+    let claims = |at: &str| -> Vec<&BomLineReview> {
+        rows.iter()
+            .filter(|row| row.occurrences().any(|own| own == at))
+            .collect()
+    };
+    let mut nearest = claims(path);
+    if nearest.is_empty() {
+        if let Some(row) = only_unsettled_inside(rows, report, path, hidden) {
+            return Some(row);
+        }
+        nearest = std::iter::successors(path.rsplit_once('/'), |(up, _)| up.rsplit_once('/'))
+            .map(|(up, _)| claims(up))
+            .find(|claims| !claims.is_empty())?;
+    }
+    nearest
+        .iter()
+        .all(|row| !row.state.is_settled())
+        .then(|| nearest.first().copied())
+        .flatten()
+}
+
+fn only_unsettled_inside<'a>(
+    rows: &'a [BomLineReview],
+    report: &MatchReport,
+    path: &str,
+    hidden: &[String],
+) -> Option<&'a BomLineReview> {
+    let hidden: HashSet<&str> = hidden.iter().map(String::as_str).collect();
+    let shown = |id: &str| ancestors(id).any(|up| up == path) && !covered(&hidden, id);
+    let mut waiting = None;
+    let mut claimed = HashSet::new();
+    for row in rows {
+        for id in row.occurrences().filter(|id| shown(id)) {
+            if row.state.is_settled() {
+                return None;
+            }
+            waiting.get_or_insert(row);
+            claimed.insert(id);
+        }
+    }
+    let candidates = report
+        .lines
+        .iter()
+        .flat_map(|line| &line.candidates)
+        .map(|c| (c.occurrence_id.as_str(), c.body_count));
+    let unmatched = report
+        .unmatched_occurrences
+        .iter()
+        .map(|o| (o.occurrence_id.as_str(), o.bodies.len()));
+    let others = candidates
+        .chain(unmatched)
+        .any(|(id, bodies)| bodies > 0 && (id == path || shown(id)) && !covered(&claimed, id));
+    waiting.filter(|_| !others)
+}
+
+/// 别的行确认过这个实例，或确认过它的上级、下级而那一件也是本行的候选：两行说的是同一处零件。
+/// 返回那一行和它确认的实例。同一零件的不同加工状态不算。
+pub fn confirmed_elsewhere<'a>(
+    bom: &[BomLine],
+    report: &'a MatchReport,
+    row: u32,
+    path: &str,
+) -> Option<(u32, &'a str)> {
+    let own = |id: &str| {
+        report
+            .lines
+            .iter()
+            .filter(|line| line.row == row)
+            .flat_map(|line| &line.candidates)
+            .any(|candidate| candidate.occurrence_id == id)
+    };
+    report
+        .lines
+        .iter()
+        .filter(|line| line.row != row)
+        .flat_map(|line| line.candidates.iter().map(|c| (line.row, c)))
+        .filter(|(_, c)| matches!(c.basis, MatchBasis::Confirmed { .. }))
+        .map(|(other, c)| (other, c.occurrence_id.as_str()))
+        .find(|&(other, id)| {
+            let nested =
+                || ancestors(id).any(|up| up == path) || ancestors(path).any(|up| up == id);
+            (id == path || (nested() && own(id))) && !same_part(bom, report, row, other, id)
         })
-        .find(|claims| !claims.is_empty())?
-        .into_iter();
-    let first = claims.next()?;
-    (!first.state.is_settled() && claims.all(|row| !row.state.is_settled())).then_some(first)
 }
 
 /// 没有归到任何 BOM 行的组件定义和件数。

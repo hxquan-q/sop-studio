@@ -305,9 +305,11 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
         // 没有自己的 BOM 行时，登记的实例可能还是未对上行的候选。
         let review = match line {
             Some(line) => rows.iter().find(|row| row.bom_row == line.row),
-            None => registered
-                .iter()
-                .find_map(|path| unsettled_claim(&rows, path)),
+            None => record.as_ref().and_then(|record| {
+                registered
+                    .iter()
+                    .find_map(|path| unsettled_claim(&rows, &record.matches, path, &[]))
+            }),
         };
         let drafted =
             designation_draft(drafts.iter().map(|draft| &draft.target), &material.part_no);
@@ -327,7 +329,9 @@ pub(super) fn run(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Ou
         };
         let state = resolution(
             (!registered.is_empty()).then(|| {
-                cad_choice::registered(material, line.map(|line| line.row), &rows) == registered
+                line.is_none_or(|line| {
+                    cad_choice::registered(material, line.row, &rows) == registered
+                })
             }),
             step_available,
             line.is_some(),

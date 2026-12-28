@@ -2013,11 +2013,31 @@ async fn a_restated_prefab_cannot_use_candidates_of_an_unsettled_row() -> Result
             .await
     };
     assert_waits_for_review(&designate("2/6\n3/6", false).await?);
-    // 不在任何行候选里的子装配照常指认。
+    // 节点里只有未对上的候选，指认节点等于指认候选。
+    assert_waits_for_review(&designate("2\n3", false).await?);
+    studio.edit_target(|line| line.occurrences = vec!["2".into(), "3".into()])?;
+    assert_waits_for_review(
+        &studio
+            .tool("render", order(TARGET, &["2", "3"]), false)
+            .await?,
+    );
+    studio.edit_target(|line| line.occurrences.clear())?;
+    // 节点里还有别的零件时照常指认和出图，但不能把别的零件藏起来只画候选。
+    studio.archive(|record| {
+        if let Some(parts) = record["matches"]["unmatchedOccurrences"].as_array_mut() {
+            for group in ["2", "3"] {
+                parts.push(json!({"occurrenceId":format!("{group}/7"),"path":["PIN:1"],
+                    "componentName":"PIN","bodies":["Pin"],"subtreeBodyCount":1}));
+            }
+        }
+    })?;
     designate("2\n3", true).await?;
     studio
         .tool("render", order(TARGET, &["2", "3"]), true)
         .await?;
+    let mut hiding = order(TARGET, &["2", "3"]);
+    hiding["order"]["hidden"] = json!(["2/7", "3/7"]);
+    assert_waits_for_review(&studio.tool("render", hiding, false).await?);
 
     studio.edit_target(|line| line.occurrences = vec!["2/6".into(), "3/6".into()])?;
     studio.render_waits_for_review().await?;

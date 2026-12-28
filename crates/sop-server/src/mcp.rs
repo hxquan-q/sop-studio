@@ -2640,9 +2640,16 @@ fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, b
             (
                 c,
                 !matches!(c.basis, MatchBasis::Confirmed { .. })
-                    && best_other
+                    && (best_other
                         .get(c.occurrence_id.as_str())
-                        .is_some_and(|&rank| rank <= c.rank),
+                        .is_some_and(|&rank| rank <= c.rank)
+                        || sop_ingest::confirmed_elsewhere(
+                            &record.bom,
+                            &record.matches,
+                            row,
+                            &c.occurrence_id,
+                        )
+                        .is_some()),
             )
         })
         .collect()

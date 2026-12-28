@@ -1061,7 +1061,7 @@ impl Store {
                     None => m
                         .occurrences
                         .iter()
-                        .find_map(|path| unsettled_claim(&rows, path)),
+                        .find_map(|path| unsettled_claim(&rows, &ingest.matches, path, &[])),
                 };
                 match review {
                     Some(row) if row.state == BomMatchState::NeedsReview => {

@@ -313,6 +313,81 @@ fn an_exact_drawing_below_a_same_named_assembly_is_still_matched() {
     assert_eq!(judged[0].candidates[0].occurrences, ["1/1"]);
 }
 
+/// 装配节点和里面两件零件同图号。
+fn nested_same_drawing() -> [Occurrence; 3] {
+    [
+        occurrence("1", "ABC1234-A", "a:1"),
+        occurrence("1/1", "ABC1234-A", "a:1"),
+        occurrence("1/2", "ABC1234-A", "a:2"),
+    ]
+}
+
+#[test]
+fn a_lower_level_that_fits_the_count_is_listed_as_its_own_group() {
+    let groups = |qty| {
+        let judged = judge(
+            &[drawn(2, "ABC1234-A", "盖板", qty)],
+            &nested_same_drawing(),
+        );
+        let groups: Vec<_> = judged[0]
+            .candidates
+            .iter()
+            .map(|group| group.occurrences.clone())
+            .collect();
+        (judged[0].state, judged[0].count, groups)
+    };
+    assert_eq!(
+        groups(1),
+        (BomMatchState::Matched, 1, vec![vec!["1".to_owned()]])
+    );
+    assert_eq!(
+        groups(2),
+        (
+            BomMatchState::NeedsReview,
+            1,
+            vec![vec!["1".to_owned()], vec!["1/1".into(), "1/2".into()]]
+        )
+    );
+    assert_eq!(
+        groups(3),
+        (BomMatchState::NeedsReview, 1, vec![vec!["1".to_owned()]])
+    );
+}
+
+#[test]
+fn confirming_the_lower_level_keeps_other_rows_from_taking_the_upper_one() {
+    let bom = [
+        drawn(2, "ABC1234-A", "盖板", 2),
+        drawn(3, "ABC1234-A", "盖板", 1),
+    ];
+    let mut report = match_bom(&bom, &nested_same_drawing(), &[]).0;
+    let reviews = [review(
+        2,
+        vec![decision(BomReviewVerdict::Confirmed, &["1/1", "1/2"])],
+    )];
+    apply_reviews(&mut report, &reviews);
+    let judged = judge_bom(&bom, &report, &[], &reviews);
+    assert_eq!(judged[0].state, BomMatchState::Confirmed);
+    assert!(judged[0].differences.is_empty());
+    assert_eq!(judged[1].state, BomMatchState::NeedsReview);
+    assert_eq!(
+        fields(&judged[1]),
+        [(BomDifferenceField::Contested, None, Some("第 2 行"))]
+    );
+
+    // 上级是另一个零件，或两行本来就是上下级，都不算争用。
+    let assembly = [
+        drawn(2, "ABC1234-A", "盖板", 2),
+        drawn(3, "ABC9000-A", "盖板组件", 1),
+    ];
+    let mut parts = nested_same_drawing();
+    parts[0] = occurrence("1", "ABC9000-A", "a:1");
+    let mut report = match_bom(&assembly, &parts, &[]).0;
+    apply_reviews(&mut report, &reviews);
+    let judged = judge_bom(&assembly, &report, &[], &reviews);
+    assert_eq!(judged[1].state, BomMatchState::Matched);
+}
+
 #[test]
 fn rejecting_an_instance_covers_what_is_inside_it_and_frees_both() {
     let bom = [line(2, "垫片", None)];

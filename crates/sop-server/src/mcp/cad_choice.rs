@@ -30,10 +30,7 @@ pub(super) fn scope(
         return Ok(None);
     };
     let occurrences = settled(rows, bom_line.row);
-    if count == 0
-        || occurrences.len() < 2
-        || !registered(material, Some(bom_line.row), rows).is_empty()
-    {
+    if count == 0 || occurrences.len() < 2 || !registered(material, bom_line.row, rows).is_empty() {
         return Ok(None);
     }
     let sha = match store.step_source(project_id) {
@@ -70,21 +67,15 @@ pub(super) fn settled(rows: &[BomLineReview], bom_row: u32) -> Vec<String> {
     paths
 }
 
-/// 页上可用来出图的登记实例。能对回 BOM 行的只认该行现在认定的实例，工程师确认过页面草稿也一样；
-/// 没有 BOM 行的去掉还是未对上行候选的实例。
+/// 能对回 BOM 行的物料，页上登记的实例只认该行现在认定的，工程师确认过页面草稿也一样。
 pub(super) fn registered(
     material: &MaterialLine,
-    bom_row: Option<u32>,
+    bom_row: u32,
     rows: &[BomLineReview],
 ) -> Vec<String> {
+    let settled = settled(rows, bom_row);
     let mut paths = registered_paths(material);
-    match bom_row {
-        Some(bom_row) => {
-            let settled = settled(rows, bom_row);
-            paths.retain(|path| settled.contains(path));
-        }
-        None => paths.retain(|path| unsettled_claim(rows, path).is_none()),
-    }
+    paths.retain(|path| settled.contains(path));
     paths
 }
 
@@ -94,8 +85,13 @@ pub(super) fn unsettled(row: &BomLineReview, action: &str) -> StoreError {
     } else {
         difference_text(row)
     };
+    let expired = if row.expired {
+        "原裁定因 STEP 原件或 BOM 行有变已失效；"
+    } else {
+        ""
+    };
     StoreError::Invalid(format!(
-        "BOM 第 {} 行和 STEP 还没对上：{detail}。请工程师在「项目设置 → 资料」复核后再{action}",
+        "BOM 第 {} 行和 STEP 还没对上：{expired}{detail}。请工程师在「项目设置 → 资料」复核后再{action}",
         row.bom_row
     ))
 }
@@ -403,12 +399,11 @@ pub(crate) fn check_render(
     let mut allowed = HashSet::new();
     let mut ambiguous = Vec::new();
     for material in &page.materials {
-        let line = record.material_line(material);
-        let registered = registered(material, line.map(|line| line.row), &rows);
-        allowed.extend(registered.iter().cloned());
-        let Some(line) = line else {
+        let Some(line) = record.material_line(material) else {
+            allowed.extend(registered_paths(material));
             continue;
         };
+        let registered = registered(material, line.row, &rows);
         let possible = settled(&rows, line.row);
         allowed.extend(possible.iter().cloned());
         if possible.len() > 1 && matches!(material.qty_page, Quantity::Count { value: 1.. }) {
@@ -431,16 +426,20 @@ pub(crate) fn check_render(
     // 有导入记录时，争用或弱证据可能令候选全部落选；没有待选问题不代表焦点可用。
     if let Some(&target) = targets.iter().find(|&&target| !allowed.contains(target)) {
         let waiting = page.materials.iter().find_map(|material| {
+            let line = record.material_line(material)?;
             let named = registered_paths(material).iter().any(|path| path == target);
-            match record.material_line(material) {
-                Some(line) => rows.iter().find(|row| {
-                    row.bom_row == line.row
-                        && !row.state.is_settled()
-                        && (named || unsettled_claim(std::slice::from_ref(row), target).is_some())
-                }),
-                None if named => unsettled_claim(&rows, target),
-                None => None,
-            }
+            rows.iter().find(|row| {
+                row.bom_row == line.row
+                    && !row.state.is_settled()
+                    && (named
+                        || unsettled_claim(
+                            std::slice::from_ref(*row),
+                            &record.matches,
+                            target,
+                            hidden,
+                        )
+                        .is_some())
+            })
         });
         if let Some(row) = waiting {
             return Err(unsettled(row, "出图"));
@@ -448,6 +447,12 @@ pub(crate) fn check_render(
         return Err(StoreError::Invalid(
             "焦点不在本工序已登记或归档 BOM 的可靠 STEP 实例中；参照件用 context，其他焦点请工程师在工序页指认".into(),
         ));
+    }
+    if let Some(row) = targets
+        .iter()
+        .find_map(|target| unsettled_claim(&rows, &record.matches, target, hidden))
+    {
+        return Err(unsettled(row, "出图"));
     }
     let mut events = None;
     for row in &mut ambiguous {
@@ -562,11 +567,9 @@ mod tests {
             sources: Vec::new(),
         };
         let paths = |row, state| registered(&material, row, &[judged(4, state, &["1/2"])]);
-        assert_eq!(paths(Some(4), Confirmed), ["1/2"]);
-        assert!(paths(Some(4), NeedsReview).is_empty());
-        assert_eq!(paths(None, Confirmed), ["1/2"]);
-        assert!(paths(None, NeedsReview).is_empty());
-        assert_eq!(registered(&material, None, &[]), ["1/2"], "没有 BOM 判定");
+        assert_eq!(paths(4, Confirmed), ["1/2"]);
+        assert!(paths(4, NeedsReview).is_empty());
+        assert!(paths(5, Confirmed).is_empty());
     }
 
     #[test]
@@ -574,10 +577,39 @@ mod tests {
         use sop_model::BomMatchState::{Matched, NeedsReview};
         let rows = [
             judged(4, NeedsReview, &["1", "2/1"]),
-            judged(5, NeedsReview, &["3"]),
-            judged(6, Matched, &["1/2", "2", "3"]),
+            judged(5, NeedsReview, &["3", "4/1", "5/1", "6/1", "7/1"]),
+            judged(6, Matched, &["1/2", "2", "3", "7/2"]),
         ];
-        let claim = |path| unsettled_claim(&rows, path).map(|row| row.bom_row);
+        let part = |id: &str, bodies: usize| sop_ingest::Occurrence {
+            occurrence_id: id.into(),
+            path: vec![id.into()],
+            component_name: String::new(),
+            bodies: vec!["体".into(); bodies],
+            subtree_body_count: 0,
+        };
+        let report = sop_ingest::MatchReport {
+            lines: Vec::new(),
+            unmatched_occurrences: vec![
+                part("4", 0),
+                part("4/1", 1),
+                part("5", 1),
+                part("5/1", 1),
+                part("6", 0),
+                part("6/1", 1),
+                part("6/2", 1),
+                part("7", 0),
+            ],
+        };
+        let hiding = |path, hidden: &[&str]| {
+            let hidden: Vec<_> = hidden.iter().map(|id| (*id).to_owned()).collect();
+            unsettled_claim(&rows, &report, path, &hidden).map(|row| row.bom_row)
+        };
+        let claim = |path| hiding(path, &[]);
+        assert_eq!(claim("4"), Some(5), "里面只有没对上的候选");
+        assert_eq!(claim("5"), None, "自己还有实体");
+        assert_eq!(claim("6"), None, "里面还有别的零件");
+        assert_eq!(hiding("6", &["6/2"]), Some(5), "别的零件被藏起来");
+        assert_eq!(claim("7"), None, "里面有对上的零件");
         assert_eq!(claim("1"), Some(4));
         assert_eq!(claim("1/3"), Some(4), "候选的下级也算候选");
         assert_eq!(claim("1/2/5"), None);
