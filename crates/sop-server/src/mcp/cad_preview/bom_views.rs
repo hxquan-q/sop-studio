@@ -1,13 +1,13 @@
 //! 按 BOM 行出图：对得上的行在整机里标出全部实例，对不上的只列差异，等工程师复核。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use sop_ingest::Occurrence;
 use sop_model::{
     BomCandidateGroup, BomDifferenceField, BomLineReview, BomMatchState, BomReviewReport,
     BomReviewVerdict, Quantity,
 };
-use sop_render::LABEL_GROUP_COLORS;
+use sop_render::{LABEL_GROUP_COLORS, MarkRequest, Marked, MarkedFigure, MarkedRow};
 
 use super::*;
 use crate::mcp::cad_group::{read_component_occurrences, rollup_nested_targets, union};
@@ -15,16 +15,13 @@ use crate::mcp::cad_group::{read_component_occurrences, rollup_nested_targets, u
 /// 每行一种颜色。
 const MAX_ROWS: usize = LABEL_GROUP_COLORS.len();
 const MAX_CONTEXT: usize = 8;
-/// 一张图的焦点与参照合计不超过 128 个实例。
-const MAX_TARGETS: usize = 120;
-/// 定位图每行最多抽查这么多个实例是否可见，合计不超过行数上限。
-const CHECKED_PER_ROW: usize = 3;
-const MAX_DETAILS: usize = 2;
+/// 每件都逐个列出可见性，再多就超过单次结果的字节上限。
+const MAX_TARGETS: usize = 512;
+/// `cad_preview` 一张图最多收这么多个焦点和参照，超过就不给 `reuse`。
+const MAX_REUSED: usize = 128;
+const MAX_DETAILS: usize = 4;
 /// 对不上的行最多列这么多个还没归属的组件定义。
 const MAX_UNASSIGNED: usize = 20;
-const LOCATION_SIZE: [u32; 2] = [1440, 1080];
-/// 局部放大的画面高度，按中心件包围盒对角线的倍数。
-const DETAIL_SPAN: f64 = 2.5;
 const CANDIDATE_TITLE: &str = "候选，待复核";
 const REVIEW_NOTE: &str = "把 needsReview 各行的 differences 原样告诉工程师，请他在「项目设置 → 资料」里确认或否认。确认之前不要改用别的行或别的工具给这些行出图";
 
@@ -105,8 +102,8 @@ pub(in crate::mcp) fn parse(args: Value) -> Result<Args, RenderError> {
 
 struct Shown {
     occurrence: String,
-    /// 定位图里的视线命中了它；为空表示没有抽查到。
-    visible: Option<bool>,
+    /// 定位图里有它的可见像素。
+    visible: bool,
 }
 
 /// 图上的一种颜色：对上的一整行，或待复核行里的一组候选。
@@ -137,7 +134,7 @@ impl<'a> Layer<'a> {
             .flat_map(|group| &group.occurrences)
             .map(|occurrence| Shown {
                 occurrence: occurrence.clone(),
-                visible: None,
+                visible: false,
             })
             .collect();
         Self {
@@ -160,7 +157,7 @@ impl<'a> Layer<'a> {
         format!("{}第{}行 {name}", self.prefix, self.row.bom_row)
     }
 
-    /// 图上没有文字，图名写明每种颜色是什么。
+    /// 图上只有行号，图名写明每种颜色是什么。
     fn legend(&self) -> String {
         let (row, color) = (self.row.bom_row, self.color_name);
         match self.candidate {
@@ -335,43 +332,107 @@ fn largest_part(placed: &[(String, CadCandidateBounds)]) -> Option<String> {
         .map(|(path, _)| path.to_owned())
 }
 
-fn diagonal(bounds: &CadCandidateBounds) -> f64 {
-    (0..3)
-        .map(|i| (bounds.max[i] - bounds.min[i]).powi(2))
-        .sum::<f64>()
-        .sqrt()
-}
-
-fn farthest_corner(bounds: &CadCandidateBounds, point: [f64; 3]) -> f64 {
-    (0..3)
-        .map(|i| {
-            (bounds.min[i] - point[i])
-                .abs()
-                .max((bounds.max[i] - point[i]).abs())
-                .powi(2)
-        })
-        .sum::<f64>()
-        .sqrt()
-}
-
 fn legend<'a>(layers: impl Iterator<Item = &'a Layer<'a>>) -> String {
     layers.map(Layer::legend).collect::<Vec<_>>().join("、")
 }
 
-fn focus_json<'a>(targets: impl Iterator<Item = (&'a Layer<'a>, &'a Shown)>) -> Vec<Value> {
-    targets
-        .map(|(layer, shown)| json!({"occurrence": shown.occurrence, "label": layer.label()}))
-        .collect()
-}
-
-/// 去掉锚点、机位和逐件明细：上百个目标的三张图会超过单次结果的字节上限。
-fn brief(mut meta: Value) -> Value {
-    if let Some(fields) = meta.as_object_mut() {
-        for key in ["anchors", "camera", "focus", "retake"] {
-            fields.remove(key);
-        }
+/// 一张图的归档记录和元数据。可见性逐件按像素数过，`risks` 只看这张图自己的结果。
+fn publish(
+    role: Role,
+    figure: MarkedFigure,
+    layers: &[Layer<'_>],
+    context: &[String],
+    (pid, sha): (&str, &str),
+) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
+    if figure.png.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(RenderError::Image("按行出图的图片超过 5 MiB".into()));
     }
-    meta
+    let detail = role == Role::Detail;
+    let included: Vec<&Layer<'_>> = layers
+        .iter()
+        .enumerate()
+        .filter(|(row, _)| figure.parts.iter().any(|part| part.row == *row))
+        .map(|(_, layer)| layer)
+        .collect();
+    let intent = legend(included.iter().copied());
+    let kind = if detail {
+        ArtifactKind::Detail
+    } else if context.is_empty() && figure.parts.len() == 1 {
+        ArtifactKind::Assembly
+    } else {
+        ArtifactKind::AssemblyPart
+    };
+    let focus: Vec<(&Layer<'_>, &str)> = figure
+        .parts
+        .iter()
+        .map(|part| {
+            let layer = &layers[part.row];
+            (layer, layer.shown[part.index].occurrence.as_str())
+        })
+        .collect();
+    let sources = focus
+        .iter()
+        .map(|(_, path)| ("焦点", *path))
+        .chain(context.iter().map(|path| ("参照", path.as_str())))
+        .map(|(role, path)| Source {
+            kind: sop_model::SourceKind::Cad,
+            reference: format!("{role} {path}"),
+            note: Some(sha.to_owned()),
+        })
+        .collect();
+    let mut artifact = StudioArtifact {
+        project_id: pid.to_owned(),
+        kind,
+        title: format!(
+            "{} · {intent}",
+            if detail {
+                "局部放大"
+            } else {
+                "整机定位"
+            }
+        ),
+        sha256: sop_store::sha256_hex(&figure.png),
+        size: figure.png.len() as u64,
+        sources,
+        warnings: Vec::new(),
+    };
+    warn(&mut artifact, included.iter().copied());
+    let visible = figure.parts.iter().filter(|part| part.visible).count();
+    let covered = visible < figure.parts.len();
+    if covered {
+        artifact.warnings.push(format!(
+            "{} 件被完全挡住，半透明的是它们的位置",
+            figure.parts.len() - visible
+        ));
+    }
+    let mut meta = json!({
+        "subject": kind,
+        "role": role.as_str(),
+        "bomRows": included.iter().map(|layer| layer.row.bom_row).collect::<BTreeSet<_>>(),
+        "image": {"width": figure.size[0], "height": figure.size[1]},
+        "turned": figure.turned,
+        "composition": {
+            "focusCount": figure.parts.len(),
+            "visibleFocus": visible,
+            "focusShare": round_share(figure.focus_share),
+        },
+        "risks": if covered { vec!["occluded"] } else { vec![] },
+        "sha256": artifact.sha256,
+    });
+    if focus.len() + context.len() <= MAX_REUSED {
+        meta["reuse"] = json!({
+            "purpose": ViewPurpose::LocalAssembly,
+            "style": RenderStyle::AccentModel,
+            "intent": intent,
+            "focus": focus.iter().map(|(layer, path)| {
+                json!({"occurrence": path, "label": layer.label()})
+            }).collect::<Vec<_>>(),
+            "context": context,
+            "viewDirection": figure.view_direction,
+            "framing": {"target": figure.target, "distance": figure.distance},
+        });
+    }
+    Ok((meta, artifact, figure.png))
 }
 
 pub(in crate::mcp) fn difference_text(row: &BomLineReview) -> String {
@@ -523,26 +584,13 @@ pub(in crate::mcp) fn prepare(
     })
 }
 
-/// 每种颜色按等步长抽几件。序号与定位图的焦点顺序一致。
-fn checked_indexes(layers: &[Layer<'_>]) -> Vec<usize> {
-    let counts: Vec<usize> = layers.iter().map(|layer| layer.shown.len()).collect();
-    let mut start = 0;
-    let mut indexes = Vec::new();
-    let wanted: Vec<usize> = counts.iter().map(|n| *n.min(&CHECKED_PER_ROW)).collect();
-    for (&count, quota) in counts.iter().zip(share(&wanted, MAX_ROWS)) {
-        indexes.extend((0..quota).map(|n| start + n * count / quota));
-        start += count;
-    }
-    indexes
-}
-
 type Drawn = (Value, Vec<(StudioArtifact, Vec<u8>)>);
 
 pub(in crate::mcp) fn run(
     renderer: &mut Renderer,
     args: Args,
     prepared: &Prepared,
-    (pid, sha): (&str, &str),
+    source: (&str, &str),
 ) -> Result<Drawn, RenderError> {
     let Prepared {
         report,
@@ -550,17 +598,13 @@ pub(in crate::mcp) fn run(
         placed,
     } = prepared;
     let (rows, mut layers) = select(&args.selection, report)?;
-    let mut context = json!({"source": "none", "occurrences": []});
-    let mut views = Vec::new();
-    let mut artifacts = Vec::new();
-    let mut without_detail = Vec::new();
     let targets: Vec<&str> = layers
         .iter()
         .flat_map(|layer| &layer.shown)
         .map(|shown| shown.occurrence.as_str())
         .collect();
     let automatic = args.context.is_empty();
-    let references = if automatic {
+    let mut backdrop: Vec<String> = if automatic {
         largest_part(placed).into_iter().collect()
     } else {
         for path in &args.context {
@@ -576,130 +620,58 @@ pub(in crate::mcp) fn run(
         args.context
     };
     // 目标自身就是最大的零件时没有可衬托它的参照。
-    let backdrop: &[String] = if references
+    if backdrop
         .iter()
         .any(|path| targets.iter().any(|target| within(path, target)))
     {
-        &[]
-    } else {
-        &references
+        backdrop.clear();
+    }
+    let request = MarkRequest {
+        rows: layers
+            .iter()
+            .map(|layer| MarkedRow {
+                number: layer.row.bom_row,
+                occurrences: layer
+                    .shown
+                    .iter()
+                    .map(|shown| shown.occurrence.clone())
+                    .collect(),
+            })
+            .collect(),
+        backdrop,
+        max_details: MAX_DETAILS,
     };
+    let Marked { location, details } = renderer.mark_rows(&request)?;
+    let backdrop = request.backdrop;
+    for part in &location.parts {
+        layers[part.row].shown[part.index].visible = part.visible;
+    }
+    let mut without_detail: Vec<u32> = layers
+        .iter()
+        .enumerate()
+        .filter(|(row, layer)| {
+            !layer.shown.is_empty() && !details.iter().any(|(detailed, _)| detailed == row)
+        })
+        .map(|(_, layer)| layer.row.bom_row)
+        .collect();
+    without_detail.dedup();
+    let mut views = Vec::new();
+    let mut artifacts = Vec::new();
+    for (role, figure) in std::iter::once((Role::Location, location)).chain(
+        details
+            .into_iter()
+            .map(|(_, figure)| (Role::Detail, figure)),
+    ) {
+        let (meta, artifact, png) = publish(role, figure, &layers, &backdrop, source)?;
+        views.push(meta);
+        artifacts.push((artifact, png));
+    }
+    let mut out = summary(&rows, &layers, report);
     if !backdrop.is_empty() {
-        context = json!({
+        out["context"] = json!({
             "source": if automatic { "auto" } else { "given" }, "occurrences": backdrop,
         });
     }
-    let bounds_of = |path: &str| {
-        placed
-            .iter()
-            .filter(|(body, _)| within(body, path))
-            .map(|(_, bounds)| *bounds)
-            .reduce(union)
-            .ok_or_else(|| RenderError::Protocol(format!("实例 {path} 没有实体包围盒")))
-    };
-    let frame = targets
-        .iter()
-        .copied()
-        .chain(backdrop.iter().map(String::as_str))
-        .map(bounds_of)
-        .reduce(|a, b| Ok(union(a?, b?)))
-        .transpose()?
-        .map_or(0.0, |all| diagonal(&all));
-
-    let drawn = || layers.iter().filter(|layer| !layer.shown.is_empty());
-    let mut location = subjects(json!({"views": [{
-        "subject": if backdrop.is_empty() && targets.len() == 1 { "assembly" } else { "assemblyPart" },
-        "intent": legend(drawn()),
-        "focus": focus_json(drawn().flat_map(|layer| layer.shown.iter().map(move |s| (layer, s)))),
-        "context": backdrop,
-        "size": {"width": LOCATION_SIZE[0], "height": LOCATION_SIZE[1]},
-    }]}))?
-    .remove(0);
-    location.role = Some(Role::Location);
-    let indexes = checked_indexes(&layers);
-    let checked: Vec<String> = indexes
-        .iter()
-        .map(|&index| targets[index].to_owned())
-        .collect();
-    let view = renderer.render_sampled(&location.request, &indexes)?;
-    let (meta, mut artifact, png) = location.artifact(renderer, pid, sha, view)?;
-    warn(&mut artifact, layers.iter());
-    artifacts.push((artifact, png));
-    let hits: Vec<String> = meta["anchors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|anchor| anchor["occurrence"].as_str().map(str::to_owned))
-        .collect();
-    for shown in layers.iter_mut().flat_map(|layer| &mut layer.shown) {
-        shown.visible = checked
-            .contains(&shown.occurrence)
-            .then(|| hits.iter().any(|hit| within(hit, &shown.occurrence)));
-    }
-
-    let mut detailed = HashSet::new();
-    for layer in layers.iter().filter(|layer| !layer.shown.is_empty()) {
-        if detailed.contains(layer.color) {
-            continue;
-        }
-        let seen = layer
-            .shown
-            .iter()
-            .find(|shown| shown.visible == Some(true))
-            .map(|shown| Ok::<_, RenderError>((shown, bounds_of(&shown.occurrence)?)))
-            .transpose()?;
-        let Some((seen, center)) = seen
-            .filter(|(_, b)| views.len() < MAX_DETAILS && DETAIL_SPAN * diagonal(b) < 0.5 * frame)
-        else {
-            without_detail.push(layer.row.bom_row);
-            continue;
-        };
-        let point = [0, 1, 2].map(|i| (center.min[i] + center.max[i]) / 2.0);
-        let span = DETAIL_SPAN * diagonal(&center);
-        let mut near = Vec::new();
-        let mut centered = 0;
-        for layer in &layers {
-            for shown in &layer.shown {
-                if farthest_corner(&bounds_of(&shown.occurrence)?, point) <= span / 2.0 {
-                    if std::ptr::eq(shown, seen) {
-                        centered = near.len();
-                    }
-                    near.push((layer, shown));
-                }
-            }
-        }
-        let around: Vec<&String> = references
-            .iter()
-            .filter(|path| {
-                !near
-                    .iter()
-                    .any(|(_, shown)| within(path, &shown.occurrence))
-            })
-            .collect();
-        let covered: HashSet<&str> = near.iter().map(|(layer, _)| layer.color).collect();
-        let included = || layers.iter().filter(|layer| covered.contains(layer.color));
-        let mut detail = subjects(json!({"views": [{
-            "subject": "detail",
-            "intent": legend(included()),
-            "focus": focus_json(near.iter().copied()),
-            "context": around,
-            "viewDirection": meta["reuse"]["viewDirection"],
-            "framing": {"target": point, "distance": span / 0.8},
-        }]}))?
-        .remove(0);
-        detail.role = Some(Role::Detail);
-        // 机位和参照同定位图，遮挡情况不变，只核对放大的这一件。
-        let view = renderer.render_sampled(&detail.request, &[centered])?;
-        let (meta, mut artifact, png) = detail.artifact(renderer, pid, sha, view)?;
-        warn(&mut artifact, included());
-        views.push(brief(meta));
-        artifacts.push((artifact, png));
-        detailed.extend(covered);
-    }
-    views.insert(0, brief(meta));
-    without_detail.dedup();
-    let mut out = summary(&rows, &layers, report);
-    out["context"] = context;
     out["views"] = json!(views);
     out["detailOmittedRows"] = json!(without_detail);
     Ok((out, artifacts))

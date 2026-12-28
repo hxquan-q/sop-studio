@@ -13,7 +13,7 @@
 
 ## 按 BOM 行看零件在哪
 
-工程师问某几行 BOM 对应哪些零件、装在哪时用 `cad_bom_views({bomRows})`，一次 1 到 8 行，每行一种颜色，返回整机定位图和最多两张局部放大。只有 `matched` 和 `confirmed` 的行出图；`needsReview` 的行照 `differences` 告诉工程师并等他确认，不换行、不换工具绕过。工程师要求看候选时才传 `candidateRow`，图名以「候选，待复核」开头。`drawn.instances[].visible` 为空表示没有抽查这一件；`omitted` 是没画的件数。返回 `status:"preparing"` 时等通知再用相同参数调用。这些图是独立预览，不挂工序。
+工程师问某几行 BOM 对应哪些零件、装在哪时用 `cad_bom_views({bomRows})`，一次 1 到 8 行，每行一种颜色，返回整机定位图和每行一张局部放大（最多四张，其余行在 `detailOmittedRows`）。圈旁的数字是 BOM 行号：一行不超过 8 件时逐件圈出，更多时只圈一处代表件；双圈是局部放大的那一件。半透明的是被挡住的部分。只有 `matched` 和 `confirmed` 的行出图；`needsReview` 的行照 `differences` 告诉工程师并等他确认，不换行、不换工具绕过。工程师要求看候选时才传 `candidateRow`，图名以「候选，待复核」开头。`drawn.instances[].visible` 为 `false` 表示这一件在定位图里完全被挡住；`omitted` 是没画的件数。返回 `status:"preparing"` 时等通知再用相同参数调用。这些图是独立预览，不挂工序。
 
 ## 独立展示与复合结构隔离渲染
 
