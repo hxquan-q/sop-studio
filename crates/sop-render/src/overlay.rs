@@ -8,6 +8,8 @@ use crate::sheet::{DIGITS, Image, draw_glyph, encode};
 const SAME_COLOR: u8 = 4;
 /// 成片的可见像素少于它的件算看不见。
 const MIN_SEEN: usize = 4;
+/// 露出来的不到这个比例，也算看不见：从螺钉孔里透出一点，认不出是哪件。
+const MIN_SHARE: f64 = 0.1;
 /// 被挡住的目标透出来的不透明度。
 const GHOST: f32 = 0.55;
 /// 白模提亮：先按灰度的幂次抬高暗部，再把离白的距离按幂次压缩。面接近白，轮廓线仍明显更深。
@@ -65,6 +67,8 @@ pub(crate) struct Stamp {
     pub area: Area,
     pub solo: usize,
     pub color: [u8; 3],
+    /// 投影伸到画面外。
+    pub cut: bool,
 }
 
 /// 同一相机的一组截图。
@@ -87,16 +91,18 @@ pub(crate) struct Coverage {
     pub solid: usize,
     /// 实际像素的范围；没有像素时是投影范围。
     pub area: Area,
+    /// 被画面裁掉了一部分，画外的那部分看不看得见不知道。
+    pub cut: bool,
 }
 
 impl Coverage {
     pub fn visible(&self) -> bool {
-        self.solid >= MIN_SEEN
+        self.solid >= MIN_SEEN && self.share() >= MIN_SHARE
     }
 
-    /// 图里真有这一件：看得见，或确实被挡住，而不是在画面边上只露出一线。
+    /// 图里真有这一件：看得见，或确实被挡住，而不是被画面裁掉、只在边上露出一线。
     pub fn counts(&self) -> bool {
-        self.visible() || (self.full >= 4 * MIN_SEEN && self.seen * 2 < self.full)
+        self.visible() || (!self.cut && self.full >= 4 * MIN_SEEN && self.seen * 2 < self.full)
     }
 
     pub fn share(&self) -> f64 {
@@ -139,6 +145,7 @@ pub(crate) fn survey(shots: &Shots, empty: &Image, stamps: &[Stamp]) -> Survey {
             seen: 0,
             solid: 0,
             area: stamp.area,
+            cut: stamp.cut,
         };
         let mut bounds: Option<Area> = None;
         for y in stamp.area.top..stamp.area.bottom {
@@ -191,6 +198,13 @@ pub(crate) fn survey(shots: &Shots, empty: &Image, stamps: &[Stamp]) -> Survey {
         }
     }
     Survey { owner, seen, parts }
+}
+
+/// 和空背景不同的像素有多少。
+pub(crate) fn drawn_pixels(image: &Image, empty: &Image) -> usize {
+    (0..image.pixels.len() / 4)
+        .filter(|&at| difference(rgb(image, at), rgb(empty, at)) > SAME_COLOR)
+        .count()
 }
 
 /// 画面里的轮廓线多少。敞开的一侧看得见内腔，线比封闭的一侧多得多。
@@ -627,6 +641,7 @@ mod tests {
             area: area(1, 1, 11, 11),
             solo: 0,
             color: RED,
+            cut: false,
         }];
         let survey = survey(&shots, &empty, &stamps);
         assert_eq!((survey.parts[0].full, survey.parts[0].seen), (64, 32));
@@ -660,6 +675,7 @@ mod tests {
             area,
             solo,
             color: RED,
+            cut: false,
         };
         let hidden = survey(&shots, &empty, &[stamp(back, 0)]);
         assert_eq!(hidden.parts[0].seen, 10);
@@ -695,6 +711,7 @@ mod tests {
                 area,
                 solo: 0,
                 color,
+                cut: false,
             })
             .collect();
         let shots = Shots {
@@ -745,6 +762,7 @@ mod tests {
             area,
             solo,
             color,
+            cut: false,
         });
         let survey = survey(&shots, &empty, &stamps);
         let mut image = compose(&shots, &empty, &stamps, &survey);
@@ -763,13 +781,40 @@ mod tests {
     }
 
     #[test]
+    fn a_part_seen_only_through_a_hole_is_covered() {
+        let part = area(0, 0, 40, 40);
+        let hole = area(18, 18, 23, 23);
+        let shots = Shots {
+            scene: canvas(40, 40, &[(part, HOST), (hole, PART)]),
+            targets: canvas(40, 40, &[(part, PART)]),
+            solos: Vec::new(),
+        };
+        let stamps = [Stamp {
+            area: part,
+            solo: 0,
+            color: RED,
+            cut: false,
+        }];
+        let found = survey(&shots, &canvas(40, 40, &[]), &stamps).parts[0];
+        assert_eq!((found.seen, found.solid), (25, 16));
+        assert!(!found.visible() && found.counts());
+    }
+
+    #[test]
     fn a_sliver_at_the_edge_is_neither_visible_nor_covered() {
         let part = |full, seen, solid| Coverage {
             full,
             seen,
             solid,
             area: area(0, 0, 1, 1),
+            cut: false,
         };
+        let cut = |part| Coverage { cut: true, ..part };
+        assert!(
+            !cut(part(100, 0, 0)).counts(),
+            "看得见的一头在画外，不能说被挡住"
+        );
+        assert!(cut(part(100, 100, 80)).counts());
         assert!(!part(0, 0, 0).counts());
         assert!(!part(100, 100, 0).counts());
         assert!(part(100, 0, 0).counts());

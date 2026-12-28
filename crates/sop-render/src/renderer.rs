@@ -4600,7 +4600,7 @@ mod tests {
                 backdrop: vec!["3".to_owned()],
                 max_details: 1,
             },
-            &mut |_, _, _| Ok(Vec::new()),
+            &|_, _| Ok(crate::Surroundings::default()),
         );
         assert!(marked.is_err());
         assert!(!renderer.is_broken());
