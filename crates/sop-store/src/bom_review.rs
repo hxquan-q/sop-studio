@@ -15,6 +15,10 @@ use crate::material_proposal::{bom_evidence, check_claims, paths_overlap};
 use crate::store::{now, to_json};
 use crate::{IngestRecord, Result, Store, StoreError};
 
+/// 没有候选的行，资料页上没有可确认的实例，要先由 Agent 提给它。
+pub const NO_CANDIDATES: &str =
+    "没有候选实例，先用 propose_material 把实例提给这一行，再请工程师在「项目设置 → 资料」复核";
+
 impl Store {
     /// 导入记录加上工程师的裁定：确认的实例成为该行依据，否认的不再是候选。归档文件不变。
     pub fn reviewed_ingest(&self, id: &str) -> Result<IngestRecord> {

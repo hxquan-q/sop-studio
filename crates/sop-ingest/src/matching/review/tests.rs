@@ -440,3 +440,80 @@ fn a_partial_confirmation_keeps_the_count_difference_and_frees_the_rest() {
     );
     assert_eq!(unassigned_components(&report, &[])[0].count, 1);
 }
+
+fn reviewed(bom: &[BomLine], report: &MatchReport) -> Vec<BomLineReview> {
+    judge_bom(bom, report, &[], &[])
+        .into_iter()
+        .zip(bom)
+        .map(|(judged, line)| BomLineReview {
+            bom_row: line.row,
+            part_no: line.part_no.clone(),
+            name: line.name.clone(),
+            drawing_no: line.drawing_no.clone(),
+            specification: line.specification.clone(),
+            qty_product: line.qty_product.clone(),
+            bom_evidence_sha256: String::new(),
+            state: judged.state,
+            candidates: judged.candidates,
+            count: judged.count,
+            differences: judged.differences,
+            decisions: Vec::new(),
+            expired: false,
+        })
+        .collect()
+}
+
+/// 藏掉零件后按还看得见的实体判断，焦点或整机里只剩没对上的候选就停下。
+#[test]
+fn hiding_the_rest_leaves_only_the_unsettled_candidate() {
+    let bom = [
+        drawn(2, "ABC1200", "支架", 3),
+        drawn(3, "ABC5000", "支架组件", 1),
+        drawn(4, "ABC7000", "压板", 1),
+    ];
+    let node = |id: &str, name: &str, bodies: usize| Occurrence {
+        bodies: vec!["体".into(); bodies],
+        subtree_body_count: bodies.max(1),
+        ..occurrence(id, name, name)
+    };
+    let parts = [
+        node("1", "机芯", 0),
+        node("1/2", "ABC5000", 0),
+        node("1/2/6", "ABC1200", 1),
+        node("1/2/7", "销组", 0),
+        node("1/2/7/1", "销", 1),
+        node("4", "ABC7000", 1),
+        node("5", "外壳", 1),
+    ];
+    let (report, _) = match_bom(&bom, &parts, &[]);
+    let rows = reviewed(&bom, &report);
+    use BomMatchState::{Matched, NeedsReview};
+    let states: Vec<_> = rows.iter().map(|row| row.state).collect();
+    assert_eq!(states, [NeedsReview, Matched, Matched]);
+
+    let owned = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    let focus = |path: &str, hidden: &[&str]| {
+        unsettled_claim(&rows, &report, path, &owned(hidden)).map(|row| row.bom_row)
+    };
+    assert_eq!(focus("1/2", &[]), None, "整个对上的组件");
+    assert_eq!(focus("1/2", &["1/2/7"]), Some(2), "藏掉兄弟件");
+    assert_eq!(focus("1/2", &["1/2/7/1"]), Some(2), "藏掉兄弟件的下级");
+    assert_eq!(focus("1/2", &["1/2/6"]), None, "剩下的不是候选");
+    assert_eq!(focus("1/2", &["5"]), None, "藏的不在焦点里");
+    assert_eq!(focus("1", &["1/2/7"]), Some(2), "再上一级也一样");
+
+    let view = |shown: Option<&[&str]>, hidden: &[&str]| {
+        only_unsettled_shown(&rows, &report, shown, &owned(hidden)).map(|row| row.bom_row)
+    };
+    assert_eq!(view(None, &["1/2/7", "4", "5"]), Some(2));
+    assert_eq!(view(None, &["5"]), None, "只藏外壳");
+    assert_eq!(view(None, &["1/2/7", "5"]), None, "还有对上的压板");
+    assert_eq!(view(None, &["1/2/7", "4"]), None, "还有没人认领的外壳");
+    assert_eq!(view(None, &["4", "5"]), None, "只剩整个对上的组件");
+    assert_eq!(
+        view(Some(&["4", "1/2/6"]), &["4"]),
+        Some(2),
+        "焦点藏掉，只剩参照件"
+    );
+    assert_eq!(view(Some(&["4", "1/2/6"]), &["5"]), None);
+}

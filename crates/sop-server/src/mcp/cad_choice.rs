@@ -1,16 +1,17 @@
 use std::collections::HashSet;
 
 use serde::Serialize;
-use sop_ingest::{BomLine, unsettled_claim};
+use sop_ingest::{BomLine, only_unsettled_shown, unsettled_claim};
 
 use super::assembly_materials::registered_paths;
 use super::cad_preview::bom_views::difference_text;
 use super::{bom_rows, ingest};
 use sop_model::{
-    Actor, AnswerChoice, AskOption, BomLineReview, CadRenderQuestion, CadSelectionQuestion,
-    ChatEvent, EventBody, MaterialLine, Page, Quantity, TurnOutcome,
+    Actor, AnswerChoice, AskOption, BomLineReview, BomMatchState, CadRenderQuestion,
+    CadSelectionQuestion, ChatEvent, EventBody, MaterialLine, Page, Quantity, TurnOutcome,
+    ViewPurpose,
 };
-use sop_store::{IngestRecord, Result, Store, StoreError};
+use sop_store::{IngestRecord, NO_CANDIDATES, Result, Store, StoreError};
 
 pub(super) fn scope(
     store: &Store,
@@ -80,10 +81,13 @@ pub(super) fn registered(
 }
 
 pub(super) fn unsettled(row: &BomLineReview, action: &str) -> StoreError {
-    let detail = if row.differences.is_empty() {
-        "没有候选实例".to_owned()
+    let detail = if row.state == BomMatchState::NotFound {
+        NO_CANDIDATES.to_owned()
     } else {
-        difference_text(row)
+        format!(
+            "{}。请工程师在「项目设置 → 资料」复核",
+            difference_text(row)
+        )
     };
     let expired = if row.expired {
         "原裁定因 STEP 原件或 BOM 行有变已失效；"
@@ -91,8 +95,19 @@ pub(super) fn unsettled(row: &BomLineReview, action: &str) -> StoreError {
         ""
     };
     StoreError::Invalid(format!(
-        "BOM 第 {} 行和 STEP 还没对上：{expired}{detail}。请工程师在「项目设置 → 资料」复核后再{action}",
+        "BOM 第 {} 行和 STEP 还没对上：{expired}{detail}后再{action}",
         row.bom_row
+    ))
+}
+
+fn not_settled_for(target: &str, bom_row: u32, settled: &[String]) -> StoreError {
+    const LISTED: usize = 8;
+    let mut list = settled[..settled.len().min(LISTED)].join("、");
+    if settled.len() > LISTED {
+        list.push_str(&format!(" 等 {} 件", settled.len()));
+    }
+    StoreError::Invalid(format!(
+        "{target} 不是 BOM 第 {bom_row} 行认定的实例，该行认定的是 {list}。要画其他实例，由工程师在工序页手动出图"
     ))
 }
 
@@ -374,21 +389,34 @@ pub(crate) enum RenderCheck {
     NeedsConfirmation(CadSelectionQuestion),
 }
 
+/// 决定图里看得见哪些实例的部分。
+pub(crate) struct Scene<'a> {
+    pub(crate) purpose: ViewPurpose,
+    pub(crate) focus: &'a [sop_render::FocusTarget],
+    pub(crate) context: &'a [String],
+    pub(crate) hidden: &'a [String],
+}
+
 pub(crate) fn check_render(
     store: &Store,
     cid: &str,
     project_id: &str,
     page: &Page,
     step_sha256: &str,
-    focus: &[sop_render::FocusTarget],
-    hidden: &[String],
+    scene: Scene<'_>,
 ) -> Result<RenderCheck> {
+    let Scene {
+        purpose,
+        focus,
+        context,
+        hidden,
+    } = scene;
     if store.conversation(cid)?.project_id.as_deref() != Some(project_id) {
         return Err(StoreError::Conflict(
             "对话已不在这个项目，请重新核对工序".into(),
         ));
     }
-    if focus.is_empty() {
+    if focus.is_empty() && hidden.is_empty() {
         return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     }
     let Some(record) = ingest(store, project_id)? else {
@@ -396,6 +424,21 @@ pub(crate) fn check_render(
     };
     let targets: HashSet<_> = focus.iter().map(|part| part.occurrence.as_str()).collect();
     let rows = bom_rows(store, project_id)?;
+    // 整机图显示没藏的全部零件，其他图只显示焦点和参照件。
+    let shown: Vec<&str> = targets
+        .iter()
+        .copied()
+        .chain(context.iter().map(String::as_str))
+        .collect();
+    let shown = (purpose != ViewPurpose::Overview).then_some(&shown[..]);
+    if !hidden.is_empty()
+        && let Some(row) = only_unsettled_shown(&rows, &record.matches, shown, hidden)
+    {
+        return Err(unsettled(row, "出图"));
+    }
+    if focus.is_empty() {
+        return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
+    }
     let mut allowed = HashSet::new();
     let mut ambiguous = Vec::new();
     for material in &page.materials {
@@ -443,6 +486,16 @@ pub(crate) fn check_render(
         });
         if let Some(row) = waiting {
             return Err(unsettled(row, "出图"));
+        }
+        let misplaced = page.materials.iter().find_map(|material| {
+            let line = record.material_line(material)?;
+            registered_paths(material)
+                .iter()
+                .any(|path| path == target)
+                .then_some(line.row)
+        });
+        if let Some(row) = misplaced {
+            return Err(not_settled_for(target, row, &settled(&rows, row)));
         }
         return Err(StoreError::Invalid(
             "焦点不在本工序已登记或归档 BOM 的可靠 STEP 实例中；参照件用 context，其他焦点请工程师在工序页指认".into(),
@@ -617,6 +670,16 @@ mod tests {
         assert_eq!(claim("2/1"), Some(4), "上级对上了，下级仍按自己那一行");
         assert_eq!(claim("3"), None, "另一行已经认定");
         assert_eq!(claim("9"), None, "没有行提到它");
+    }
+
+    #[test]
+    fn a_long_list_of_settled_instances_is_cut() {
+        let paths: Vec<_> = (1..=10).map(|n| format!("2/{n}")).collect();
+        let short = not_settled_for("4", 2, &paths[..2]).to_string();
+        assert!(short.contains("认定的是 2/1、2/2。"), "{short}");
+        let long = not_settled_for("4", 2, &paths).to_string();
+        assert!(long.contains("2/8 等 10 件"), "{long}");
+        assert!(!long.contains("2/9"), "{long}");
     }
 
     #[test]

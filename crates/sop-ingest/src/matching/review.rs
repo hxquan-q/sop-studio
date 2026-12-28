@@ -683,67 +683,78 @@ pub fn judge_bom(
     bom.iter().map(|line| judge.judge(line, reviews)).collect()
 }
 
-/// 实例是没对上的行的候选时返回其中一行，有对上的行认定它时为空。没有行提到它时看里面：实体全是
-/// 没对上的候选，画它就等于画候选；再往上找最近一级有行提到的节点。`hidden` 是出图时藏起来的实例。
+/// 每个实例由谁认领：有对上的行认定它时为空，否则是把它当候选的其中一行。
+fn claims(rows: &[BomLineReview]) -> HashMap<&str, Option<&BomLineReview>> {
+    let mut claims = HashMap::new();
+    for row in rows {
+        let waiting = (!row.state.is_settled()).then_some(row);
+        for id in row.occurrences() {
+            let kept = claims.entry(id).or_insert(waiting);
+            *kept = kept.filter(|_| waiting.is_some());
+        }
+    }
+    claims
+}
+
+/// 按最近一级有行提到的节点算，那里没对上时返回那一行。
+fn waiting_at<'a>(
+    claims: &HashMap<&str, Option<&'a BomLineReview>>,
+    path: &str,
+) -> Option<&'a BomLineReview> {
+    std::iter::successors(Some(path), |at| at.rsplit_once('/').map(|(up, _)| up))
+        .find_map(|at| claims.get(at).copied())
+        .flatten()
+}
+
+/// 实例是没对上的行的候选时返回其中一行，有对上的行认定它时为空；没有行提到它时按最近一级上级算。
+/// 里面露出来的全是没对上的候选时，画它就等于画候选。`hidden` 是出图时藏起来的实例。
 pub fn unsettled_claim<'a>(
     rows: &'a [BomLineReview],
     report: &MatchReport,
     path: &str,
     hidden: &[String],
 ) -> Option<&'a BomLineReview> {
-    let claims = |at: &str| -> Vec<&BomLineReview> {
-        rows.iter()
-            .filter(|row| row.occurrences().any(|own| own == at))
-            .collect()
-    };
-    let mut nearest = claims(path);
-    if nearest.is_empty() {
-        if let Some(row) = only_unsettled_inside(rows, report, path, hidden) {
-            return Some(row);
-        }
-        nearest = std::iter::successors(path.rsplit_once('/'), |(up, _)| up.rsplit_once('/'))
-            .map(|(up, _)| claims(up))
-            .find(|claims| !claims.is_empty())?;
-    }
-    nearest
-        .iter()
-        .all(|row| !row.state.is_settled())
-        .then(|| nearest.first().copied())
-        .flatten()
+    waiting_at(&claims(rows), path)
+        .or_else(|| only_unsettled_shown(rows, report, Some(&[path]), hidden))
 }
 
-fn only_unsettled_inside<'a>(
+/// 图里看得见的实体全是没对上行的候选时返回其中一行。`shown` 是显示的节点，为空即整机。
+pub fn only_unsettled_shown<'a>(
     rows: &'a [BomLineReview],
     report: &MatchReport,
-    path: &str,
+    shown: Option<&[&str]>,
     hidden: &[String],
 ) -> Option<&'a BomLineReview> {
+    let claims = claims(rows);
+    let shown: Option<HashSet<&str>> = shown.map(|roots| roots.iter().copied().collect());
     let hidden: HashSet<&str> = hidden.iter().map(String::as_str).collect();
-    let shown = |id: &str| ancestors(id).any(|up| up == path) && !covered(&hidden, id);
-    let mut waiting = None;
-    let mut claimed = HashSet::new();
-    for row in rows {
-        for id in row.occurrences().filter(|id| shown(id)) {
-            if row.state.is_settled() {
-                return None;
-            }
-            waiting.get_or_insert(row);
-            claimed.insert(id);
-        }
+    let visible =
+        |id: &str| shown.as_ref().is_none_or(|roots| covered(roots, id)) && !covered(&hidden, id);
+    // 对上的节点没藏掉里面任何东西时按它自己算；藏过就要看里面还剩什么。
+    let opened: HashSet<&str> = hidden.iter().flat_map(|id| ancestors(id)).collect();
+    if claims
+        .iter()
+        .any(|(id, waiting)| waiting.is_none() && visible(id) && !opened.contains(id))
+    {
+        return None;
     }
     let candidates = report
         .lines
         .iter()
         .flat_map(|line| &line.candidates)
-        .map(|c| (c.occurrence_id.as_str(), c.body_count));
+        .filter(|c| c.body_count > 0)
+        .map(|c| c.occurrence_id.as_str());
     let unmatched = report
         .unmatched_occurrences
         .iter()
-        .map(|o| (o.occurrence_id.as_str(), o.bodies.len()));
-    let others = candidates
-        .chain(unmatched)
-        .any(|(id, bodies)| bodies > 0 && (id == path || shown(id)) && !covered(&claimed, id));
-    waiting.filter(|_| !others)
+        .filter(|o| !o.bodies.is_empty())
+        .map(|o| o.occurrence_id.as_str());
+    let mut first = None;
+    for id in candidates.chain(unmatched).filter(|id| visible(id)) {
+        let row = waiting_at(&claims, id)?;
+        first.get_or_insert(row);
+    }
+    first
 }
 
 /// 别的行确认过这个实例，或确认过它的上级、下级而那一件也是本行的候选：两行说的是同一处零件。

@@ -17,8 +17,8 @@ mod similar;
 mod tests;
 
 pub use review::{
-    Judgement, apply_reviews, confirmed_elsewhere, judge_bom, refresh_matches, same_part,
-    unassigned_components, unsettled_claim,
+    Judgement, apply_reviews, confirmed_elsewhere, judge_bom, only_unsettled_shown,
+    refresh_matches, same_part, unassigned_components, unsettled_claim,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -151,6 +151,11 @@ fn key(raw: &str) -> String {
         .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '.' | '_'))
         .flat_map(char::to_uppercase)
         .collect()
+}
+
+/// 只差大小写、空白或分隔符的料号是同一个。
+pub fn same_part_no(a: &str, b: &str) -> bool {
+    key(a) == key(b)
 }
 
 fn narrow(c: char) -> char {

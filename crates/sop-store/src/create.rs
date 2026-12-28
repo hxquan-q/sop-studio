@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sop_ingest::{BomField, BomLine, BomSheet, MatchReport, OperationAllocation, ProductDraft};
+use sop_ingest::{
+    BomField, BomLine, BomSheet, MatchReport, OperationAllocation, ProductDraft, same_part_no,
+};
 use sop_model::{
     BookSheet, DocumentInfo, Finding, ImportWorkbookEvidence, Layout, MaterialLine, MaterialRole,
     Operation, Page, PageHeader, Project, ReferenceAssessment, ReferenceImportDecision, SheetKind,
@@ -77,6 +79,27 @@ impl IngestRecord {
             Some(name) => &self.bom_sheets.iter().find(|s| s.name == name)?.lines,
         };
         lines.iter().find(|line| line.row == row)
+    }
+
+    /// 料号属于别的 BOM 行、而不是物料来的那一行时，返回那一行。附表的行也算。
+    pub(crate) fn foreign_part_no(
+        &self,
+        material: &MaterialLine,
+        part_no: &str,
+    ) -> Option<&BomLine> {
+        let lines = || {
+            self.bom
+                .iter()
+                .chain(self.bom_sheets.iter().flat_map(|sheet| &sheet.lines))
+        };
+        let own = material
+            .sources
+            .first()
+            .and_then(|source| lines().find(|line| line.source == *source));
+        if own.is_some_and(|line| same_part_no(&line.part_no, part_no)) {
+            return None;
+        }
+        lines().find(|line| same_part_no(&line.part_no, part_no))
     }
 
     /// 直接用料来自哪一行生产物料清单。只认分料时写在首项的 BOM 来源：料号和名称可以改，

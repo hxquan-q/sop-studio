@@ -14,6 +14,7 @@ use sop_model::{
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
 
+use crate::bom_review::NO_CANDIDATES;
 use crate::chat::{draft_findings, project_drafts, unnamed_materials};
 use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
@@ -1054,6 +1055,7 @@ impl Store {
             }
             let mut sure = None;
             let mut waiting = BTreeSet::new();
+            let mut missing = BTreeSet::new();
             for m in &page.materials {
                 let line = ingest.material_line(m);
                 let review = match line {
@@ -1066,6 +1068,11 @@ impl Store {
                 match review {
                     Some(row) if row.state == BomMatchState::NeedsReview => {
                         waiting.insert(row.bom_row);
+                    }
+                    Some(row)
+                        if row.state == BomMatchState::NotFound && !m.occurrences.is_empty() =>
+                    {
+                        missing.insert(row.bom_row);
                     }
                     Some(row) if row.state.is_settled() => {
                         sure.get_or_insert(m);
@@ -1091,6 +1098,12 @@ impl Store {
                     "工序页 {} 的图位都空着，BOM 第 {} 行和 STEP 还没对上：请工程师在「项目设置 → 资料」复核，对上后再出图",
                     page.id,
                     waiting.join("、")
+                ));
+            }
+            for row in missing {
+                out.push(format!(
+                    "工序页 {} 的图位都空着，BOM 第 {row} 行和 STEP 还没对上：{NO_CANDIDATES}后再出图",
+                    page.id
                 ));
             }
         }

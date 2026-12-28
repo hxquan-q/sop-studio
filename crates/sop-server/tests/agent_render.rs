@@ -1683,6 +1683,19 @@ impl Studio {
         Ok(())
     }
 
+    /// 按 BOM 行给 A02 分料，每行 1 件。
+    async fn allocate(&self, rows: &[u32]) -> Result {
+        let materials: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                json!({"kind":"bom","bomRow":row,"quantity":{"kind":"count","value":1},
+                    "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}})
+            })
+            .collect();
+        self.draft_operation(TARGET, json!({"materials":materials}))
+            .await
+    }
+
     async fn material(&self) -> Result<Value> {
         let page = self
             .tool("assembly_materials", json!({"pageId":TARGET}), true)
@@ -2123,6 +2136,209 @@ async fn a_restated_prefab_cannot_use_candidates_of_an_unsettled_row() -> Result
     assert_eq!(material["status"], "registered", "{material}");
     assert_eq!(material["pending"], false);
     Ok(())
+}
+
+/// 第 2 行没对上，候选 2/6、3/6；第 3 行组件认定 2（里面还有 2/7）；第 4 行认定 4；5 没人认领。
+/// A02 分了第 3、4 行。
+async fn with_matched_group() -> Result<Studio> {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.archive(|record| {
+        for (row, drawing, name, occurrence, bodies) in [
+            (3, "GR-500", "支架组件", "2", 0),
+            (4, "WS-40", "垫圈", "4", 1),
+        ] {
+            let mut line = record["bom"][0].clone();
+            line["row"] = json!(row);
+            line["sequence"] = json!((row - 1).to_string());
+            line["partNo"] = json!(format!("PART-{}", row - 1));
+            line["name"] = json!(name);
+            line["drawingNo"] = json!(drawing);
+            line["qtyProduct"] = json!({"kind":"count","value":1});
+            line["source"]["reference"] = json!(format!("第{row}行"));
+            let mut found = record["matches"]["lines"][0].clone();
+            found["row"] = json!(row);
+            let mut candidate = found["candidates"][0].clone();
+            candidate["occurrenceId"] = json!(occurrence);
+            candidate["component"] = json!(drawing);
+            candidate["bodyCount"] = json!(bodies);
+            candidate["subtreeBodyCount"] = json!(2);
+            candidate["basis"]["drawingNo"] = json!(drawing);
+            found["candidates"] = json!([candidate]);
+            if let Some(lines) = record["bom"].as_array_mut() {
+                lines.push(line);
+            }
+            if let Some(lines) = record["matches"]["lines"].as_array_mut() {
+                lines.push(found);
+            }
+        }
+        if let Some(parts) = record["matches"]["unmatchedOccurrences"].as_array_mut() {
+            parts.retain(|part| part["occurrenceId"] != "2");
+            for (id, name) in [("2/7", "PIN"), ("5", "COVER")] {
+                parts.push(json!({"occurrenceId":id,"path":[name],"componentName":name,
+                    "bodies":["Solid"],"subtreeBodyCount":1}));
+            }
+        }
+    })?;
+    let table = studio.api("bom-reviews", None).await?;
+    let states: Vec<_> = table["rows"]
+        .as_array()
+        .ok_or("复核表")?
+        .iter()
+        .map(|row| row["state"].clone())
+        .collect();
+    assert_eq!(states, ["needsReview", "matched", "matched"], "{table}");
+    studio.allocate(&[3, 4]).await?;
+    Ok(studio)
+}
+
+/// 对上的上级、空焦点的整机图，藏掉其他零件后只剩没对上的候选，都不能出图。
+#[tokio::test]
+async fn hiding_other_parts_cannot_single_out_an_unsettled_candidate() -> Result {
+    let studio = with_matched_group().await?;
+    let view = |purpose: &str, focus: &[&str], context: &[&str], hidden: &[&str]| {
+        let mut args = order(TARGET, focus);
+        args["order"]["purpose"] = json!(purpose);
+        args["order"]["context"] = json!(context);
+        args["order"]["hidden"] = json!(hidden);
+        args
+    };
+    let mut labelled = view("localAssembly", &["2"], &[], &["2/7"]);
+    labelled["order"]["focus"][0]["label"] = json!("支架");
+    for refused in [
+        labelled,
+        view("localAssembly", &["2", "4"], &[], &["2/7"]),
+        view("localAssembly", &["2"], &["4"], &["2/07"]),
+        view("localAssembly", &["4"], &["3/6"], &["4"]),
+        view("overview", &["2"], &[], &["2/7"]),
+        view("overview", &[], &[], &["2/7", "4", "5"]),
+        view("overview", &[], &["2/6"], &["2/7", "3", "4", "5"]),
+        view("overview", &["4"], &[], &["2/7", "4", "5"]),
+    ] {
+        assert_waits_for_review(&studio.tool("render", refused, false).await?);
+    }
+    assert!(!studio.dir.path().join("rpc.jsonl").exists());
+    for allowed in [
+        view("overview", &[], &[], &[]),
+        view("overview", &[], &[], &["5"]),
+        view("overview", &[], &[], &["3", "4", "5"]),
+        view("localAssembly", &["2"], &[], &[]),
+        view("localAssembly", &["2"], &[], &["2/6"]),
+        view("localAssembly", &["4"], &["5"], &["3"]),
+    ] {
+        let queued = studio.tool("render", allowed, true).await?;
+        studio.finish(&queued["jobId"], 60).await?;
+    }
+    Ok(())
+}
+
+/// 物料不能改成另一行的料号，拿本行的零件冒充；其他编辑照常。
+#[tokio::test]
+async fn a_material_cannot_take_the_part_number_of_another_bom_row() -> Result {
+    let studio = with_matched_group().await?;
+    studio.allocate(&[4]).await?;
+    for part_no in ["PART-1", " part-1 "] {
+        let refused = studio
+            .write_materials(
+                &[
+                    ("PART-3", "name", "支架"),
+                    ("PART-3", "partNo", part_no),
+                    (part_no.trim(), "occurrences", "4"),
+                ],
+                false,
+            )
+            .await?;
+        assert!(
+            refused
+                .as_str()
+                .is_some_and(|reason| reason.contains("BOM 第2行的料号")
+                    && reason.contains("draft_operation")),
+            "{refused}"
+        );
+    }
+    studio
+        .write_materials(
+            &[
+                ("PART-3", "name", "平垫圈"),
+                ("PART-3", "partNo", "SPARE-3"),
+                ("SPARE-3", "qtyPage", "1"),
+            ],
+            true,
+        )
+        .await?;
+    assert_eq!(studio.material().await?["bomRow"], 4);
+    // 旧页已经改成别的行的料号：仍对回原行，也能改回来。
+    studio.edit_target(|line| line.part_no = "PART-1".into())?;
+    assert_eq!(studio.material().await?["bomRow"], 4);
+    studio
+        .write_materials(&[("PART-1", "partNo", "PART-3")], true)
+        .await?;
+    studio
+        .write_materials(&[("PART-3", "occurrences", "4")], true)
+        .await?;
+    studio.tool("render", order(TARGET, &["4"]), true).await?;
+    Ok(())
+}
+
+/// 旧页登记的不是该行认定的实例时，说明该行认定的是哪几件。
+#[tokio::test]
+async fn a_misplaced_registration_names_the_settled_instances() -> Result {
+    let studio = with_matched_group().await?;
+    studio.allocate(&[4]).await?;
+    studio.edit_target(|line| line.occurrences = vec!["5".into()])?;
+    let refused = studio.tool("render", order(TARGET, &["5"]), false).await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|reason| reason.contains("5 不是 BOM 第 4 行认定的实例")
+                && reason.contains("认定的是 4。")),
+        "{refused}"
+    );
+    Ok(())
+}
+
+/// 没有候选的行先由 Agent 提出实例，工程师才有可确认的；出图和检查说的是同一句。
+#[tokio::test]
+async fn a_row_without_candidates_asks_for_a_proposal_first() -> Result {
+    let studio = Studio::with_unsettled_row().await?;
+    studio.archive(|record| {
+        record["bom"][0]["drawingNo"] = json!("ZZ-9999-A");
+        record["bom"][0]["name"] = json!("压板");
+        let candidates = record["matches"]["lines"][0]["candidates"].take();
+        record["matches"]["lines"][0]["candidates"] = json!([]);
+        record["matches"]["unmatchedOccurrences"] = candidates
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                json!({"occurrenceId":c["occurrenceId"],"path":c["path"],"componentName":"BR-1200",
+                    "bodies":["Bracket"],"subtreeBodyCount":1})
+            })
+            .collect();
+    })?;
+    studio.edit_target(|line| line.occurrences = vec!["2/6".into(), "3/6".into()])?;
+    assert_eq!(studio.material().await?["matchState"], "notFound");
+    let refused = studio
+        .tool("render", order(TARGET, &["2/6", "3/6"]), false)
+        .await?;
+    let checked = studio
+        .tool("check", json!({"operationIds":[TARGET]}), true)
+        .await?;
+    for text in [refused.to_string(), checked.to_string()] {
+        assert!(text.contains("BOM 第 2 行和 STEP 还没对上"), "{text}");
+        assert!(text.contains(sop_store::NO_CANDIDATES), "{text}");
+    }
+
+    let step = studio.api("bom-reviews", None).await?["stepSha256"].clone();
+    studio
+        .tool(
+            "propose_material",
+            json!({"bomRow":2,"stepSha256":step,"occurrences":["2/6","3/6"],"reason":"位置与工艺路线相符"}),
+            true,
+        )
+        .await?;
+    studio.render_waits_for_review().await?;
+    studio.review_row(2, "confirmed", &["2/6", "3/6"]).await?;
+    studio.render_both().await
 }
 
 /// 工程师确认页面草稿不等于确认 BOM 行；裁定撤回、否认、改归别的行后都不能按旧指认出图。
