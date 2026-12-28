@@ -11,14 +11,17 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  NotEqualStencilFunc,
   Object3D,
   PerspectiveCamera,
   Raycaster,
+  ReplaceStencilOp,
   Scene,
   SphereGeometry,
   Vector2,
   Vector3,
   WebGLRenderer,
+  WebGLRenderTarget,
   type Material,
 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
@@ -26,25 +29,46 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { ApiError, errorText, projectFileUrl } from "../../lib/api";
 import { pickInstance } from "../../lib/viewer";
 import type { PickHit } from "../../model/PickHit";
-import { assemblyTree, glbToSolidCraft, solidCraftRay, toNdc, viewDirection, type TreeNode, type Vec3 } from "./modelFrame";
+import { assemblyTree, findByBounds, glbToSolidCraft, solidCraftRay, toNdc, viewDirection, type TreeNode, type Vec3 } from "./modelFrame";
 import { useViewerStatus } from "./useViewerStatus";
 import "./viewer.css";
 
 /** 和出图默认视角一致。 */
 const YAW = 0.6;
 const PITCH = 0.55;
+/** 定位实例时试的机位，第一个是默认；机器可能只从下方敞开，所以上下都试。 */
+const VIEWS: View[] = [
+  ...[PITCH, -PITCH].flatMap((pitch) => [0, 1, 2, 3].map((quarter): View => [YAW + quarter * Math.PI / 2, pitch])),
+  [YAW, 1.3], [YAW, -1.3],
+];
+/** 默认机位看到的不少于最佳机位的这个比例，就不换。 */
+const KEEP_DEFAULT = 0.7;
+/** 机位评估的离屏边长，像素。 */
+const PROBE = 96;
+/** 最佳机位也只看到画面的这个比例以下，算埋在里面。 */
+const BURIED = 0.005;
+/** 定位实例时，实例的对角线占画面较窄一边的比例。 */
+const TARGET_SHARE = 0.4;
 /** 按下到抬起移动不超过这么多像素算点击，否则是转动视角。 */
 const CLICK_SLOP = 4;
 const HOVER = new MeshStandardMaterial({ color: 0x4c8dff, emissive: 0x1d3f8f });
 
 type Ray = { origin: Vec3; direction: Vec3 };
 export type SceneBounds = { min: Vec3; max: Vec3 };
+type View = readonly [yaw: number, pitch: number];
+/** 正在强调的实例：换过材质的网格及其原材质，和共用几何的透出层。 */
+type Focus = { bounds: SceneBounds; view: View; swapped: { mesh: Mesh; material: Material | Material[] }[]; through: Mesh[] };
 type OnView = (read: (() => Vec3) | undefined) => void;
 type SceneOptions = {
   mode: "pick"; onPick: (ray: Ray) => void; point?: Vec3;
 } | {
   mode: "inspect"; bounds?: SceneBounds;
 };
+
+/** 从观察目标指向相机的单位向量。 */
+function toEye([yaw, pitch]: View) {
+  return new Vector3(-Math.sin(yaw) * Math.cos(pitch), -Math.cos(yaw) * Math.cos(pitch), Math.sin(pitch));
+}
 
 /** 载入 GLB；选件位置预览复用场景，但不启用任何拾取或选择处理。 */
 function useModelScene(url: string | undefined, options: SceneOptions, onView?: OnView) {
@@ -64,7 +88,7 @@ function useModelScene(url: string | undefined, options: SceneOptions, onView?: 
     if (!element || !url) return;
     let renderer: WebGLRenderer;
     try {
-      renderer = new WebGLRenderer({ antialias: true });
+      renderer = new WebGLRenderer({ antialias: true, stencil: true });
     } catch (failure) {
       setError(errorText(failure));
       return;
@@ -99,14 +123,24 @@ function useModelScene(url: string | undefined, options: SceneOptions, onView?: 
     outline.visible = false;
     world.add(outline);
 
+    // 实体最后画并在模板里记下看得见的像素，透出层只补其余像素，自己的背面不会叠到正面上。
+    const accent = { color: 0xff1f8f, emissive: 0x7a0040, stencilWrite: true, stencilRef: 1 };
+    const solid = new MeshStandardMaterial({ ...accent, stencilZPass: ReplaceStencilOp });
+    const ghost = new MeshStandardMaterial({
+      ...accent, stencilFunc: NotEqualStencilFunc, transparent: true, opacity: 0.5, depthTest: false, depthWrite: false,
+    });
+    const glass = new MeshStandardMaterial({ color: 0x8a8f99, transparent: true, opacity: 0.12, depthWrite: false });
+
     const controls = new OrbitControls(camera, renderer.domElement);
     let assembly: Box3 | undefined;
+    let focus: Focus | undefined;
     let nearest = camera.near;
-    // 近裁面贴着所看的范围：定位实例时裁掉前面的外壳，否则腔体里的件只剩一个框；看整机时避免深度精度不足。
+    // 近裁面：认出实例时只留够深度精度；没认出时贴着外框裁掉前面的外壳；看整机时贴着整机。
     const clipFront = () => {
       const box = outline.visible ? outline.box : assembly;
       if (mode !== "inspect" || !box) return;
-      const front = camera.position.distanceTo(box.getCenter(new Vector3())) - box.getSize(new Vector3()).length() * 0.55;
+      const front = focus ? camera.position.distanceTo(controls.target) * 0.02
+        : camera.position.distanceTo(box.getCenter(new Vector3())) - box.getSize(new Vector3()).length() * 0.55;
       camera.near = Math.max(nearest, front);
       camera.updateProjectionMatrix();
     };
@@ -120,27 +154,107 @@ function useModelScene(url: string | undefined, options: SceneOptions, onView?: 
       });
     };
     controls.addEventListener("change", render);
-    const frameBox = (box: Box3) => {
-      const center = box.getCenter(new Vector3());
+    /** 相机到目标的距离：整机铺满画面；认出的实例留出周围结构，但不比看整机更远。 */
+    const distanceTo = (box: Box3, close: boolean) => {
       const size = box.getSize(new Vector3()).length() || 1;
-      const vertical = Math.PI * camera.fov / 360;
-      const halfFov = Math.atan(Math.tan(vertical) * Math.min(1, camera.aspect));
+      if (mode !== "inspect") return size * 1.4;
+      const halfFov = Math.atan(Math.tan(Math.PI * camera.fov / 360) * Math.min(1, camera.aspect));
       // 框住包围盒外接球，取画面较窄轴的视角并留出边距。
-      const fit = mode === "inspect" ? 0.55 / Math.sin(halfFov) : 1.4;
-      const offset = new Vector3(
-        -Math.sin(YAW) * Math.cos(PITCH),
-        -Math.cos(YAW) * Math.cos(PITCH),
-        Math.sin(PITCH),
-      ).multiplyScalar(size * fit);
-      camera.position.copy(center).add(offset);
-      controls.target.copy(center);
-      controls.update();
+      const fit = size * 0.55 / Math.sin(halfFov);
+      if (!close || !assembly) return fit;
+      const whole = assembly.getSize(new Vector3()).length() * 0.55 / Math.sin(halfFov);
+      return Math.max(fit, Math.min(whole, size / (2 * Math.tan(halfFov) * TARGET_SHARE)));
+    };
+    /** 各机位离屏画一遍，按目标没被挡住的像素选；先全黑写深度，再只把目标画白。 */
+    const chooseView = (box: Box3, whole: Box3, meshes: Mesh[]) => {
+      const center = box.getCenter(new Vector3());
+      const radius = box.getSize(new Vector3()).length() / 2;
+      // 从整机外面看，免得相机落在外壳里面、漏算它的遮挡。
+      const distance = whole.getSize(new Vector3()).length() + radius;
+      const probe = new PerspectiveCamera(2 * Math.asin(radius / distance) * 180 / Math.PI, 1, distance * 0.02, distance + radius);
+      probe.up.copy(camera.up);
+      const target = new WebGLRenderTarget(PROBE, PROBE);
+      const black = new MeshBasicMaterial({ color: 0x000000 });
+      const white = new MeshBasicMaterial({ color: 0xffffff });
+      const pixels = new Uint8Array(PROBE * PROBE * 4);
+      const { background } = world;
+      world.background = null;
+      for (const mesh of meshes) mesh.layers.enable(1);
+      renderer.setRenderTarget(target);
+      const seen = VIEWS.map((view) => {
+        probe.position.copy(center).addScaledVector(toEye(view), distance);
+        probe.lookAt(center);
+        renderer.autoClear = true;
+        world.overrideMaterial = black;
+        probe.layers.set(0);
+        renderer.render(world, probe);
+        renderer.autoClear = false;
+        world.overrideMaterial = white;
+        probe.layers.set(1);
+        renderer.render(world, probe);
+        renderer.readRenderTargetPixels(target, 0, 0, PROBE, PROBE, pixels);
+        return pixels.reduce((count, value, index) => count + (index % 4 === 0 && value > 127 ? 1 : 0), 0);
+      });
+      renderer.setRenderTarget(null);
+      renderer.autoClear = true;
+      world.overrideMaterial = null;
+      world.background = background;
+      for (const mesh of meshes) mesh.layers.disable(1);
+      for (const item of [target, black, white]) item.dispose();
+      const most = Math.max(...seen);
+      return {
+        view: VIEWS[seen[0]! >= most * KEEP_DEFAULT ? 0 : seen.indexOf(most)]!,
+        buried: most < PROBE * PROBE * BURIED,
+      };
+    };
+    const release = () => {
+      for (const { mesh, material } of focus?.swapped ?? []) {
+        mesh.material = material;
+        mesh.renderOrder = 0;
+      }
+      for (const mesh of focus?.through ?? []) mesh.removeFromParent();
+      focus = undefined;
+    };
+    const highlight = (bounds: SceneBounds, box: Box3, whole: Box3) => {
+      const meshes: Mesh[] = [];
+      findByBounds(root, box)?.traverse((object) => { if (object instanceof Mesh) meshes.push(object); });
+      if (!meshes.length) return;
+      let { view, buried } = chooseView(box, whole, meshes);
+      const shells: Mesh[] = [];
+      if (buried) {
+        // 从哪边都看不见：把套着它的外壳变成透明罩，露出周围的件。
+        const around = new Box3();
+        root.traverse((object) => {
+          if (object instanceof Mesh && !meshes.includes(object) && around.setFromObject(object).containsBox(box)) shells.push(object);
+        });
+        for (const mesh of shells) mesh.visible = false;
+        ({ view } = chooseView(box, whole, meshes));
+        for (const mesh of shells) mesh.visible = true;
+      }
+      const swapped = [...meshes, ...shells].map((mesh) => ({ mesh, material: mesh.material }));
+      for (const mesh of shells) mesh.material = glass;
+      const through = meshes.map((mesh) => {
+        const copy = new Mesh(mesh.geometry, ghost);
+        mesh.material = solid;
+        mesh.renderOrder = copy.renderOrder = 1;
+        mesh.add(copy);
+        return copy;
+      });
+      focus = { bounds, view, swapped, through };
     };
     const locate = (next?: SceneBounds) => {
       if (!assembly) return;
-      outline.visible = Boolean(next);
       if (next) outline.box.set(new Vector3(...next.min), new Vector3(...next.max));
-      frameBox(next ? outline.box : assembly);
+      outline.visible = false;
+      if (next !== focus?.bounds) {
+        release();
+        if (next) highlight(next, outline.box, assembly);
+      }
+      outline.visible = Boolean(next) && !focus;
+      const box = next ? outline.box : assembly;
+      controls.target.copy(box.getCenter(new Vector3()));
+      camera.position.copy(controls.target).addScaledVector(toEye(focus?.view ?? VIEWS[0]!), distanceTo(box, Boolean(focus)));
+      controls.update();
       render();
     };
     scene.current = { marker: pin, locate, render };
@@ -237,6 +351,8 @@ function useModelScene(url: string | undefined, options: SceneOptions, onView?: 
       canvas.removeEventListener("pointerup", onUp);
       controls.dispose();
       if (hovered) hovered.mesh.material = hovered.material;
+      release();
+      for (const material of [solid, ghost, glass]) material.dispose();
       world.traverse((object) => {
         if (!(object instanceof Mesh)) return;
         object.geometry.dispose();
