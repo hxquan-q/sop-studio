@@ -2207,6 +2207,7 @@ async fn with_matched_group() -> Result<Studio> {
             found["row"] = json!(row);
             let mut candidate = found["candidates"][0].clone();
             candidate["occurrenceId"] = json!(occurrence);
+            candidate["path"] = json!([format!("{drawing}:1")]);
             candidate["component"] = json!(drawing);
             candidate["bodyCount"] = json!(bodies);
             candidate["subtreeBodyCount"] = json!(2);

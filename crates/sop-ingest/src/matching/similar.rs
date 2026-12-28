@@ -152,7 +152,7 @@ fn standards(text: &str) -> HashSet<String> {
     found
 }
 
-fn is_han(c: char) -> bool {
+pub(super) fn is_han(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 

@@ -214,7 +214,7 @@ struct Pick {
     occurrence: String,
     component: String,
     rank: u32,
-    sure: bool,
+    primary: bool,
     confirmed: bool,
     reason: String,
     differences: Vec<BomDifference>,
@@ -240,6 +240,89 @@ fn component_label<'a>(component: &'a str, path: &'a [String], id: &'a str) -> &
     }
 }
 
+fn candidate_labels(candidate: &MatchCandidate) -> impl Iterator<Item = &str> {
+    std::iter::once(candidate.component.as_str()).chain(candidate.path.last().map(String::as_str))
+}
+
+fn part_name_key(label: &str, part_no: &str) -> Option<String> {
+    let name = name_key(label);
+    let generic = [
+        "零件",
+        "部件",
+        "零部件",
+        "组件",
+        "装配",
+        "装配体",
+        "总成",
+        "放置",
+        "实例",
+        "实体",
+        "几何体",
+        "未命名",
+        "默认",
+        "未知",
+        "未指定",
+    ];
+    (name.chars().nth(1).is_some()
+        && name.chars().all(similar::is_han)
+        && !generic.contains(&name.as_str())
+        && name != name_key(part_no))
+    .then_some(name)
+}
+
+fn drawing_conflicts(
+    line: &BomLine,
+    number: &str,
+    candidate: &MatchCandidate,
+) -> Vec<BomDifference> {
+    let (stem, revision) = revision_of(number).unwrap_or((number, ""));
+    let name = part_name_key(&line.name, &line.part_no);
+    let mut found = Vec::new();
+    for raw in candidate_labels(candidate) {
+        let label = without_instance_number(raw);
+        // “支架 (左)”中的方向是名称，只有 “支架 (2)”末尾的数字是重复序号。
+        let label = label
+            .rsplit_once(" (")
+            .filter(|(_, suffix)| {
+                suffix
+                    .strip_suffix(')')
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .map_or(label, |(base, _)| base);
+        let label = without_export_version(label);
+        if let Some(drawing) = leading_drawing(label)
+            && !same_part_no(drawing, number)
+            && !same_part_no(drawing, &line.part_no)
+        {
+            let (model_stem, model_revision) = revision_of(drawing).unwrap_or((drawing, ""));
+            if !same_part_no(model_stem, stem) {
+                found.push(difference(
+                    BomDifferenceField::DrawingNo,
+                    Some(number),
+                    drawing.to_owned(),
+                ));
+            } else if model_revision.len() == 1 && !model_revision.eq_ignore_ascii_case(revision) {
+                found.push(difference(
+                    BomDifferenceField::Revision,
+                    (!revision.is_empty()).then_some(revision),
+                    model_revision.to_owned(),
+                ));
+            }
+        }
+        if let Some(name) = &name
+            && let Some(model) = part_name_key(label, &line.part_no)
+            && model != *name
+        {
+            found.push(difference(
+                BomDifferenceField::Name,
+                Some(&line.name),
+                label.to_owned(),
+            ));
+        }
+    }
+    found
+}
+
 /// 图号主体相同时版次差在哪。标签里找不到同主体图号的（图号写在几何体上）整串对照。
 fn drawing_differences(
     line: &BomLine,
@@ -248,10 +331,8 @@ fn drawing_differences(
     component: &str,
 ) -> Vec<BomDifference> {
     let (stem, revision) = revision_of(number).unwrap_or((number, ""));
-    let labels = std::iter::once(candidate.component.as_str())
-        .chain(candidate.path.last().map(String::as_str))
-        .map(|label| without_export_version(placement_name(label)));
-    let model = labels
+    let model = candidate_labels(candidate)
+        .map(|label| without_export_version(placement_name(label)))
         .map(|label| revision_of(label).unwrap_or((label, "")))
         .find(|(model_stem, _)| key(model_stem) == key(stem));
     let mut found = Vec::new();
@@ -300,9 +381,17 @@ fn pick(line: &BomLine, candidate: &MatchCandidate) -> Pick {
     let (reason, differences) = match &candidate.basis {
         MatchBasis::Confirmed { by, .. } => (format!("{by}已确认"), Vec::new()),
         MatchBasis::Drawing {
+            drawing_no,
             needs_confirmation: false,
-            ..
-        } => ("图号一致".to_owned(), Vec::new()),
+        } => {
+            let differences = drawing_conflicts(line, drawing_no, candidate);
+            let reason = if differences.is_empty() {
+                "图号一致"
+            } else {
+                "图号命中，STEP 标注有冲突"
+            };
+            (reason.to_owned(), differences)
+        }
         MatchBasis::ControlledAlias { alias } => {
             (format!("命中受控别名 {}", alias.from), Vec::new())
         }
@@ -351,7 +440,7 @@ fn pick(line: &BomLine, candidate: &MatchCandidate) -> Pick {
         occurrence: candidate.occurrence_id.clone(),
         component: component.to_owned(),
         rank: candidate.rank,
-        sure: candidate.basis.is_sure(),
+        primary: candidate.basis.is_sure(),
         confirmed: matches!(candidate.basis, MatchBasis::Confirmed { .. }),
         reason,
         differences,
@@ -378,17 +467,21 @@ fn outermost<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<&'a str> {
 
 /// 去掉上下级重复的候选。有图号等可靠依据的优先：只是名称相同的上级不能盖过图号一致的下级。
 fn without_nested(picks: &mut Vec<Pick>) {
-    let of = |sure: bool| {
+    let of = |primary: bool| {
         picks
             .iter()
-            .filter(move |p| p.sure == sure)
+            .filter(move |p| p.primary == primary)
             .map(|p| p.occurrence.as_str())
     };
-    let sure = outermost(of(true));
-    let containers: HashSet<&str> = sure.iter().flat_map(|path| ancestors(path)).collect();
+    let primary = outermost(of(true));
+    let containers: HashSet<&str> = primary.iter().flat_map(|path| ancestors(path)).collect();
     let others =
-        outermost(of(false).filter(|path| !containers.contains(path) && !covered(&sure, path)));
-    let kept: HashSet<String> = sure.into_iter().chain(others).map(str::to_owned).collect();
+        outermost(of(false).filter(|path| !containers.contains(path) && !covered(&primary, path)));
+    let kept: HashSet<String> = primary
+        .into_iter()
+        .chain(others)
+        .map(str::to_owned)
+        .collect();
     picks.retain(|p| kept.contains(&p.occurrence));
 }
 
@@ -494,7 +587,7 @@ impl<'a> Judge<'a> {
                 occurrence: id.clone(),
                 component: component.to_owned(),
                 rank: DRAFT_RANK,
-                sure: false,
+                primary: false,
                 confirmed: false,
                 reason: reason.clone(),
                 differences: vec![difference(
@@ -542,7 +635,7 @@ impl<'a> Judge<'a> {
             .into_iter()
             .filter(|p| !covered(&rejected, &p.occurrence))
             .map(|p| Pick {
-                sure: false,
+                primary: false,
                 confirmed: false,
                 reason: format!("与第 {} 行是同一零件的加工状态或替代件", up.row),
                 differences: vec![difference(
@@ -598,17 +691,18 @@ impl<'a> Judge<'a> {
             Some(Quantity::Count { value }) => Some(value),
             _ => None,
         };
-        let sure = picks.iter().filter(|p| p.sure).count();
-        let counted = sure > 0 && expected.is_none_or(|value| value as usize == sure);
+        let primary = picks.iter().filter(|p| p.primary).count();
+        let counted = primary > 0 && expected.is_none_or(|value| value as usize == primary);
         if counted {
-            picks.retain(|p| p.sure);
+            picks.retain(|p| p.primary);
         }
+        let sure = counted && picks.iter().all(|p| p.differences.is_empty());
         let mut contested = self.contesting_rows(line.row, &picks);
         let state = if picks.is_empty() {
             BomMatchState::NotFound
         } else if picks.iter().all(|p| p.confirmed) {
             BomMatchState::Confirmed
-        } else if counted && contested.is_empty() {
+        } else if sure && contested.is_empty() {
             BomMatchState::Matched
         } else {
             BomMatchState::NeedsReview
