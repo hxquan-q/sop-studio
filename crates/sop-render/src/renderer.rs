@@ -78,6 +78,10 @@ const MIN_SIDE: f64 = 16.0;
 const RAYS_PER_FOCUS: usize = 25;
 /// 一次 `view.pick` 最多 1024 条射线；焦点件多时按整件分批，同一件的射线不拆开。
 const FOCUS_PER_PICK: usize = 1024 / RAYS_PER_FOCUS;
+/// 抽查时每个焦点件的视线数和试视角用的焦点件数。大壳体上一条视线要几十到两百毫秒，
+/// 上百个焦点件逐件用满视线会花几分钟。
+const SAMPLED_RAYS: usize = 5;
+const SAMPLED_PROBES: usize = 3;
 const RING: [f64; 3] = [0.35, 0.7, 0.92];
 const DIRECTIONS: [[f64; 2]; 8] = [
     [1.0, 0.0],
@@ -172,11 +176,21 @@ struct Shot {
     size: [u32; 2],
 }
 
+/// 试视角和核对可见性的范围。
+#[derive(Clone, Copy, Default)]
+struct Sighting<'a> {
+    requested_side_only: bool,
+    /// 只核对这些焦点件；为空时全部核对。
+    sample: Option<&'a [usize]>,
+}
+
 /// 一个焦点件的拾取结果，只算落在截图内的命中。
 #[derive(Clone, Default)]
 struct Sight {
     /// 第一条落在自身可见表面上的命中。
     hit: Option<Hit>,
+    /// 核对用的射线数，0 表示没有核对。
+    rays: usize,
     /// 第一个可见命中落在自身上的射线数。
     seen: usize,
     /// 第一个可见命中落在别的实例上时，按遮挡实例路径计数。
@@ -321,7 +335,22 @@ impl Renderer {
 
     /// 按要求出一张图。模型和显示状态在返回前恢复并核对；恢复失败时会话标记为中断。
     pub fn render(&mut self, request: &ViewRequest) -> Result<RenderedView, RenderError> {
-        self.render_with_direction(request, false)
+        self.render_with_direction(request, Sighting::default())
+    }
+
+    /// 焦点件很多时用：只核对 `checked` 列出的焦点件是否可见，其余没有锚点，也不报遮挡。
+    pub fn render_sampled(
+        &mut self,
+        request: &ViewRequest,
+        checked: &[usize],
+    ) -> Result<RenderedView, RenderError> {
+        self.render_with_direction(
+            request,
+            Sighting {
+                sample: Some(checked),
+                ..Sighting::default()
+            },
+        )
     }
 
     /// 正反双图的每个图位仍可调整取景，但必须保留其请求的观察侧。
@@ -329,13 +358,19 @@ impl Renderer {
         &mut self,
         request: &ViewRequest,
     ) -> Result<RenderedView, RenderError> {
-        self.render_with_direction(request, true)
+        self.render_with_direction(
+            request,
+            Sighting {
+                requested_side_only: true,
+                ..Sighting::default()
+            },
+        )
     }
 
     fn render_with_direction(
         &mut self,
         request: &ViewRequest,
-        requested_side_only: bool,
+        sighting: Sighting<'_>,
     ) -> Result<RenderedView, RenderError> {
         if self.session.is_broken() {
             return Err(RenderError::Broken);
@@ -353,14 +388,7 @@ impl Renderer {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut changes = Changes::default();
-        let staged = self.stage(
-            request,
-            &paths,
-            &focus,
-            &context,
-            &mut changes,
-            requested_side_only,
-        );
+        let staged = self.stage(request, &paths, &focus, &context, &mut changes, sighting);
         let shot = match (staged, self.restore(&changes)) {
             (Ok(shot), Ok(())) => shot,
             (Err(error), Ok(())) => return Err(error),
@@ -462,7 +490,10 @@ impl Renderer {
         focus: &[Part],
         context: &[Part],
         changes: &mut Changes,
-        requested_side_only: bool,
+        Sighting {
+            requested_side_only,
+            sample,
+        }: Sighting<'_>,
     ) -> Result<Shot, RenderError> {
         let size = image_size(request.rect);
         let isolate = request.purpose != ViewPurpose::Overview;
@@ -647,16 +678,32 @@ impl Renderer {
 
         let requested_orbit = orbit;
         let visible_scope = isolate.then_some(&shown[..]);
-        let probe = probe_sample(focus, 6);
-        let probe_slice = if probe.len() < focus.len() {
-            &probe[..]
+        let checked: Vec<usize> = sample.map_or_else(|| (0..focus.len()).collect(), <[_]>::to_vec);
+        let (rays, probes) = if sample.is_some() {
+            (SAMPLED_RAYS, SAMPLED_PROBES)
         } else {
-            focus
+            (RAYS_PER_FOCUS, 6)
         };
-        let initial_probe =
-            self.pick(orbit, lens, probe_slice, &paths.hidden, visible_scope, cut)?;
+        // 指定了方向就不试别的视角，直接核对全部焦点件。
+        let probed = if chosen.is_none() {
+            probe_sample(&checked, probes)
+        } else {
+            checked.clone()
+        };
+        let parts = |indexes: &[usize]| -> Vec<Part> {
+            indexes.iter().map(|&i| focus[i].clone()).collect()
+        };
+        let probe_slice = &parts(&probed)[..];
+        let initial_probe = self.pick(
+            orbit,
+            lens,
+            (probe_slice, rays),
+            &paths.hidden,
+            visible_scope,
+            cut,
+        )?;
         let mut best_hits = initial_probe.iter().filter(|s| s.hit.is_some()).count();
-        let mut winning_probe = Some(initial_probe);
+        let mut winning_probe = initial_probe;
         // 工程师指定的方向不换成备选视角，看不到的焦点件照常列为待核项。
         if chosen.is_none() && !probe_slice.is_empty() && best_hits < probe_slice.len() {
             let candidates = fallback_orbits(orbit, isolated_bounds, aspect, fill)
@@ -670,7 +717,7 @@ impl Renderer {
                 let candidate_hits = self.pick(
                     candidate,
                     lens,
-                    probe_slice,
+                    (probe_slice, rays),
                     &paths.hidden,
                     visible_scope,
                     cut,
@@ -678,7 +725,7 @@ impl Renderer {
                 let count = candidate_hits.iter().filter(|s| s.hit.is_some()).count();
                 if count > best_hits {
                     orbit = candidate;
-                    winning_probe = Some(candidate_hits);
+                    winning_probe = candidate_hits;
                     best_hits = count;
                     if best_hits == probe_slice.len() {
                         break;
@@ -686,11 +733,26 @@ impl Renderer {
                 }
             }
         }
-        let sights = if probe_slice.len() == focus.len() {
-            winning_probe.unwrap_or_default()
-        } else {
-            self.pick(orbit, lens, focus, &paths.hidden, visible_scope, cut)?
-        };
+        let rest: Vec<usize> = checked
+            .into_iter()
+            .filter(|index| !probed.contains(index))
+            .collect();
+        let others = self.pick(
+            orbit,
+            lens,
+            (&parts(&rest), rays),
+            &paths.hidden,
+            visible_scope,
+            cut,
+        )?;
+        let mut sights = vec![Sight::default(); focus.len()];
+        for (index, sight) in probed
+            .into_iter()
+            .chain(rest)
+            .zip(winning_probe.into_iter().chain(others))
+        {
+            sights[index] = sight;
+        }
         let png = self.screenshot(orbit, size)?;
         Ok(Shot {
             orbit,
@@ -946,7 +1008,7 @@ impl Renderer {
         &mut self,
         orbit: Orbit,
         lens: Lens,
-        focus: &[Part],
+        (focus, rays_per_focus): (&[Part], usize),
         hidden: &[Vec<u64>],
         shown: Option<&[Vec<u64>]>,
         cut: Option<Cut>,
@@ -967,7 +1029,7 @@ impl Renderer {
                 .map(|part| part.bounds)
                 .reduce(Bounds::union)
                 .map_or(0.0, |bounds| bounds.diag());
-        let mut rays = Vec::with_capacity(focus.len() * RAYS_PER_FOCUS);
+        let mut rays = Vec::with_capacity(focus.len() * rays_per_focus);
         for part in focus {
             let center = part.bounds.center();
             let (half_width, half_height) = half_extent(part.bounds, right, up);
@@ -981,7 +1043,7 @@ impl Renderer {
                     targets.push(add(center, shift));
                 }
             }
-            rays.extend(targets.into_iter().map(|target| {
+            rays.extend(targets.into_iter().take(rays_per_focus).map(|target| {
                 let origin = sub(target, scale(forward, reach));
                 let origin = cut.map_or(origin, |cut| cut.clip(origin, forward));
                 json!({ "origin": origin, "dir": forward })
@@ -1005,8 +1067,11 @@ impl Renderer {
         }
 
         let mut sights = Vec::with_capacity(focus.len());
-        for (part, chunk) in focus.iter().zip(entries.chunks(RAYS_PER_FOCUS)) {
-            let mut sight = Sight::default();
+        for (part, chunk) in focus.iter().zip(entries.chunks(rays_per_focus)) {
+            let mut sight = Sight {
+                rays: rays_per_focus,
+                ..Sight::default()
+            };
             for entry in chunk {
                 let hits = visible_hits(entry, hidden, shown, cut)?;
                 let Some(first) = hits.first() else {
@@ -1140,6 +1205,9 @@ impl Renderer {
             .zip(&request.focus)
             .enumerate()
         {
+            if shot.sights.get(index).is_some_and(|sight| sight.rays == 0) {
+                continue;
+            }
             let id = callout_id(&request.callout_prefix, &part.path);
             let hit = shot.sights.get(index).and_then(|sight| sight.hit.clone());
             let point = hit
@@ -1184,7 +1252,7 @@ impl Renderer {
             .sights
             .iter()
             .enumerate()
-            .filter(|(_, sight)| sight.seen < RAYS_PER_FOCUS && !sight.blockers.is_empty())
+            .filter(|(_, sight)| sight.seen < sight.rays && !sight.blockers.is_empty())
             .filter_map(|(index, sight)| {
                 let focus = join(&shot.focus.get(index)?.path);
                 let mut blockers: Vec<(&String, &u32)> = sight.blockers.iter().collect();
@@ -2220,16 +2288,19 @@ fn focus_share(shot: &Shot, [width, height]: [u32; 2]) -> f64 {
         .focus
         .iter()
         .zip(&shot.sights)
+        .filter(|(_, sight)| sight.rays > 0)
         .map(|(part, sight)| {
             let [x, y] = orbit.project(part.bounds.center(), width, height);
             let (half_width, half_height) = half_extent(part.bounds, right, up);
             let (dx, dy) = (half_width * scale, half_height * scale);
             let across = ((x + dx).min(w) - (x - dx).max(0.0)).max(0.0);
             let down = ((y + dy).min(h) - (y - dy).max(0.0)).max(0.0);
-            across * down * sight.seen as f64 / RAYS_PER_FOCUS as f64
+            across * down * sight.seen as f64 / sight.rays as f64
         })
         .sum();
-    visible / (w * h)
+    // 抽查时按核对过的那几件推算全部。
+    let checked = shot.sights.iter().filter(|sight| sight.rays > 0).count();
+    visible * shot.focus.len() as f64 / checked.max(1) as f64 / (w * h)
 }
 
 /// 一条射线由近到远的命中里，第一个在当前显示状态下可见的；被剖掉一侧的命中不算。
@@ -2284,15 +2355,13 @@ fn first_visible(
     Ok(visible_hits(entry, hidden, shown, cut)?.into_iter().next())
 }
 
-/// 焦点件较多时按等步长抽取代表子集探测视角，再对胜出视角做全量精确 B-Rep 拾取。
-fn probe_sample(focus: &[Part], max: usize) -> Vec<Part> {
-    if focus.len() <= max || max == 0 {
+/// 焦点件较多时按等步长抽取代表子集探测视角，其余的只在胜出视角上做精确 B-Rep 拾取。
+fn probe_sample(focus: &[usize], max: usize) -> Vec<usize> {
+    if focus.len() <= max {
         return focus.to_vec();
     }
     let last = focus.len() - 1;
-    (0..max)
-        .map(|i| focus[i * last / (max - 1)].clone())
-        .collect()
+    (0..max).map(|i| focus[i * last / (max - 1)]).collect()
 }
 
 /// 焦点件被遮挡时依次尝试的备选视角：先翻到对面（如腔体开口侧），局部视图再试两侧的陡视角和其余方位。
@@ -2522,24 +2591,12 @@ mod tests {
     }
 
     #[test]
-    fn probe_sample_caps_and_spans_endpoints() -> Result<(), RenderError> {
-        let parts: Vec<Part> = (0..20)
-            .map(|i| Part {
-                path: vec![i],
-                name: format!("p{i}"),
-                definitions: Vec::new(),
-                bounds: Bounds {
-                    min: [0.0, 0.0, 0.0],
-                    max: [1.0, 1.0, 1.0],
-                },
-            })
-            .collect();
-        let sampled = probe_sample(&parts, 6);
+    fn probe_sample_caps_and_spans_endpoints() {
+        let focus: Vec<usize> = (0..20).collect();
+        let sampled = probe_sample(&focus, 6);
         assert_eq!(sampled.len(), 6);
-        assert_eq!(sampled.first().map(|part| part.path.clone()), Some(vec![0]));
-        assert_eq!(sampled.last().map(|part| part.path.clone()), Some(vec![19]));
-        assert_eq!(probe_sample(&parts[..4], 6).len(), 4);
-        Ok(())
+        assert_eq!((sampled[0], sampled[5]), (0, 19));
+        assert_eq!(probe_sample(&focus[..4], 6).len(), 4);
     }
 
     mod fake {
@@ -2561,7 +2618,7 @@ mod tests {
         pub const COVER: [u64; 2] = [1, 4];
         /// 一排相隔很远的同名件 `1/100` 起，件数超过一次拾取的上限。
         pub const SPREAD_FROM: u64 = 100;
-        pub const SPREAD_COUNT: u64 = 44;
+        pub const SPREAD_COUNT: u64 = 50;
         /// 整机图取景给出的目标和距离。
         pub const FIT_TARGET: Vec3 = [0.0, 0.0, -10.0];
         pub const FIT_DISTANCE: f64 = 400.0;
@@ -3085,11 +3142,11 @@ mod tests {
             );
             assert!(picks.iter().all(|&rays| rays <= 1024), "{picks:?}");
             assert!(picks.ends_with(&[1000, 100]), "{picks:?}");
-            assert_eq!(view.view.anchors.len(), 44);
+            assert_eq!(view.view.anchors.len(), 50);
             let [callout] = &view.callouts[..] else {
                 return Err(format!("应合成一个标注：{:?}", view.callouts).into());
             };
-            assert_eq!(callout.text, "谐振柱 ×44");
+            assert_eq!(callout.text, "谐振柱 ×50");
             let smallest = view.view.anchors.iter().map(|anchor| &anchor.id).min();
             assert_eq!(callout.anchor_id.as_ref(), smallest, "指向 ID 最小的命中件");
             assert_eq!(Some(&callout.id), smallest);
@@ -3805,6 +3862,7 @@ mod tests {
             focus: vec![part.clone()],
             sights: vec![Sight {
                 hit: None,
+                rays: RAYS_PER_FOCUS,
                 seen: RAYS_PER_FOCUS,
                 ..Sight::default()
             }],
