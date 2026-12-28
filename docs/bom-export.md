@@ -1,0 +1,79 @@
+# 按 BOM 图单导出装配图
+
+先在 Studio 中导入生产 BOM、工艺路线和 STEP 原件。也可以用 `sop new --step` 新建项目。只有装配树 JSON、没有 STEP 原件的项目不能出图。
+
+## 查行和实例
+
+在 `sop.exe` 所在目录打开 PowerShell。用 `projects` 查项目编号，再把示例里的 `p1` 换成实际编号。
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$store = "$env:APPDATA\io.sopstudio.desktop\store"
+.\sop.exe projects --store $store
+$project = 'p1'
+$report = .\sop.exe bom list --store $store $project --json | ConvertFrom-Json
+$report.rows | Format-Table bomRow, name, state, count
+($report.rows | Where-Object bomRow -eq 2).candidates | Format-List component, occurrences
+```
+
+`row` 指生产 BOM 的工作表行号。`occurrences` 是该行在 STEP 里的完整实例路径。同款零件有多件时，按工序核对实际位置，不按清单顺序取前几件。
+
+## 写图单
+
+把下面的内容存为 UTF-8 文件 `图单.json`。示例使用公开双圆柱样件，实际出图时换成上一步查到的行号和路径。
+
+```json
+{
+  "views": [
+    {
+      "kind": "location",
+      "title": "两处安装位置",
+      "focus": [{"row": 2}]
+    },
+    {
+      "kind": "exploded",
+      "title": "第二件沿 Z 轴分离",
+      "focus": [{"row": 2, "occurrences": ["2/5"]}],
+      "context": ["2/4"],
+      "direction": "isometric",
+      "explode": {"direction": [0, 0, 1], "distance": 30}
+    }
+  ]
+}
+```
+
+一份图单写 1 至 16 张图。每张图都要写 `kind`、`title` 和 `focus`。每张图可选 1 至 8 行，每行只写一次。省略 `occurrences` 选整行，不能传空数组。`context` 只放作为白模参照的实例路径，不把参照件算作目标。目标和参照不能重复或互相包含。参照件仍待复核时，核对清单会标明。
+
+定位图最多有 512 个目标实例和 8 个参照。其余图的目标与参照合计最多 128 个实例。将定位图写在对应的局部图前面，后续图沿用最近一张定位图中各目标行的颜色。目标和参照共用同一个组件定义时，引擎可能无法分别着色，请按清单的警告和实例路径核对。
+
+| `kind` | 用途 | 选件和取景 |
+|---|---|---|
+| `location` | 整机定位 | 自动找方向、按行着色并标行号。未给参照时自动选择最大件。只出定位图。 |
+| `assembly` | 局部装配 | 把要装的零件放在 `focus`，把底座等放在 `context`。 |
+| `pair` | 装配关系 | 指定至少两件目标，或同时指定目标和参照。 |
+| `prefab` | 预制组件 | 选子装配实例或需要一起展示的几件，保留 STEP 中的相对位置。 |
+| `part` | 单件 | 只选一件，不带参照。 |
+| `exploded` | 爆炸分解 | 给出 `context` 和 `explode`。目标一起平移，参照不动。图示位移不代表已验证的装配路径。 |
+| `foolproof` | 防错细节 | 选能看清缺口、方向或端面的视角。正确朝向以工艺文件为准。 |
+
+除 `location` 外，可按需要指定：
+
+- `direction` 取 `isometric`、`front`、`top` 或 `right`。`side` 取 `front` 或 `back`。正反对照分两张写。
+- 自定义观察方向用 `viewDirection`，给出世界坐标中从相机指向目标的非零向量。不能同时给 `direction`、背面或剖切面。
+- 固定方向后，可用 `framing` 指定 `target` 三维坐标和 `distance` 距离，单位毫米。`size` 的 `width` 和 `height` 各为 320 至 1600 像素。
+- `section` 指定剖面上的点 `origin` 和法向量 `normal`，去掉法向一侧的材料。剖视时不要另给机位、手动取景或背面。
+- `explode.direction` 是移动方向，不是观察方向。`explode.distance` 单位毫米。
+
+[七种图的完整示例](../scripts/fixtures/bom-views.json)使用仓库的[合成 BOM](../scripts/fixtures/legacy-production-bom.xls)和[公开双圆柱 STEP](verification/solidcraft.md)。先用 `bom list` 核对第 2 行已认定的两件为 `2/4` 和 `2/5`。如果 STEP 文件名与图号相同，内核可能将父装配也命名为同一图号。此时先由工程师核对父子关系和件数，不要直接导出。
+
+## 导出并核对
+
+```powershell
+.\sop.exe bom export --store $store $project --plan .\图单.json --out .\本次导出
+if ($LASTEXITCODE -ne 0) { throw '导出失败，请核对上面的错误' }
+Get-Content .\本次导出\manifest.json -Encoding UTF8 -Raw | ConvertFrom-Json | Select-Object -ExpandProperty views
+```
+
+`--out` 必须指向新目录。每条图目对应一个 PNG。核对 `manifest.json` 中的目标实例、遮挡和警告，再把图用于工序。加 `--json` 可从标准输出读取同一份清单。程序只打开一次模型，不需要启动 Agent，不会把图片写回工序页。
+
+只有 `matched` 和 `confirmed` 的行可作目标。任一目标未对上、实例不属于指定行、出图期间复核依据变化，整批不导出。到 **项目设置 → 资料 → BOM 复核** 核对原件和差异，不要用旧图代替本次结果。

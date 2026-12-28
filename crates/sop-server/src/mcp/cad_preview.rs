@@ -7,8 +7,8 @@ pub(crate) mod bom_views;
 pub(super) mod tightening;
 use sop_ingest::{MatchReport, only_unsettled_shown, unsettled_claim};
 use sop_model::{
-    CadCandidateBounds, CadRecipe, Explode, Framing, Rect, RenderStyle, SectionPlane, Side,
-    ViewDirection, ViewPurpose, ViewSource,
+    CadCandidateBounds, CadImageSize as Size, CadRecipe, Explode, Framing, Rect, RenderStyle,
+    SectionPlane, Side, ViewDirection, ViewPurpose, ViewSource,
 };
 use sop_render::{
     FocusTarget, RenderError, RenderMetrics, RenderedView, Renderer, ViewRequest,
@@ -34,6 +34,10 @@ const CANDIDATE_TITLE: &str = "候选，待复核";
 pub(crate) struct Claims(Option<(Vec<BomLineReview>, MatchReport)>);
 
 impl Claims {
+    pub(crate) fn from_rows(rows: &[BomLineReview], matches: MatchReport) -> Self {
+        Self(Some((rows.to_vec(), matches)))
+    }
+
     pub(crate) fn load(store: &Store, pid: &str) -> sop_store::Result<Self> {
         Ok(Self(match ingest(store, pid)? {
             Some(record) => Some((bom_rows(store, pid)?, record.matches)),
@@ -103,7 +107,7 @@ fn flag_candidates<'a>(
 
 /// 出图用的项目、STEP 摘要和候选判定。
 #[derive(Clone, Copy)]
-pub(super) struct Origin<'a> {
+pub(crate) struct Origin<'a> {
     pub project: &'a str,
     pub sha256: &'a str,
     pub claims: &'a Claims,
@@ -131,13 +135,6 @@ struct PreviewArgs {
     explode: Option<Explode>,
     section: Option<SectionPlane>,
     size: Option<Size>,
-}
-
-#[derive(Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct Size {
-    width: u32,
-    height: u32,
 }
 
 /// 在正式出图的 order 结构上去掉图位，只出单张。
@@ -272,7 +269,7 @@ impl Role {
     }
 }
 
-pub(super) struct Subject {
+pub(crate) struct Subject {
     kind: ArtifactKind,
     request: ViewRequest,
     role: Option<Role>,
@@ -309,47 +306,7 @@ pub(super) fn subjects(args: Value) -> Result<Vec<Subject>, RenderError> {
             }
             args.insert("purpose".into(), json!("localAssembly"));
             args.insert("style".into(), json!("accentModel"));
-            let (_, mut request) = request(Value::Object(args))?.views.remove(0);
-            if matches!(kind, ArtifactKind::Prefab | ArtifactKind::Assembly)
-                && request.focus.len() > 1
-            {
-                sop_render::group_assembly_targets(&mut request.focus);
-            }
-            if request.intent.chars().count() > 120 || request.intent.chars().any(char::is_control)
-            {
-                return Err(RenderError::Invalid("图名请用 120 字以内的单行文字".into()));
-            }
-            if request.focus.is_empty() || request.focus.len() + request.context.len() > 128 {
-                return Err(RenderError::Invalid(
-                    "请指定焦点，每张图的焦点与参照合计不超过 128 个实例".into(),
-                ));
-            }
-            match kind {
-                ArtifactKind::Part if request.focus.len() != 1 || !request.context.is_empty() => {
-                    return Err(RenderError::Invalid(
-                        "单件白模只指定一个焦点，装配参照请用 assemblyPart".into(),
-                    ));
-                }
-                ArtifactKind::Detail if request.framing.is_none() => {
-                    return Err(RenderError::Invalid(
-                        "局部细节需指定 framing 的 target、distance 及观察方向".into(),
-                    ));
-                }
-                ArtifactKind::AssemblyPart | ArtifactKind::AssemblyPair
-                    if request.context.is_empty() && request.focus.len() < 2 =>
-                {
-                    return Err(RenderError::Invalid(
-                        "请指定两个焦点，或将白模参照放进 context".into(),
-                    ));
-                }
-                _ => {}
-            }
-            Ok(Subject {
-                kind,
-                request,
-                role: None,
-                title: None,
-            })
+            Subject::checked(kind, Value::Object(args))
         })
         .collect()
 }
@@ -515,6 +472,75 @@ fn direction_choice(
 }
 
 impl Subject {
+    pub(crate) fn checked(kind: ArtifactKind, args: Value) -> Result<Self, RenderError> {
+        let (_, mut request) = request(args)?.views.remove(0);
+        if matches!(kind, ArtifactKind::Prefab | ArtifactKind::Assembly) && request.focus.len() > 1
+        {
+            sop_render::group_assembly_targets(&mut request.focus);
+        }
+        if request.intent.chars().count() > 120 || request.intent.chars().any(char::is_control) {
+            return Err(RenderError::Invalid("图名请用 120 字以内的单行文字".into()));
+        }
+        if request.focus.is_empty() || request.focus.len() + request.context.len() > 128 {
+            return Err(RenderError::Invalid(
+                "请指定焦点，每张图的焦点与参照合计不超过 128 个实例".into(),
+            ));
+        }
+        match kind {
+            ArtifactKind::Part if request.focus.len() != 1 || !request.context.is_empty() => {
+                return Err(RenderError::Invalid(
+                    "单件白模只指定一个焦点，装配参照请用 assemblyPart".into(),
+                ));
+            }
+            ArtifactKind::Detail
+                if request.purpose != ViewPurpose::Foolproof && request.framing.is_none() =>
+            {
+                return Err(RenderError::Invalid(
+                    "局部细节需指定 framing 的 target、distance 及观察方向".into(),
+                ));
+            }
+            ArtifactKind::AssemblyPart | ArtifactKind::AssemblyPair
+                if request.context.is_empty() && request.focus.len() < 2 =>
+            {
+                return Err(RenderError::Invalid(
+                    "请指定两个焦点，或将白模参照放进 context".into(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(Self {
+            kind,
+            request,
+            role: None,
+            title: None,
+        })
+    }
+
+    pub(crate) fn render_export(
+        self,
+        renderer: &mut Renderer,
+        origin: Origin<'_>,
+        keep_side: bool,
+    ) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
+        let view = if keep_side {
+            renderer.render_on_requested_side(&self.request)?
+        } else {
+            renderer.render(&self.request)?
+        };
+        if self.request.explode.is_some() {
+            let ViewSource::Cad { recipe } = &view.view.source else {
+                return Err(RenderError::Protocol("爆炸图缺少 CAD 配方".into()));
+            };
+            if !matches!(recipe.explode, Some(Explode {
+                direction: Some(axis), distance: Some(distance),
+            }) if distance.is_finite() && distance > 0.0 && axis != [0.0; 3])
+            {
+                return Err(RenderError::Protocol("爆炸图没有实际位移".into()));
+            }
+        }
+        self.artifact(renderer, origin, view)
+    }
+
     fn annotate(&self, meta: &mut Value) {
         meta["subject"] = json!(self.kind);
         if let Some(role) = self.role {
@@ -1155,7 +1181,7 @@ fn round_share(value: f64) -> f64 {
 }
 
 /// hidden 作用于整棵子树，不能隐藏焦点目标、其上级或下级。
-pub(super) fn within(path: &str, root: &str) -> bool {
+pub(crate) fn within(path: &str, root: &str) -> bool {
     path.strip_prefix(root)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }

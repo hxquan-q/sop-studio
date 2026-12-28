@@ -58,9 +58,12 @@ $store = "$env:APPDATA\io.sopstudio.desktop\store"
 .\sop.exe bom list --store $store <项目编号> --find <图号或名称>     # 也可以用 --state review 只看待复核
 .\sop.exe bom render --store $store <项目编号> --rows 24,25 --out .\图
 .\sop.exe bom render --store $store <项目编号> --candidate 11 --out .\图
+.\sop.exe bom export --store $store <项目编号> --plan .\图单.json --out .\本次导出
 ```
 
-- 对不上的行只列 BOM 与图纸的差异，不出图，退出码为 1。确认和否认只在界面的「项目设置 → 资料」里做。
+`bom render` 自动选取整机位置和局部放大。要指定某一处实例、观察方向、爆炸距离或剖切面，用 [`bom export` 按图单批量导出](docs/bom-export.md)。两条命令都不需要启动对话。
+
+- `bom render` 只画对得上的行。`bom export` 中只要有一行目标没对上，整批不导出。两者遇到没对上的目标都返回退出码 1。确认和否认只在界面的「项目设置 → 资料」里做。
 - `--candidate` 只看一行待复核的候选，文件名和图名都标明待复核。
 - 加 `--json` 输出 UTF-8 的 JSON，供脚本和外部 Agent 使用。Windows PowerShell 5.1 接收前先设 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`。
 - 随附的 `sop.exe` 不含署名和 `serve` 命令，署名在界面上做。

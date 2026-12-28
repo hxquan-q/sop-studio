@@ -4,6 +4,7 @@
 
 mod api;
 mod assets;
+mod bom_export;
 mod bom_figures;
 mod bom_reviews;
 mod chat_api;
@@ -24,6 +25,7 @@ pub use api::{
     ImportRequest, NewConversation, SendRequest, SignRequest,
 };
 pub use assets::{Asset, DirAssets, WebAssets};
+pub use bom_export::export_bom_views;
 pub use bom_figures::{BomFigures, draw_bom_rows};
 pub use error::ApiError;
 pub use imports::{ImportJob, ImportState};

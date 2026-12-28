@@ -18,10 +18,10 @@ use crate::mcp::cad_group::{read_component_occurrences, rollup_nested_targets, u
 pub const MAX_ROWS: usize = LABEL_GROUP_COLORS.len();
 const MAX_CONTEXT: usize = 8;
 /// 每件都逐个列出可见性，再多就超过单次结果的字节上限。
-const MAX_TARGETS: usize = 512;
+pub(crate) const MAX_TARGETS: usize = 512;
 /// `cad_preview` 一张图最多收这么多个焦点和参照，超过就不给 `reuse`。
 const MAX_REUSED: usize = 128;
-const MAX_DETAILS: usize = 4;
+pub(crate) const MAX_DETAILS: usize = 4;
 /// 包围盒相距不超过它（毫米）的零件才可能承接目标。
 const NEAR_MM: f64 = 0.05;
 /// 一件最多看这么多个邻件是不是贴着它。
@@ -651,10 +651,11 @@ pub(crate) fn draw(
     report: BomReviewReport,
     project: &str,
     claims: &Claims,
+    max_details: usize,
 ) -> Result<Drawn, RenderError> {
     let sha256 = report.step_sha256.clone();
     let prepared = prepare(renderer, report)?;
-    run(
+    run_with_options(
         renderer,
         args,
         &prepared,
@@ -664,6 +665,7 @@ pub(crate) fn draw(
             claims,
         },
         false,
+        max_details,
     )
 }
 
@@ -673,6 +675,17 @@ pub(in crate::mcp) fn run(
     prepared: &Prepared,
     origin: Origin<'_>,
     time_limited: bool,
+) -> Result<Drawn, RenderError> {
+    run_with_options(renderer, args, prepared, origin, time_limited, MAX_DETAILS)
+}
+
+fn run_with_options(
+    renderer: &mut Renderer,
+    args: Args,
+    prepared: &Prepared,
+    origin: Origin<'_>,
+    time_limited: bool,
+    max_details: usize,
 ) -> Result<Drawn, RenderError> {
     let Prepared {
         report,
@@ -727,7 +740,7 @@ pub(in crate::mcp) fn run(
             })
             .collect(),
         backdrop,
-        max_details: MAX_DETAILS,
+        max_details,
         time_limited,
     };
     let drawn: Vec<&str> = request

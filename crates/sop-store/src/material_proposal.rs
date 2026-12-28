@@ -142,7 +142,8 @@ impl Store {
         Ok(Some((self.project_file(id, &rel)?, bom.sha256.clone())))
     }
 
-    pub(crate) fn material_sources(&self, id: &str) -> Result<(IngestRecord, String)> {
+    /// 核对归档 STEP 和有 `bom_source` 记录的 BOM，返回导入记录和 STEP 摘要。
+    pub fn material_sources(&self, id: &str) -> Result<(IngestRecord, String)> {
         let record = self.ingest_record(id)?;
         if let Some((path, expected)) = self.bom_source_file(id, &record)?
             && digest(&path)? != expected
