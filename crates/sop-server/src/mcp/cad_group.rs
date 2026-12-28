@@ -366,9 +366,9 @@ struct MappedBodies {
 }
 
 #[derive(Debug, PartialEq)]
-struct ClearancePair {
-    a: String,
-    b: String,
+pub(super) struct ClearancePair {
+    pub a: String,
+    pub b: String,
     kind: &'static str,
     distance_mm: Option<f64>,
 }
@@ -389,7 +389,7 @@ struct Edge {
 
 /// 从 SolidCraft `inspect.clearance` 返回值中抽取实体对（兼容 `overlaps` / `near` / `pairs` 字段），
 /// 并按无序实体对去重，避免 SolidCraft 0.58+ 同时返回 `overlaps`/`near` 与 `pairs` 时产生重复边。
-fn extract_clearance_pairs(report: &Value) -> Vec<ClearancePair> {
+pub(super) fn extract_clearance_pairs(report: &Value) -> Vec<ClearancePair> {
     let mut dedup: BTreeMap<(String, String), (&'static str, Option<f64>)> = BTreeMap::new();
     let mut push = |a: String, b: String, kind: &'static str, distance_mm: Option<f64>| {
         if a == b {

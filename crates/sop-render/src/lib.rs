@@ -24,7 +24,7 @@ use ts_rs::TS;
 
 pub use camera::{projected_pixel, view_axes};
 pub use renderer::bores::{BoreLayer, FastenerEnds, InterfaceProbe, ProbeNormal};
-pub use renderer::marked::{MarkRequest, Marked, MarkedFigure, MarkedPart, MarkedRow};
+pub use renderer::marked::{MarkRequest, Marked, MarkedFigure, MarkedPart, MarkedRow, Supports};
 pub use renderer::scene::{FastenerShaft, PartCylinder, SceneBodies, ShaftAlignment, Tube};
 pub use renderer::viewer::{Aimed, PickHit};
 pub use renderer::{
