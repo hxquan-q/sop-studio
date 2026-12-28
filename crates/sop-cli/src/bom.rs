@@ -131,7 +131,7 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
                 return Err(format!("--rows 一次最多 {MAX_FIGURE_ROWS} 行").into());
             }
             let store = store.open_existing()?;
-            let exe = solidcraft.map_or_else(bundled_solidcraft, Ok)?;
+            let exe = std::path::absolute(solidcraft.map_or_else(bundled_solidcraft, Ok)?)?;
             let BomFigures {
                 rows: judged,
                 mut summary,
