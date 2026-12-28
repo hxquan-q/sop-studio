@@ -2,4 +2,8 @@
 import type { BomMatch } from "./BomMatch";
 import type { Occurrence } from "./Occurrence";
 
-export type MatchReport = { lines: Array<BomMatch>, unmatchedOccurrences: Array<Occurrence>, };
+export type MatchReport = { lines: Array<BomMatch>, 
+/**
+ * 没有图号、别名或同名依据的实例；只作查找线索的候选仍列在这里。
+ */
+unmatchedOccurrences: Array<Occurrence>, };

@@ -117,6 +117,7 @@ pub(super) fn basis_name(basis: &MatchBasis) -> &'static str {
         } => "partialDrawing",
         MatchBasis::ControlledAlias { .. } => "controlledAlias",
         MatchBasis::Name { .. } => "nameOnly",
+        MatchBasis::Similar { .. } => "similarText",
     }
 }
 
@@ -140,6 +141,7 @@ fn is_weak_basis(basis: &MatchBasis) -> bool {
             needs_confirmation: true,
             ..
         } | MatchBasis::Name { .. }
+            | MatchBasis::Similar { .. }
     )
 }
 

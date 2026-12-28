@@ -6,8 +6,12 @@ use serde::{Deserialize, Serialize};
 use sop_model::{FieldRef, Finding, MaterialAttr, Quantity, Severity};
 use ts_rs::TS;
 
-use crate::{Alias, BomLine, Occurrence, bom::part_no};
+use crate::{
+    Alias, BomLine, Occurrence,
+    bom::{leading_drawing, part_no},
+};
 
+mod similar;
 #[cfg(test)]
 mod tests;
 
@@ -21,7 +25,7 @@ mod tests;
 pub enum MatchBasis {
     Drawing {
         drawing_no: String,
-        /// 图号的主体一致，但一边缺少另一边的版次或尾缀。
+        /// 图号主体一致，但版次或尾缀缺失、不同，或图号只写在规格文字开头。
         needs_confirmation: bool,
     },
     ControlledAlias {
@@ -29,6 +33,11 @@ pub enum MatchBasis {
     },
     Name {
         name: String,
+    },
+    /// 名称的拼音或字母、尺寸写法对得上的查找线索，不算命中。
+    Similar {
+        name: bool,
+        size: bool,
     },
 }
 
@@ -45,6 +54,11 @@ impl MatchBasis {
                 ..
             } => 3,
             Self::Name { .. } => 4,
+            Self::Similar {
+                name: true,
+                size: true,
+            } => 5,
+            Self::Similar { .. } => 6,
         }
     }
 }
@@ -68,6 +82,18 @@ pub struct MatchCandidate {
 }
 
 impl MatchCandidate {
+    fn new(occurrence: &Occurrence, basis: MatchBasis) -> Self {
+        Self {
+            occurrence_id: occurrence.occurrence_id.clone(),
+            path: occurrence.path.clone(),
+            component: occurrence.component_name.clone(),
+            body_count: occurrence.bodies.len(),
+            subtree_body_count: occurrence.effective_body_count(),
+            rank: basis.rank(),
+            basis,
+        }
+    }
+
     /// 兼容旧归档的有效实体数：子装配节点看后代实体数，旧数据回退到直属实体数。
     pub fn effective_body_count(&self) -> usize {
         self.subtree_body_count.max(self.body_count)
@@ -92,6 +118,7 @@ pub struct BomMatch {
 #[ts(export)]
 pub struct MatchReport {
     pub lines: Vec<BomMatch>,
+    /// 没有图号、别名或同名依据的实例；只作查找线索的候选仍列在这里。
     pub unmatched_occurrences: Vec<Occurrence>,
 }
 
@@ -160,6 +187,20 @@ fn is_export_version(segment: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// 导出版本不是图号；保留图号本身的 -A、-B 等区分。
+fn without_export_version(label: &str) -> &str {
+    let export_label = label.strip_suffix('-').unwrap_or(label);
+    export_label
+        .match_indices('_')
+        .find(|(i, _)| {
+            export_label[i + 1..]
+                .split('_')
+                .next()
+                .is_some_and(is_export_version)
+        })
+        .map_or(label, |(offset, _)| &label[..offset])
+}
+
 fn drawing_variant(label: &str) -> Option<&str> {
     let label = label.trim_end_matches(['-', '_', '.']);
     let (stem, variant) = label.rsplit_once(['-', '_'])?;
@@ -189,17 +230,7 @@ impl<'a> Prepared<'a> {
             names.insert(instance_name_key(label));
             let label = placement_name(label);
             drawings.insert(key(label));
-            // 导出版本不是图号；保留图号本身的 -A、-B 等区分。
-            let export_label = label.strip_suffix('-').unwrap_or(label);
-            let no_export_version = export_label
-                .match_indices('_')
-                .find(|(i, _)| {
-                    export_label[i + 1..]
-                        .split('_')
-                        .next()
-                        .is_some_and(is_export_version)
-                })
-                .map_or(label, |(offset, _)| &label[..offset]);
+            let no_export_version = without_export_version(label);
             drawings.insert(key(no_export_version));
             if let Some(stem) = drawing_variant(no_export_version) {
                 stems.insert(key(stem));
@@ -255,6 +286,72 @@ fn finding(line: &BomLine, code: &str, attr: MaterialAttr, message: String) -> F
     }
 }
 
+/// 给没有完整图号和受控别名实据的行补查找线索。线索不进 `hits`，实例仍算未匹配。
+fn add_clues(
+    bom: &[BomLine],
+    parts: &[Prepared],
+    by_key: &HashMap<&str, Vec<usize>>,
+    hits: &BTreeMap<&str, (u32, Vec<usize>)>,
+    found: &mut [Vec<MatchCandidate>],
+) {
+    let rank = |i: usize| {
+        hits.get(parts[i].occurrence.occurrence_id.as_str())
+            .map(|(rank, _)| *rank)
+    };
+    let mut claimed: Vec<bool> = (0..parts.len()).map(|i| rank(i).is_some()).collect();
+    for (line, candidates) in bom.iter().zip(&mut *found) {
+        if candidates.iter().any(|c| c.rank < 3) {
+            continue;
+        }
+        let Some(number) = line
+            .drawing_no
+            .as_deref()
+            .or_else(|| leading_drawing(line.specification.as_deref()?))
+        else {
+            continue;
+        };
+        let mut indices: Vec<_> = [Some(key(number)), drawing_variant(number).map(key)]
+            .iter()
+            .flatten()
+            .filter_map(|k| Some((k, by_key.get(k.as_str())?)))
+            .flat_map(|(k, indices)| indices.iter().map(move |&i| (k, i)))
+            .filter(|&(k, i)| parts[i].drawings.contains(k) || parts[i].stems.contains(k))
+            .map(|(_, i)| i)
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        for i in indices {
+            let occurrence = parts[i].occurrence;
+            if rank(i).is_some_and(|rank| rank < 3)
+                || candidates
+                    .iter()
+                    .any(|c| c.occurrence_id == occurrence.occurrence_id)
+            {
+                continue;
+            }
+            claimed[i] = true;
+            candidates.push(MatchCandidate::new(
+                occurrence,
+                MatchBasis::Drawing {
+                    drawing_no: number.to_owned(),
+                    needs_confirmation: true,
+                },
+            ));
+        }
+    }
+
+    let open_lines: Vec<_> = (0..bom.len()).filter(|&i| found[i].is_empty()).collect();
+    let free: Vec<_> = parts
+        .iter()
+        .zip(claimed)
+        .filter(|(_, claimed)| !claimed)
+        .map(|(part, _)| part.occurrence)
+        .collect();
+    for (index, candidate) in similar::clues(bom, &open_lines, &free) {
+        found[index].push(candidate);
+    }
+}
+
 /// 从 BOM 到实例的关联是多对多。重复命中的零件不被自动分配，亦不会填入工序用量。
 pub fn match_bom(
     bom: &[BomLine],
@@ -271,8 +368,7 @@ pub fn match_bom(
             }
         }
     }
-    let mut lines = Vec::new();
-    let mut findings = Vec::new();
+    let mut found = Vec::new();
     let mut hits: BTreeMap<&str, (u32, Vec<usize>)> = BTreeMap::new();
 
     for (index, line) in bom.iter().enumerate() {
@@ -370,16 +466,15 @@ pub fn match_bom(
             if rank == best.0 {
                 best.1.push(index);
             }
-            candidates.push(MatchCandidate {
-                occurrence_id: occurrence.occurrence_id.clone(),
-                path: occurrence.path.clone(),
-                component: occurrence.component_name.clone(),
-                body_count: occurrence.bodies.len(),
-                subtree_body_count: occurrence.effective_body_count(),
-                basis,
-                rank,
-            });
+            candidates.push(MatchCandidate::new(occurrence, basis));
         }
+        found.push(candidates);
+    }
+    add_clues(bom, &parts, &by_key, &hits, &mut found);
+
+    let mut lines = Vec::new();
+    let mut findings = Vec::new();
+    for (line, mut candidates) in bom.iter().zip(found) {
         candidates.sort_by(|a, b| (a.rank, &a.occurrence_id).cmp(&(b.rank, &b.occurrence_id)));
 
         let evidenced = candidates
@@ -416,7 +511,7 @@ pub fn match_bom(
                 "drawing-variant",
                 MaterialAttr::PartNo,
                 format!(
-                    "{} 有主体图号相同但版次或尾缀缺失的实例，请先确认图号",
+                    "{} 有图号主体相同，但版次缺失或不同，或图号只写在规格里的实例，请先确认图号",
                     line.part_no
                 ),
             ));

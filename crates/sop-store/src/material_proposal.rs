@@ -171,6 +171,9 @@ fn check_claims<'a>(
     let mut named = HashMap::new();
     for line in &record.matches.lines {
         for c in &line.candidates {
+            if matches!(c.basis, sop_ingest::MatchBasis::Similar { .. }) {
+                continue;
+            }
             let owner = (c.effective_body_count() > 0
                 && matches!(c.basis, sop_ingest::MatchBasis::Name { .. }))
             .then_some(line.row);
@@ -346,7 +349,8 @@ mod tests {
         };
         archive["matches"]["lines"] = json!([
             {"row":4,"candidates":[candidate("2",1),candidate("3",1),candidate("4",0)]},
-            {"row":5,"candidates":[candidate("3",1)]}
+            {"row":5,"candidates":[candidate("3",1), {"occurrenceId":"2","bodyCount":1,"path":["垫片"],
+                "basis":{"kind":"similar","name":true,"size":false},"rank":6}]}
         ]);
         fs::write(path, serde_json::to_vec(&archive)?)?;
         for (row, occurrence) in [(5, "2"), (4, "3"), (5, "3"), (4, "4")] {

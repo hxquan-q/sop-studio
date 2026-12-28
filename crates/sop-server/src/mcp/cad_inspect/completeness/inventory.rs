@@ -25,6 +25,9 @@ pub(super) fn rows(
         let mut model = BTreeSet::new();
         let mut uncertain = BTreeSet::new();
         for (candidate, contested) in ranked_candidates(record, line.row) {
+            if matches!(candidate.basis, sop_ingest::MatchBasis::Similar { .. }) {
+                continue;
+            }
             let path = candidate.occurrence_id.as_str();
             if cad_choice::reliable(candidate, contested)
                 && scene.direct_bodies(path).next().is_some()

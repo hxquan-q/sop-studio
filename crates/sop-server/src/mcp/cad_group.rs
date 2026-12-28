@@ -349,7 +349,8 @@ fn rank_of(basis: &str) -> u8 {
         "materialProposal" => 3,
         "partialDrawing" => 4,
         "nameOnly" => 5,
-        _ => 6,
+        "similarText" => 6,
+        _ => 7,
     }
 }
 
