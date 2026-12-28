@@ -2153,7 +2153,8 @@ fn display_name(name: &str) -> &str {
 }
 
 fn nonzero(v: Vec3) -> bool {
-    v.iter().all(|x| x.is_finite()) && norm(v) > 1e-9
+    let length = norm(v);
+    length.is_finite() && length > 1e-9
 }
 
 /// 解析出实际用到的单位方向和距离。方向不给时从参照件包围盒中心指向焦点件包围盒中心，以后可改填
@@ -3212,6 +3213,9 @@ mod tests {
         };
         chosen.framing = Some(frame);
         assert!(chosen.check().is_err());
+        chosen.view_direction = Some([0.0, 0.0, 1e200]);
+        assert!(chosen.check().is_err());
+        chosen.view_direction = None;
         chosen.direction = Some(sop_model::ViewDirection::Top);
         let (view, _, _) = render_with(focus_first, &chosen)?;
         let camera = recipe_camera(&view)?;
