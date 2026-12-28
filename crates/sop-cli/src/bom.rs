@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sop_model::{BomLineReview, BomMatchState};
-use sop_server::{BomFigures, bom_difference_text, draw_bom_rows};
+use sop_server::{BomFigures, MAX_FIGURE_ROWS, bom_difference_text, draw_bom_rows};
 
 use crate::StoreArg;
 
@@ -91,7 +91,7 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
             state,
             json,
         } => {
-            let mut report = store.open()?.bom_review_report(&project)?;
+            let mut report = store.open_existing()?.bom_review_report(&project)?;
             let total = report.rows.len();
             report.rows.retain(|row| {
                 state.is_none_or(|state| state.accepts(row.state))
@@ -127,7 +127,10 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
             solidcraft,
             json,
         } => {
-            let store = store.open()?;
+            if rows.len() > MAX_FIGURE_ROWS {
+                return Err(format!("--rows 一次最多 {MAX_FIGURE_ROWS} 行").into());
+            }
+            let store = store.open_existing()?;
             let exe = solidcraft.map_or_else(bundled_solidcraft, Ok)?;
             let BomFigures {
                 rows: judged,
@@ -136,7 +139,7 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
             } = draw_bom_rows(&store, &exe, &project, rows, candidate, context, &|stage| {
                 eprintln!("{stage}……");
             })?;
-            save(&mut summary, &figures, candidate.is_some(), &out)?;
+            save(&mut summary, &figures, &project, candidate.is_some(), &out)?;
             let drawn = summary["rows"].as_array().is_some_and(|rows| {
                 rows.iter()
                     .all(|row| candidate.is_some() || !row["drawn"].is_null())
@@ -208,6 +211,7 @@ fn print_row(row: &BomLineReview) {
 fn save(
     summary: &mut Value,
     figures: &[(sop_model::StudioArtifact, Vec<u8>)],
+    project: &str,
     candidate: bool,
     out: &Path,
 ) -> Result<(), Box<dyn Error>> {
@@ -231,7 +235,7 @@ fn save(
             format!("局部放大{n}")
         };
         let flag = if candidate { "候选待复核-" } else { "" };
-        let path = out.join(format!("{flag}第{}行-{kind}.png", rows.join("-")));
+        let path = out.join(format!("{flag}{project}-第{}行-{kind}.png", rows.join("-")));
         fs::write(&path, png)?;
         view["file"] = json!(path);
         view["title"] = json!(artifact.title);
@@ -240,6 +244,14 @@ fn save(
 }
 
 fn print_figures(summary: &Value) {
+    for row in summary["rows"].as_array().into_iter().flatten() {
+        for owner in row["drawn"]["mergedInto"].as_array().into_iter().flatten() {
+            println!(
+                "第{}行有实例和第{owner}行是同一处，按第{owner}行的颜色画",
+                row["bomRow"]
+            );
+        }
+    }
     for view in summary["views"].as_array().into_iter().flatten() {
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         println!("{}\n    {}", text(&view["file"]), text(&view["title"]));

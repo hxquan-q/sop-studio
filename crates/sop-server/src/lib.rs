@@ -27,7 +27,9 @@ pub use assets::{Asset, DirAssets, WebAssets};
 pub use bom_figures::{BomFigures, draw_bom_rows};
 pub use error::ApiError;
 pub use imports::{ImportJob, ImportState};
-pub use mcp::cad_preview::bom_views::difference_text as bom_difference_text;
+pub use mcp::cad_preview::bom_views::{
+    MAX_ROWS as MAX_FIGURE_ROWS, difference_text as bom_difference_text,
+};
 pub use mcp::{SeatRole, TOKEN_HEADER};
 pub use renders::{RenderFailureCode, RenderJob, RenderJobState, RenderStatus, ViewOrder};
 pub use routes::{AppState, router};

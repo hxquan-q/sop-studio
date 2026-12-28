@@ -9,9 +9,13 @@ use std::sync::Arc;
 
 mod bom;
 
-use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(feature = "sign")]
+use clap::ValueEnum;
+use clap::{Parser, Subcommand};
 use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
-use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, SignRole, Verdict};
+#[cfg(feature = "sign")]
+use sop_model::SignRole;
+use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, Verdict};
 use sop_server::{AppState, ChatConfig, DirAssets, RebonLauncher, WebAssets};
 use sop_store::{SourceFile, Store};
 use sop_writer::{SourceBook, extract_template};
@@ -119,6 +123,7 @@ enum Command {
         project: String,
     },
     /// 以某个角色署名最新修订；须给出该修订文件的 SHA-256
+    #[cfg(feature = "sign")]
     Sign {
         #[command(flatten)]
         store: StoreArg,
@@ -164,8 +169,17 @@ impl StoreArg {
     fn open(&self) -> Result<Store, Box<dyn Error>> {
         Ok(Store::open(&self.path)?)
     }
+
+    /// 只读命令用：路径写错时报错，不新建空存储。
+    fn open_existing(&self) -> Result<Store, Box<dyn Error>> {
+        if !self.path.join("studio.sqlite").is_file() {
+            return Err(format!("{} 不是 SOP Studio 的存储目录", self.path.display()).into());
+        }
+        self.open()
+    }
 }
 
+#[cfg(feature = "sign")]
 #[derive(Clone, Copy, ValueEnum)]
 enum Role {
     Drafter,
@@ -174,6 +188,7 @@ enum Role {
     Approver,
 }
 
+#[cfg(feature = "sign")]
 impl From<Role> for SignRole {
     fn from(role: Role) -> Self {
         match role {
@@ -332,7 +347,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Projects { store } => {
-            for project in store.open()?.projects()? {
+            for project in store.open_existing()?.projects()? {
                 println!("{}  {}", project.id, project.name);
             }
         }
@@ -377,6 +392,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 print_audit(audit);
             }
         }
+        #[cfg(feature = "sign")]
         Command::Sign {
             store,
             project,

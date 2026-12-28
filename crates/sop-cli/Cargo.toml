@@ -11,6 +11,11 @@ publish = false
 name = "sop"
 path = "src/main.rs"
 
+[features]
+default = ["sign"]
+# 随安装包发布的命令行不含署名：外部 Agent 也能调用它，签署只归工程师。
+sign = []
+
 [dependencies]
 sop-model.workspace = true
 sop-writer.workspace = true

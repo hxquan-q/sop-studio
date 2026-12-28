@@ -5239,11 +5239,13 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
     }
     let waiting = draw(&[11, 12], None)?;
     assert!(waiting.figures.is_empty(), "没对上的行不能出图");
+    let peek = draw(&[], Some(11))?;
     assert!(
-        draw(&[], Some(11))?
-            .figures
-            .iter()
-            .all(|(artifact, _)| artifact.title.starts_with("候选，待复核"))
+        !peek.figures.is_empty()
+            && peek
+                .figures
+                .iter()
+                .all(|(artifact, _)| artifact.title.starts_with("候选，待复核"))
     );
     assert!(draw(&[], None).is_err() && draw(&[], Some(10)).is_err());
     assert_eq!(
@@ -5414,6 +5416,33 @@ async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Res
         .tool("cad_bom_views", json!({"bomRows": [11]}), true)
         .await?;
     assert_eq!(listed["views"], json!([]));
+
+    // 打开模型后复核结果变了，这次出图作废。
+    let table = studio.api("bom-reviews", None).await?;
+    let data = studio.dir.path().join("studio");
+    let change: sop_model::BomReviewRequest = serde_json::from_value(json!({
+        "verdict": "confirmed", "occurrences": table["rows"][1]["candidates"][0]["occurrences"],
+        "stepSha256": table["stepSha256"], "bomEvidenceSha256": table["rows"][1]["bomEvidenceSha256"], "by": "王工"
+    }))?;
+    let engineer = Actor::Engineer {
+        name: Some("王工".into()),
+    };
+    let changed = sop_server::draw_bom_rows(
+        &Store::open(&data)?,
+        &studio.exe,
+        PROJECT,
+        vec![10, 11],
+        None,
+        Vec::new(),
+        &|stage| {
+            if stage == "出图" {
+                let saved = Store::open(&data)
+                    .and_then(|mut store| store.review_bom_line(PROJECT, 11, &engineer, &change));
+                assert!(saved.is_ok(), "{saved:?}");
+            }
+        },
+    );
+    assert!(changed.is_err_and(|e| e.to_string().contains("复核结果变了")));
     Ok(())
 }
 

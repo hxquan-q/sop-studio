@@ -15,7 +15,7 @@ use super::*;
 use crate::mcp::cad_group::{read_component_occurrences, rollup_nested_targets, union};
 
 /// 每行一种颜色。
-const MAX_ROWS: usize = LABEL_GROUP_COLORS.len();
+pub const MAX_ROWS: usize = LABEL_GROUP_COLORS.len();
 const MAX_CONTEXT: usize = 8;
 /// 每件都逐个列出可见性，再多就超过单次结果的字节上限。
 const MAX_TARGETS: usize = 512;
@@ -100,13 +100,13 @@ impl Args {
             (1..=MAX_ROWS, None) => Selection::Rows(rows),
             _ => {
                 return Err(RenderError::Invalid(format!(
-                    "一次指定 1 至 {MAX_ROWS} 行，或单独看一行的候选"
+                    "bomRows 一次指定 1 至 {MAX_ROWS} 行，或单独用 candidateRow 看一行的候选"
                 )));
             }
         };
         if context.len() > MAX_CONTEXT {
             return Err(RenderError::Invalid(format!(
-                "参照最多指定 {MAX_CONTEXT} 个实例"
+                "context 最多指定 {MAX_CONTEXT} 个实例"
             )));
         }
         Ok(Self {
@@ -586,7 +586,7 @@ fn select<'a>(
             let row = find(*number)?;
             if row.state != BomMatchState::NeedsReview {
                 return Err(RenderError::Invalid(format!(
-                    "第 {number} 行没有待复核的候选；对得上的行直接按行号出图"
+                    "第 {number} 行没有待复核的候选；对得上的行用 bomRows 出图"
                 )));
             }
             let layers = row

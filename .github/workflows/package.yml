@@ -41,7 +41,7 @@ jobs:
 
       - name: Build command line
         run: |
-          cargo build --release --locked -p sop-cli
+          cargo build --release --locked -p sop-cli --no-default-features
           Copy-Item target/release/sop.exe apps/desktop-tauri/src-tauri/binaries/sop-x86_64-pc-windows-msvc.exe
 
       # externalBin 整项覆盖，命令行只在打包时随附，平时构建外壳不需要它。
