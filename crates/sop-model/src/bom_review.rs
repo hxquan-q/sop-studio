@@ -165,3 +165,29 @@ pub struct BomReviewReport {
     pub rows: Vec<BomLineReview>,
     pub unassigned: Vec<UnassignedComponent>,
 }
+
+/// 独立查看器只读选件，不带项目复核的裁定和写入凭据。
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ViewerMaterial {
+    pub bom_row: u32,
+    pub part_no: String,
+    pub drawing_no: Option<String>,
+    pub name: String,
+    pub specification: Option<String>,
+    pub qty_product: Option<Quantity>,
+    pub state: BomMatchState,
+    pub candidates: Vec<BomCandidateGroup>,
+    pub differences: Vec<BomDifference>,
+}
+
+/// 同次导出的只读模型与装配清单。实体数只核对显示文件完整性，不作生产用量。
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ViewerAssembly {
+    pub model: String,
+    pub body_count: usize,
+    pub rows: Vec<ViewerMaterial>,
+}

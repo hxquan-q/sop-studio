@@ -1,0 +1,11 @@
+{
+  "name": "solidcraft-cli",
+  "version": "0.43.0",
+  "upstream": "122f1135701134e609d6a87ed8f47fd69d85ec53",
+  "sourceTree": "bd293839f8cdc66a5fca3e20eea901d61cc74e69",
+  "sha256": "eba334d3e9e015b57ab67db77f57ffeb6d281f1a747c19f1ea38096357d79705",
+  "commands": [
+    { "command": "component.list", "params": {} },
+    { "command": "sop.export_preview", "params": { "out_dir": "preview" } }
+  ]
+}

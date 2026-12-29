@@ -49,6 +49,7 @@ function fixtures(): Plugin {
   };
 }
 
+const viewer = process.env.SOP_VIEWER === "1";
 export default defineConfig({
   base: "./",
   plugins: [react(), tailwindcss(), fixtures()],
@@ -62,9 +63,10 @@ export default defineConfig({
     proxy: { "/api": process.env.SOP_API ?? "http://127.0.0.1:5180" },
   },
   build: {
-    outDir: "dist",
+    outDir: viewer ? "../../.cache/bom-viewer/web" : "dist",
     emptyOutDir: true,
     rollupOptions: {
+      input: viewer ? resolve("viewer.html") : undefined,
       output: {
         manualChunks(id) {
           if (!id.includes("node_modules")) return;
