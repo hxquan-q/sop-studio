@@ -9,7 +9,8 @@ use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sop_model::{BomExportPlan, BomLineReview, BomMatchState};
 use sop_server::{
-    BomFigures, MAX_FIGURE_ROWS, bom_difference_text, draw_bom_rows, export_bom_views,
+    BomFigures, MAX_FIGURE_ROWS, NearTarget, bom_difference_text, draw_bom_rows, export_bom_views,
+    list_bom_neighbours,
 };
 
 use crate::StoreArg;
@@ -29,6 +30,29 @@ pub enum BomCommand {
         #[arg(long, value_enum)]
         state: Option<StateFilter>,
         /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出零件旁边是什么、属于哪行 BOM，用来给同款多件选同一安装位
+    Near {
+        #[command(flatten)]
+        store: StoreArg,
+        /// 项目编号，见 `sop projects`
+        project: String,
+        /// BOM 行号，逐件列出该行认定的全部实例；没对上的行只报差异
+        #[arg(
+            long,
+            required_unless_present = "occurrences",
+            conflicts_with = "occurrences"
+        )]
+        row: Option<u32>,
+        /// 实例路径，用逗号分隔，见 `bom list --json` 的 occurrences
+        #[arg(long, value_delimiter = ',')]
+        occurrences: Vec<String>,
+        /// SolidCraft 命令行程序；不给则用本程序旁边的那一个
+        #[arg(long)]
+        solidcraft: Option<PathBuf>,
+        /// 输出 JSON，另含各件的包围盒
         #[arg(long)]
         json: bool,
     },
@@ -138,6 +162,27 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        BomCommand::Near {
+            store,
+            project,
+            row,
+            occurrences,
+            solidcraft,
+            json,
+        } => {
+            let store = store.open_existing()?;
+            let exe = std::path::absolute(solidcraft.map_or_else(bundled_solidcraft, Ok)?)?;
+            let target = row.map_or(NearTarget::Occurrences(occurrences), NearTarget::Row);
+            let found = list_bom_neighbours(&store, &exe, &project, target, &|stage| {
+                eprintln!("{stage}……");
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&found)?);
+            } else {
+                print_neighbours(&found);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         BomCommand::Export {
             store,
             project,
@@ -209,6 +254,51 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 ExitCode::FAILURE
             })
+        }
+    }
+}
+
+fn print_neighbours(found: &Value) {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    for target in list(&found["targets"]) {
+        println!(
+            "{}  {}",
+            text(&target["occurrence"]),
+            text(&target["component"])
+        );
+        let items = list(&target["items"]);
+        for item in &items {
+            let rows: Vec<String> = list(&item["bomRows"])
+                .iter()
+                .map(|row| {
+                    let flag = match row["matchState"].as_str() {
+                        Some("matched" | "confirmed") => "",
+                        _ => "（待复核）",
+                    };
+                    format!("第{}行 {}{flag}", row["bomRow"], text(&row["name"]))
+                })
+                .collect();
+            let count = item["bomRowCount"].as_u64().unwrap_or_default();
+            println!(
+                "    {}  {}  {}{}",
+                text(&item["occurrence"]),
+                text(&item["component"]),
+                if rows.is_empty() {
+                    "没有 BOM 行".to_owned()
+                } else {
+                    rows.join("、")
+                },
+                if count > rows.len() as u64 {
+                    format!(" 等 {count} 行")
+                } else {
+                    String::new()
+                }
+            );
+        }
+        let total = target["total"].as_u64().unwrap_or_default();
+        if total > items.len() as u64 {
+            println!("    共 {total} 件，只列前 {} 件", items.len());
         }
     }
 }

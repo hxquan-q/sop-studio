@@ -424,7 +424,8 @@ impl Request {
                     "bounds":bounds,"placement":props["placement"],"bodyCount":props["body_count"],
                     "centerOfMass":props["total"]["center_of_mass"],"unmeasuredBodies":props["unmeasured_bodies"]});
                 if nearby {
-                    meta["nearby"] = cad_nearby::run(renderer, &path, origin.claims)?;
+                    meta["nearby"] =
+                        cad_nearby::Places::read(renderer)?.near(&path, origin.claims)?;
                 }
                 meta
             }

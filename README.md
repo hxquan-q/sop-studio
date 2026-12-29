@@ -56,12 +56,15 @@ pnpm --filter @sop-studio/desktop-tauri tauri build
 $store = "$env:APPDATA\io.sopstudio.desktop\store"
 .\sop.exe projects --store $store                                  # 查项目编号
 .\sop.exe bom list --store $store <项目编号> --find <图号或名称>     # 也可以用 --state review 只看待复核
+.\sop.exe bom near --store $store <项目编号> --row 24                # 这一行每一件旁边是什么、属于哪行 BOM
 .\sop.exe bom render --store $store <项目编号> --rows 24,25 --out .\图
 .\sop.exe bom render --store $store <项目编号> --candidate 11 --out .\图
 .\sop.exe bom export --store $store <项目编号> --plan .\图单.json --out .\本次导出
 ```
 
-`bom render` 自动选取整机位置和局部放大。要指定某一处实例、观察方向、爆炸距离或剖切面，用 [`bom export` 按图单批量导出](docs/bom-export.md)。两条命令都不需要启动对话。
+`bom render` 自动选取整机位置和局部放大。要指定某一处实例、观察方向、爆炸距离或剖切面，用 [`bom export` 按图单批量导出](docs/bom-export.md)。这几条命令都不需要启动对话。
+
+Claude Code、Codex、WorkBuddy 等能执行本机命令的 Agent 可以直接调用。把 [`skills/sop-bom-figures`](skills/sop-bom-figures/SKILL.md) 整个目录放进它们的技能目录即可，安装包和免安装包里也有一份，在 `sop.exe` 旁边的 `skills` 目录。Agent 读到的 BOM 内容和图片会发给它所用的模型服务，受控资料能不能这样用由使用者先定。
 
 - `bom render` 只画对得上的行。`bom export` 中只要有一行目标没对上，整批不导出。两者遇到没对上的目标都返回退出码 1。确认和否认只在界面的「项目设置 → 资料」里做。
 - `--candidate` 只看一行待复核的候选，文件名和图名都标明待复核。

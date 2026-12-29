@@ -44,13 +44,13 @@ jobs:
           cargo build --release --locked -p sop-cli --no-default-features
           Copy-Item target/release/sop.exe apps/desktop-tauri/src-tauri/binaries/sop-x86_64-pc-windows-msvc.exe
 
-      # externalBin 整项覆盖，命令行只在打包时随附，平时构建外壳不需要它。
+      # externalBin 整项覆盖，resources 逐项合并。命令行和给外部 Agent 的技能只在打包时随附。
       - name: Build installer
         run: |
           $conf = 'apps/desktop-tauri/src-tauri/tauri.conf.json'
           $bins = @((Get-Content $conf -Raw | ConvertFrom-Json).bundle.externalBin) + 'binaries/sop'
           $extra = Join-Path $env:RUNNER_TEMP 'package.conf.json'
-          @{ bundle = @{ externalBin = $bins } } | ConvertTo-Json -Depth 5 | Set-Content $extra
+          @{ bundle = @{ externalBin = $bins; resources = @{ '../../../skills/' = 'skills/' } } } | ConvertTo-Json -Depth 5 | Set-Content $extra
           pnpm --filter @sop-studio/desktop-tauri tauri build --bundles nsis --config $extra -- --locked
 
       # BUILD-COMMIT 记最后一个改过程序内容的提交，只改 .github 的提交不算。
@@ -67,6 +67,7 @@ jobs:
           Copy-Item "$src/binaries/rebon-x86_64-pc-windows-msvc.exe" "$dir/rebon.exe"
           Copy-Item "$src/binaries/solidcraft-cli-x86_64-pc-windows-msvc.exe" "$dir/solidcraft-cli.exe"
           Copy-Item "$src/binaries/licenses" "$dir/licenses" -Recurse
+          Copy-Item skills "$dir/skills" -Recurse
           Set-Content "$dir/BUILD-COMMIT.txt" $commit -NoNewline
           Compress-Archive $dir "out/$name-portable.zip"
           Copy-Item "$src/target/release/bundle/nsis/*-setup.exe" "out/$name-setup.exe"

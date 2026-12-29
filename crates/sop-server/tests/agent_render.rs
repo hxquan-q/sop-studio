@@ -22,7 +22,7 @@ use sop_model::{
     Actor, AnswerChoice, ChatEvent, ChatMode, DRAFT_LABEL, EventBody, FileRole, JobState, ModelRef,
     Quantity, ToolOutcome, UserMessage,
 };
-use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
+use sop_server::{AppState, ChatConfig, NearTarget, SeatRole, TOKEN_HEADER};
 use sop_store::{FolderCache, SourceFile, Store, scan_folder, sha256_hex};
 use sop_writer::{
     BookView, CellRef, Package, SourceBook, drawing::Drawing, grid::Grid, package, sheet::SheetXml,
@@ -5246,6 +5246,26 @@ async fn nearby_parts_name_the_bom_rows_at_the_same_place() -> Result {
         json!([{"bomRow": 11, "name": "螺钉", "matchState": "needsReview"}])
     );
     assert_eq!(screw["bomRowCount"], 1);
+
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let near =
+        |target| sop_server::list_bom_neighbours(&store, &studio.exe, PROJECT, target, &|_| {});
+    let row = near(NearTarget::Row(10))?;
+    let targets = row["targets"].as_array().ok_or("targets")?;
+    let listed: Vec<_> = targets.iter().map(|t| &t["occurrence"]).collect();
+    assert_eq!(listed, ["2", "5"]);
+    // 和对话里查到的一致。
+    assert_eq!(&targets[0]["items"], &found["nearby"]["items"]);
+    assert_eq!(targets[0]["bounds"], found["bounds"]);
+    let one = near(NearTarget::Occurrences(vec!["5".into()]))?;
+    assert_eq!(one["targets"][0], targets[1]);
+    // 没对上的行不给实例，照列差异。
+    let refused = near(NearTarget::Row(11)).err().ok_or("误放行待复核行")?;
+    assert!(
+        refused.to_string().contains("版次 BOM A，图纸 B"),
+        "{refused}"
+    );
+    assert!(near(NearTarget::Occurrences(vec!["99".into()])).is_err());
     Ok(())
 }
 

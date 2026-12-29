@@ -51,7 +51,7 @@ pub(crate) use cad::SequenceScan;
 pub(crate) mod cad_choice;
 mod cad_group;
 mod cad_inspect;
-mod cad_nearby;
+pub(crate) mod cad_nearby;
 mod cad_placements;
 pub(crate) mod cad_preview;
 mod cad_query;

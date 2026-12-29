@@ -6,7 +6,7 @@ use sop_model::CadCandidateBounds;
 use sop_render::{RenderError, Renderer};
 
 use super::*;
-use cad_preview::bom_views::{part_bounds, placed_bodies, volume};
+use cad_preview::bom_views::{Placed, part_bounds, placed_bodies, volume};
 use cad_preview::{Claims, within};
 
 /// 包围盒相距不超过它（毫米）的算挨着。
@@ -15,43 +15,68 @@ const LISTED: usize = 20;
 /// 腔体可能是许多待复核行的候选，每件只列前几行。
 const ROWS: usize = 3;
 
-pub(super) fn run(
-    renderer: &mut Renderer,
-    target: &str,
-    claims: &Claims,
-) -> Result<Value, RenderError> {
-    let occurrences = cad_group::read_component_occurrences(renderer)?;
-    let placed = placed_bodies(renderer, &occurrences)?;
-    let near = touching(&part_bounds(&placed), target, |path| {
-        claims
-            .rows_of(path)
-            .into_iter()
-            .map(|(_, own)| own)
-            .collect()
-    })
-    .ok_or_else(|| RenderError::Invalid(format!("实例 {target} 没有实体")))?;
-    let items: Vec<Value> = (near.iter().take(LISTED))
-        .map(|(path, share)| {
-            let mut rows: Vec<_> = (claims.rows_of(path).into_iter())
-                .filter(|(_, own)| own == path)
-                .map(|(row, _)| row)
-                .collect();
-            rows.sort_by_key(|row| !row.state.is_settled());
-            let component = (occurrences.iter())
-                .find(|o| o.occurrence_id == *path)
-                .map(|o| o.component_name.as_str());
-            json!({
-                "occurrence": path,
-                "component": component,
-                "insideShare": share,
-                "bomRowCount": rows.len(),
-                "bomRows": rows.iter().take(ROWS).map(|row| json!({
-                    "bomRow": row.bom_row, "name": row.name, "matchState": row.state,
-                })).collect::<Vec<_>>(),
-            })
+/// 整机各零件的位置，读一次可以查多个实例。
+pub(crate) struct Places {
+    occurrences: Vec<sop_ingest::Occurrence>,
+    placed: Placed,
+}
+
+impl Places {
+    pub(crate) fn read(renderer: &mut Renderer) -> Result<Self, RenderError> {
+        let occurrences = cad_group::read_component_occurrences(renderer)?;
+        let placed = placed_bodies(renderer, &occurrences)?;
+        Ok(Self {
+            occurrences,
+            placed,
         })
-        .collect();
-    Ok(json!({"basis": "boundingBox", "total": near.len(), "items": items}))
+    }
+
+    pub(crate) fn component(&self, path: &str) -> Option<&str> {
+        (self.occurrences.iter())
+            .find(|o| o.occurrence_id == path)
+            .map(|o| o.component_name.as_str())
+    }
+
+    /// `bounds` 是 `target` 自己的包围盒，`items` 是挨着它的实例。
+    pub(crate) fn near(&self, target: &str, claims: &Claims) -> Result<Value, RenderError> {
+        let parts = part_bounds(&self.placed);
+        let own = bounds_of(&parts, target)
+            .ok_or_else(|| RenderError::Invalid(format!("实例 {target} 没有实体")))?;
+        let near = touching(&parts, target, &own, |path| {
+            claims
+                .rows_of(path)
+                .into_iter()
+                .map(|(_, own)| own)
+                .collect()
+        });
+        let items: Vec<Value> = (near.iter().take(LISTED))
+            .map(|(path, share, bounds)| {
+                let mut rows: Vec<_> = (claims.rows_of(path).into_iter())
+                    .filter(|(_, own)| own == path)
+                    .map(|(row, _)| row)
+                    .collect();
+                rows.sort_by_key(|row| !row.state.is_settled());
+                json!({
+                    "occurrence": path,
+                    "component": self.component(path),
+                    "insideShare": share,
+                    "bounds": bounds,
+                    "bomRowCount": rows.len(),
+                    "bomRows": rows.iter().take(ROWS).map(|row| json!({
+                        "bomRow": row.bom_row, "name": row.name, "matchState": row.state,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Ok(json!({"basis": "boundingBox", "bounds": own, "total": near.len(), "items": items}))
+    }
+}
+
+fn bounds_of(parts: &BTreeMap<&str, CadCandidateBounds>, root: &str) -> Option<CadCandidateBounds> {
+    (parts.iter())
+        .filter(|(path, _)| within(path, root))
+        .map(|(_, bounds)| *bounds)
+        .reduce(cad_group::union)
 }
 
 /// 和 `target` 挨着的实例，以及自身落在它包围盒里的比例。比例大的在前，相同时小件在前：
@@ -62,15 +87,9 @@ pub(super) fn run(
 fn touching<'a>(
     parts: &BTreeMap<&'a str, CadCandidateBounds>,
     target: &str,
+    own: &CadCandidateBounds,
     claimed: impl Fn(&str) -> Vec<&'a str>,
-) -> Option<Vec<(&'a str, f64)>> {
-    let bounds_of = |root: &str| {
-        (parts.iter())
-            .filter(|(path, _)| within(path, root))
-            .map(|(_, bounds)| *bounds)
-            .reduce(cad_group::union)
-    };
-    let own = bounds_of(target)?;
+) -> Vec<(&'a str, f64, CadCandidateBounds)> {
     let shown: BTreeSet<&str> = (parts.iter())
         .filter(|(path, _)| !within(path, target))
         .filter(|(_, other)| {
@@ -85,8 +104,8 @@ fn touching<'a>(
                 .unwrap_or(path)
         })
         .collect();
-    let mut near: Vec<(&str, f64, f64)> = (shown.into_iter())
-        .filter_map(|path| Some((path, bounds_of(path)?)))
+    let mut near: Vec<(&str, f64, CadCandidateBounds)> = (shown.into_iter())
+        .filter_map(|path| Some((path, bounds_of(parts, path)?)))
         .map(|(path, other)| {
             let share: f64 = (0..3)
                 .map(|i| {
@@ -95,15 +114,14 @@ fn touching<'a>(
                 })
                 .product();
             // 取整后再比，大腔体沾上的一点重叠不能排到贴着的小件前面。
-            (path, (share * 1000.0).round() / 1000.0, volume(&other))
+            (path, (share * 1000.0).round() / 1000.0, other)
         })
         .collect();
-    near.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.total_cmp(&b.2)));
-    Some(
-        near.into_iter()
-            .map(|(path, share, _)| (path, share))
-            .collect(),
-    )
+    near.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(volume(&a.2).total_cmp(&volume(&b.2)))
+    });
+    near
 }
 
 #[cfg(test)]
@@ -131,7 +149,12 @@ mod tests {
                 .collect()
         };
         let near = |target: &str| -> Vec<(&str, f64)> {
-            touching(&parts, target, claimed).unwrap_or_default()
+            let Some(own) = bounds_of(&parts, target) else {
+                return Vec::new();
+            };
+            (touching(&parts, target, &own, claimed).into_iter())
+                .map(|(path, share, _)| (path, share))
+                .collect()
         };
         // 上级 2 也有 BOM 行，不能因此丢掉同组件里的支架。
         assert_eq!(near("2/5"), [("2/4", 0.008), ("1", 0.0)]);
@@ -148,6 +171,6 @@ mod tests {
             outside.contains(&"2/4") && outside.contains(&"2"),
             "{outside:?}"
         );
-        assert!(touching(&parts, "9", claimed).is_none());
+        assert!(bounds_of(&parts, "9").is_none());
     }
 }

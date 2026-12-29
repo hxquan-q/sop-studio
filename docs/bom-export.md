@@ -16,7 +16,14 @@ $report.rows | Format-Table bomRow, name, state, count
 ($report.rows | Where-Object bomRow -eq 2).candidates | Format-List component, occurrences
 ```
 
-`row` 指生产 BOM 的工作表行号。`occurrences` 是该行在 STEP 里的完整实例路径。同款零件有多件时，按工序核对实际位置，不按清单顺序取前几件。
+`row` 指生产 BOM 的工作表行号。`occurrences` 是该行在 STEP 里的完整实例路径。同款零件有多件时，按工序核对实际位置，不按清单顺序取前几件。用 `bom near` 查每一件旁边是什么，选出要画的几行都在的那一处：
+
+```powershell
+.\sop.exe bom near --store $store $project --row 2
+.\sop.exe bom near --store $store $project --occurrences 2/4 --json   # 另含包围盒，可用来定取景中心
+```
+
+挨着按包围盒判断（相距不超过 1 mm），不证明接触或装配关系。没对上的行没有认定的实例，只报差异。
 
 ## 写图单
 
