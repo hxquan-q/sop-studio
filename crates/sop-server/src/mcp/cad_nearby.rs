@@ -73,11 +73,10 @@ impl Places {
         let mut found = json!({
             "basis": "boundingBox", "bounds": own, "total": near.len(), "items": items,
         });
-        let claimed = claims.rows_of(target);
-        if let Some(from) = claimed.iter().map(|(_, own)| *own).max_by_key(|p| p.len()) {
-            found["bomRows"] = (claimed.iter())
-                .filter(|(_, own)| *own == from)
-                .map(|(row, _)| {
+        if let Some((from, rows)) = owners(claims, target) {
+            found["bomRowCount"] = json!(rows.len());
+            found["bomRows"] = (rows.iter().take(ROWS))
+                .map(|row| {
                     let mut out = json!({
                         "bomRow": row.bom_row, "name": row.name, "matchState": row.state,
                     });
@@ -93,6 +92,21 @@ impl Places {
         }
         Ok(found)
     }
+}
+
+/// 最近一级认领 `target` 的实例和那些行，对上的行在前。
+fn owners<'a>(claims: &'a Claims, target: &str) -> Option<(&'a str, Vec<&'a BomLineReview>)> {
+    let claimed = claims.rows_of(target);
+    let from = claimed
+        .iter()
+        .map(|(_, own)| *own)
+        .max_by_key(|own| own.len())?;
+    let mut rows: Vec<_> = (claimed.into_iter())
+        .filter(|(_, own)| *own == from)
+        .map(|(row, _)| row)
+        .collect();
+    rows.sort_by_key(|row| !row.state.is_settled());
+    Some((from, rows))
 }
 
 fn bounds_of(parts: &BTreeMap<&str, CadCandidateBounds>, root: &str) -> Option<CadCandidateBounds> {
@@ -150,6 +164,31 @@ fn touching<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sop_model::BomMatchState::{Matched, NeedsReview};
+
+    #[test]
+    fn a_part_belongs_to_the_rows_of_its_nearest_claimed_level() {
+        let rows = [
+            cad_choice::judged(10, Matched, &["2"]),
+            cad_choice::judged(11, NeedsReview, &["2/5"]),
+            cad_choice::judged(12, Matched, &["2/5"]),
+        ];
+        let claims = Claims::from_rows(
+            &rows,
+            sop_ingest::MatchReport {
+                lines: Vec::new(),
+                unmatched_occurrences: Vec::new(),
+                absorbed: Vec::new(),
+            },
+        );
+        let owned = |path: &str| {
+            owners(&claims, path)
+                .map(|(from, rows)| (from, rows.iter().map(|r| r.bom_row).collect::<Vec<_>>()))
+        };
+        assert_eq!(owned("2/5/1"), Some(("2/5", vec![12, 11])));
+        assert_eq!(owned("2/4"), Some(("2", vec![10])));
+        assert_eq!(owned("3"), None);
+    }
 
     #[test]
     fn neighbours_belong_to_the_nearest_claimed_level() {
