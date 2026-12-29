@@ -45,11 +45,12 @@ impl Claims {
         }))
     }
 
-    /// 把这个实例或它的上级列为候选的 BOM 行，以及行里写的那个实例。
+    /// 把这个实例或它的上级列为候选的 BOM 行，以及行里写的那个实例。一行可能同时列出上下级。
     pub(super) fn rows_of<'a>(&'a self, path: &str) -> Vec<(&'a BomLineReview, &'a str)> {
         let rows = self.0.as_ref().map_or(&[][..], |(rows, _)| rows);
         rows.iter()
-            .filter_map(|row| Some((row, row.occurrences().find(|own| within(path, own))?)))
+            .flat_map(|row| row.occurrences().map(move |own| (row, own)))
+            .filter(|(_, own)| within(path, own))
             .collect()
     }
 
