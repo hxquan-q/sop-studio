@@ -34,13 +34,14 @@ pub(super) fn run(
             })
         })
         .map(|(path, other)| {
-            let share = (0..3)
+            let share: f64 = (0..3)
                 .map(|i| {
                     let shared = other.max[i].min(own.max[i]) - other.min[i].max(own.min[i]);
                     shared.max(0.0) / (other.max[i] - other.min[i]).max(f64::EPSILON)
                 })
                 .product();
-            (share, volume(other), *path)
+            // 取整后再比，大腔体沾上的一点重叠不能排到贴着的小件前面。
+            ((share * 1000.0).round() / 1000.0, volume(other), *path)
         })
         .collect();
     near.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)));
@@ -60,7 +61,7 @@ pub(super) fn run(
         listed.push(json!({
             "occurrence": shown,
             "component": component,
-            "insideShare": (share * 1000.0).round() / 1000.0,
+            "insideShare": share,
             "bomRows": rows.iter().filter(|(_, claimed)| *claimed == shown).map(|(row, _)| json!({
                 "bomRow": row.bom_row, "name": row.name, "matchState": row.state,
             })).collect::<Vec<_>>(),
