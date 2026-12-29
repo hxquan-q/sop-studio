@@ -119,7 +119,7 @@ sop bom render --store <存储> <项目> --rows 24,25 --out <目录> --json
 |---|---|---|
 | `location` | 装在整机哪里 | 放最前，列全后面会用到的行，后面的图沿用它的颜色。只能写 `focus` 和 `context`，自动取景 |
 | `assembly` | 装到什么上面、朝哪边 | 要装的放 `focus`，底座放 `context` |
-| `pair` | 两件怎么贴合 | 至少两件，或一件加 `context`。装好后互相遮住的加 `section` |
+| `pair` | 两件怎么贴合 | 至少两件，或一件加 `context`。装好后互相遮住的加 `section`，这时不带大件 |
 | `exploded` | 先后和叠放次序 | `context` 和 `explode` 必填。`focus` 整体移开、`context` 不动：只想拉开螺钉时，`focus` 只放螺钉，它穿过的零件放 `context` |
 | `prefab` | 预制组件 | 子装配，或要一起展示的几件 |
 | `part` | 单件外形 | 只选一件，不带 `context` |
@@ -132,6 +132,6 @@ sop bom render --store <存储> <项目> --rows 24,25 --out <目录> --json
 - `direction`：`isometric`、`front`、`top`、`right`；`side: "back"` 取反方向。不填时自动避开遮挡。
 - `viewDirection`：从相机指向目标的方向，世界坐标。不能和 `direction`、`side: "back"`、`section` 同用。
 - `framing`：`target` 是画面中心，`distance` 是相机距离，毫米，画面高度约为距离的 0.8 倍。必须同时给 `direction` 或 `viewDirection`。参照是整机腔体时零件会很小，要用它放大，`target` 取 `bom near` 列出的焦点件中心。`distance` 先取画面里要看的那几件总高度或总宽度的 2 倍左右。爆炸图要按移开后的位置取：中心再加移开距离的一半，总高度也加上移开距离。
-- `section`：`origin` 是剖面上一点，`normal` 指向要剖掉的一侧。不能和机位、`framing` 同用，所以不要带大腔体。
+- `section`：`origin` 是剖面上一点，`normal` 指向要剖掉的一侧。观察方向和远近由它决定，不能再给 `direction`、`side: "back"`、`viewDirection` 或 `framing`，所以只放贴合的几件，不带底板、腔体。工程师要在剖面里看到大件时，用最大的 `size` 出图，再把装配处裁出来放大，原图和裁剪图一起交。
 - `explode`：`direction` 是移开的方向，也就是装入方向的反方向；省略时从 `context` 中心指向 `focus` 中心。`distance` 毫米，省略时取焦点件包围盒的对角线长。紧固件沿自身轴线、从钉头一侧退出：用 `near` 的中心和尺寸看螺钉露在被紧固件外面的是哪一端，再打开图核对钉头朝向。斜着装或看不出来时请工程师给方向。移开的样子不代表已验证的装配路径。
 - `size`：`width`、`height` 各 320 至 1600。
