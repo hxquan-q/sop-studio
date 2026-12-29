@@ -19,9 +19,9 @@ pub(super) fn schema() -> Value {
             "kind": {
                 "type": "string",
                 "enum": ["location", "part", "assembly", "pair", "prefab", "exploded", "foolproof"],
-                "description": "location 整机定位，自动取景，只接受 title、focus 和 context；part 单件，只选一件且不带 context；assembly 把要装的件放 focus、底座放 context；pair 装配关系，至少两件，或一件加 context；prefab 预制组件；exploded 爆炸分解，context 和 explode 必填；foolproof 防错细节",
+                "description": "location 整机定位，自动取景，只接受 title、focus 和 context；part 单件，只选一件且不带 context；assembly 把要装的件放 focus、底座放 context；pair 装配关系，至少两件，或一件加 context；prefab 预制组件；exploded 爆炸分解，focus 整体移开、context 不动，context 和 explode 必填；foolproof 防错细节",
             },
-            "title": text("图名，写这张图让操作员看清什么，120 字以内单行"),
+            "title": text("图名，写这张图让操作员看清什么，120 字以内单行；只有 location 带颜色图例，其他图在这里写明各零件的颜色"),
             "focus": {
                 "type": "array", "minItems": 1, "maxItems": MAX_ROWS,
                 "items": object(json!({
@@ -32,7 +32,7 @@ pub(super) fn schema() -> Value {
                     },
                 }), &["row"]),
             },
-            "context": ids("作白模参照的实例完整路径，不能与 focus 重复或互相包含。location 最多 8 个，省略时用整机最大的零件；其他图与 focus 合计最多 128 个"),
+            "context": ids("作白模参照的实例完整路径，不能与 focus 重复或互相包含；本次要装但 BOM 没对上的件不能改放这里。location 最多 8 个，省略时用整机最大的零件；其他图与 focus 合计最多 128 个"),
             "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "固定机位，不填则自动避挡"},
             "side": {"type": "string", "enum": ["front", "back"], "description": "back 取 direction 的反方向"},
             "viewDirection": xyz("观察方向，世界坐标中从相机指向目标；不能与 direction、side=back 或 section 同用"),
@@ -108,11 +108,11 @@ pub(super) async fn execute(state: &AppState, ctx: &Ctx, args: Value) -> ApiResu
                 watch.progress(id, TITLE, done, total, JobState::Running);
             }
         });
-        if let Err(code) = &outcome {
-            handle.finish_figures(Figures::default(), Some(*code));
+        if let Err(stopped) = &outcome {
+            handle.finish_figures(Figures::default(), Some(stopped.code));
         }
         let Some(watch) = watch else { return };
-        let (_, progress) = renders::final_progress(outcome.as_ref().err().copied(), total);
+        let (_, progress) = renders::final_progress(outcome.as_ref().err().map(|e| e.code), total);
         let (done, note) = match outcome {
             Ok(Drawn { views, risky }) => (
                 views,
@@ -120,12 +120,17 @@ pub(super) async fn execute(state: &AppState, ctx: &Ctx, args: Value) -> ApiResu
                     "- 图单 {id} 出了 {views}/{total} 张，其中 {risky} 张有风险或警告。用 render_status 取回并逐张核图。"
                 ),
             ),
-            Err(code) => (
+            Err(Stopped { code, listed }) => (
                 0,
                 format!(
-                    "- 图单 {id} {}：{} 用 render_status 查看每张的原因。",
+                    "- 图单 {id} {}：{}。{}",
                     code.caption(),
-                    code.reason()
+                    code.reason(),
+                    if listed {
+                        "用 render_status 查看每张的原因。"
+                    } else {
+                        ""
+                    }
                 ),
             ),
         };
@@ -148,6 +153,21 @@ struct Drawn {
     risky: usize,
 }
 
+/// 一张都没归档。`listed` 为真时每张都有各自的原因可查。
+struct Stopped {
+    code: RenderFailureCode,
+    listed: bool,
+}
+
+impl From<RenderFailureCode> for Stopped {
+    fn from(code: RenderFailureCode) -> Self {
+        Self {
+            code,
+            listed: false,
+        }
+    }
+}
+
 struct Work {
     app: AppState,
     ctx: Ctx,
@@ -159,7 +179,7 @@ struct Work {
 
 impl Work {
     /// 单张没画成只记下原因，其他图照出。图纸或复核结论变了、作业取消时一张都不归档。
-    fn run(self, mut batch: Batch, drawn: &dyn Fn(u32)) -> Result<Drawn, RenderFailureCode> {
+    fn run(self, mut batch: Batch, drawn: &dyn Fn(u32)) -> Result<Drawn, Stopped> {
         let mut figures = Figures::default();
         let mut images = Vec::new();
         let mut engine = None;
@@ -176,7 +196,8 @@ impl Work {
                 &self.work_dir,
                 &|stage| self.job.stage(stage),
                 &|| self.job.cancelled(),
-            )?;
+            )
+            .map_err(RenderFailureCode::from)?;
             for (index, view) in (1..).zip(std::mem::take(&mut batch.views)) {
                 self.check()?;
                 let title = view.title.clone();
@@ -204,9 +225,10 @@ impl Work {
             }
         }
         if images.is_empty() {
+            self.check()?;
             let code = engine.unwrap_or(RenderFailureCode::EngineRejected);
             self.job.finish_figures(figures, Some(code));
-            return Err(code);
+            return Err(Stopped { code, listed: true });
         }
         let mut store = (self.app.store)
             .lock()

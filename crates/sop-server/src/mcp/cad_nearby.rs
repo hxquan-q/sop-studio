@@ -1,5 +1,8 @@
 //! 按位置找出和一件零件挨着的其他零件，用来在同款多件里选同一安装位。
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use sop_model::CadCandidateBounds;
 use sop_render::{RenderError, Renderer};
 
 use super::*;
@@ -9,8 +12,9 @@ use cad_preview::{Claims, within};
 /// 包围盒相距不超过它（毫米）的算挨着。
 const NEAR_MM: f64 = 1.0;
 const LISTED: usize = 20;
+/// 腔体可能是许多待复核行的候选，每件只列前几行。
+const ROWS: usize = 3;
 
-/// 自身落在目标包围盒里的比例大的排在前面，比例相同时小件在前：穿在目标里的螺钉、垫片先列，大腔体在后。
 pub(super) fn run(
     renderer: &mut Renderer,
     target: &str,
@@ -18,21 +22,71 @@ pub(super) fn run(
 ) -> Result<Value, RenderError> {
     let occurrences = cad_group::read_component_occurrences(renderer)?;
     let placed = placed_bodies(renderer, &occurrences)?;
-    let parts = part_bounds(&placed);
-    let own = parts
-        .iter()
-        .filter(|(path, _)| within(path, target))
-        .map(|(_, bounds)| *bounds)
-        .reduce(cad_group::union)
-        .ok_or_else(|| RenderError::Invalid(format!("实例 {target} 没有实体")))?;
-    let mut near: Vec<(f64, f64, &str)> = parts
-        .iter()
+    let near = touching(&part_bounds(&placed), target, |path| {
+        claims
+            .rows_of(path)
+            .into_iter()
+            .map(|(_, own)| own)
+            .collect()
+    })
+    .ok_or_else(|| RenderError::Invalid(format!("实例 {target} 没有实体")))?;
+    let items: Vec<Value> = (near.iter().take(LISTED))
+        .map(|(path, share)| {
+            let mut rows: Vec<_> = (claims.rows_of(path).into_iter())
+                .filter(|(_, own)| own == path)
+                .map(|(row, _)| row)
+                .collect();
+            rows.sort_by_key(|row| !row.state.is_settled());
+            let component = (occurrences.iter())
+                .find(|o| o.occurrence_id == *path)
+                .map(|o| o.component_name.as_str());
+            json!({
+                "occurrence": path,
+                "component": component,
+                "insideShare": share,
+                "bomRowCount": rows.len(),
+                "bomRows": rows.iter().take(ROWS).map(|row| json!({
+                    "bomRow": row.bom_row, "name": row.name, "matchState": row.state,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(json!({"basis": "boundingBox", "total": near.len(), "items": items}))
+}
+
+/// 和 `target` 挨着的实例，以及自身落在它包围盒里的比例。比例大的在前，相同时小件在前：
+/// 穿在目标里的螺钉、垫片先列，大腔体在后。
+///
+/// 零件归到最近一级有 BOM 行认定的实例（`claimed` 给出包含该零件的这些实例）；
+/// 那一级也包含目标时，它不是邻件，列零件本身。
+fn touching<'a>(
+    parts: &BTreeMap<&'a str, CadCandidateBounds>,
+    target: &str,
+    claimed: impl Fn(&str) -> Vec<&'a str>,
+) -> Option<Vec<(&'a str, f64)>> {
+    let bounds_of = |root: &str| {
+        (parts.iter())
+            .filter(|(path, _)| within(path, root))
+            .map(|(_, bounds)| *bounds)
+            .reduce(cad_group::union)
+    };
+    let own = bounds_of(target)?;
+    let shown: BTreeSet<&str> = (parts.iter())
         .filter(|(path, _)| !within(path, target))
         .filter(|(_, other)| {
             (0..3).all(|i| {
                 other.min[i] <= own.max[i] + NEAR_MM && own.min[i] <= other.max[i] + NEAR_MM
             })
         })
+        .map(|(path, _)| {
+            (claimed(path).into_iter())
+                .filter(|root| !within(target, root))
+                .max_by_key(|root| root.len())
+                .unwrap_or(path)
+        })
+        .collect();
+    let mut near: Vec<(&str, f64, f64)> = (shown.into_iter())
+        .filter_map(|path| Some((path, bounds_of(path)?)))
         .map(|(path, other)| {
             let share: f64 = (0..3)
                 .map(|i| {
@@ -41,33 +95,59 @@ pub(super) fn run(
                 })
                 .product();
             // 取整后再比，大腔体沾上的一点重叠不能排到贴着的小件前面。
-            ((share * 1000.0).round() / 1000.0, volume(other), *path)
+            (path, (share * 1000.0).round() / 1000.0, volume(&other))
         })
         .collect();
-    near.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)));
-    let mut listed: Vec<Value> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for (share, _, path) in near {
-        let rows = claims.rows_of(path);
-        // BOM 行对到子装配时，写它认定的那个实例，不写里面的零件。
-        let shown = rows.first().map_or(path, |(_, claimed)| *claimed);
-        if within(target, shown) || !seen.insert(shown) {
-            continue;
-        }
-        let component = occurrences
-            .iter()
-            .find(|o| o.occurrence_id == shown)
-            .map(|o| o.component_name.as_str());
-        listed.push(json!({
-            "occurrence": shown,
-            "component": component,
-            "insideShare": share,
-            "bomRows": rows.iter().filter(|(_, claimed)| *claimed == shown).map(|(row, _)| json!({
-                "bomRow": row.bom_row, "name": row.name, "matchState": row.state,
-            })).collect::<Vec<_>>(),
-        }));
+    near.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.total_cmp(&b.2)));
+    Some(
+        near.into_iter()
+            .map(|(path, share, _)| (path, share))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbours_belong_to_the_nearest_claimed_level() {
+        let cube = |x: f64, size: f64| CadCandidateBounds {
+            min: [x, 0.0, 0.0],
+            max: [x + size, size, size],
+        };
+        // 组件 2 里有支架 2/4、穿在支架里的螺钉 2/5 和没有 BOM 行的 2/6；3 是只有上级有 BOM 行的外购件。
+        let parts = BTreeMap::from([
+            ("1", cube(0.0, 100.0)),
+            ("2/4", cube(10.0, 10.0)),
+            ("2/5", cube(12.0, 2.0)),
+            ("2/6", cube(20.0, 5.0)),
+            ("3/1", cube(18.0, 1.0)),
+            ("3/2", cube(19.0, 20.0)),
+        ]);
+        let claimed = |path: &str| -> Vec<&'static str> {
+            (["1", "2", "2/4", "2/5", "3"].into_iter())
+                .filter(|root| within(path, root))
+                .collect()
+        };
+        let near = |target: &str| -> Vec<(&str, f64)> {
+            touching(&parts, target, claimed).unwrap_or_default()
+        };
+        // 上级 2 也有 BOM 行，不能因此丢掉同组件里的支架。
+        assert_eq!(near("2/5"), [("2/4", 0.008), ("1", 0.0)]);
+        // 外购件按整体算比例，里面的小件整个落在支架里也不排到螺钉前面。
+        let bracket = near("2/4");
+        assert_eq!(bracket[0], ("2/5", 1.0));
+        assert_eq!(
+            bracket.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
+            ["2/5", "3", "1", "2/6"]
+        );
+        // 从组件外面查，里面的零件各列各的，没有自己 BOM 行的归到组件。
+        let outside: Vec<&str> = near("3").into_iter().map(|(path, _)| path).collect();
+        assert!(
+            outside.contains(&"2/4") && outside.contains(&"2"),
+            "{outside:?}"
+        );
+        assert!(touching(&parts, "9", claimed).is_none());
     }
-    let total = listed.len();
-    listed.truncate(LISTED);
-    Ok(json!({"basis": "boundingBox", "total": total, "items": listed}))
 }

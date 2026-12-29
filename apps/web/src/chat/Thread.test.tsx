@@ -322,7 +322,7 @@ it("图单只出了一部分时报实际张数，全部没出时不让人去核�
   expect(shown({ kind: "completed" }, 3)).toContain("已出 3/4 张");
   expect(shown({ kind: "completed" }, 4)).toContain("已完成");
   const failed = shown({ kind: "failed", message: "合成错误" }, 0);
-  expect(failed).toContain("图片没有保存");
+  expect(failed).toContain("未确认出图结果");
   expect(failed).not.toContain("工序页");
 });
 

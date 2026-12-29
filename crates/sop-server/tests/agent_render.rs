@@ -5245,6 +5245,7 @@ async fn nearby_parts_name_the_bom_rows_at_the_same_place() -> Result {
         screw["bomRows"],
         json!([{"bomRow": 11, "name": "螺钉", "matchState": "needsReview"}])
     );
+    assert_eq!(screw["bomRowCount"], 1);
     Ok(())
 }
 

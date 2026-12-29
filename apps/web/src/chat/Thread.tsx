@@ -646,7 +646,7 @@ function Job({ jobKey, ctx }: { jobKey: string; ctx: ThreadContext }) {
       </div>}
       {phase === "rejected" && <p className="pl-6 text-xs text-destructive wrap-anywhere" role="alert">未收到取消请求确认。请核对作业状态后再试。</p>}
       {job.state.kind === "failed" && <p className="pl-6 text-xs text-destructive wrap-anywhere">
-        {jobId.startsWith("render-plan-") ? "图片没有保存。请核对 BOM 复核结论和选件后重新出图。"
+        {jobId.startsWith("render-plan-") ? "未确认出图结果。请先核对对话里的图片，再决定是否重试。"
           : render ? "未确认出图结果。请先核对工序页，再决定是否重试。" : "无法确认作业结果。请先核对资料。"}
       </p>}
     </div>
