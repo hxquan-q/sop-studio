@@ -52,7 +52,7 @@ pub enum BomCommand {
         /// SolidCraft 命令行程序；不给则用本程序旁边的那一个
         #[arg(long)]
         solidcraft: Option<PathBuf>,
-        /// 输出 JSON，另含各件的包围盒
+        /// 输出 JSON
         #[arg(long)]
         json: bool,
     },
@@ -282,15 +282,25 @@ fn print_neighbours(found: &Value) {
         };
         named.join("、") + &more
     };
+    let place = |part: &Value| {
+        let at = |end: &str, i: usize| part["bounds"][end][i].as_f64().unwrap_or_default();
+        let each = |f: &dyn Fn(usize) -> f64| [0, 1, 2].map(|i| format!("{:.1}", f(i)));
+        format!(
+            "中心 {}，尺寸 {}",
+            each(&|i| (at("min", i) + at("max", i)) / 2.0).join(","),
+            each(&|i| at("max", i) - at("min", i)).join("×")
+        )
+    };
     for target in list(&found["targets"]) {
         let from = target["bomRowsFrom"].as_str();
         println!(
-            "{}  {}  {}{}",
+            "{}  {}  {}{}  {}",
             text(&target["occurrence"]),
             text(&target["component"]),
             from.map(|path| format!("上级 {path}："))
                 .unwrap_or_default(),
-            owners(&target)
+            owners(&target),
+            place(&target)
         );
         for row in list(&target["bomRows"]) {
             if let Some(differences) = row["differences"].as_str() {
@@ -303,10 +313,11 @@ fn print_neighbours(found: &Value) {
         }
         for item in &items {
             println!(
-                "    {}  {}  {}",
+                "    {}  {}  {}  {}",
                 text(&item["occurrence"]),
                 text(&item["component"]),
-                owners(item)
+                owners(item),
+                place(item)
             );
         }
         let total = target["total"].as_u64().unwrap_or_default();

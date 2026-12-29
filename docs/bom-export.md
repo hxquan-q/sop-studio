@@ -20,10 +20,10 @@ $report.rows | Format-Table bomRow, name, state, count
 
 ```powershell
 .\sop.exe bom near --store $store $project --row 2
-.\sop.exe bom near --store $store $project --occurrences 2/4 --json   # 另含包围盒，可用来定取景中心
+.\sop.exe bom near --store $store $project --occurrences 2/4
 ```
 
-挨着按包围盒判断（相距不超过 1 mm），不证明接触或装配关系。没对上的行没有认定的实例，只报差异。
+每件附包围盒的中心和尺寸（世界坐标，毫米），可用来定取景中心。挨着按包围盒判断（相距不超过 1 mm），不证明接触或装配关系。没对上的行没有认定的实例，只报差异。
 
 ## 写图单
 
