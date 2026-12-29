@@ -158,10 +158,10 @@ it("只在同项目、同轮有真实生成回执及归档时显示可定位的�
   expect(screen.queryByRole("link", { name: /^查看修订/ })).not.toBeInTheDocument();
 });
 
-it("单次工具调用的文字状态从真实回执变化，调用成功不把出图作业当成完成", () => {
+it.each(["render", "cad_bom_export"])("%s 的文字状态从真实回执变化，调用成功不把出图作业当成完成", (tool) => {
   const initial = [
     event(1, { kind: "turnStarted", message: { text: "安排配图", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
-    event(2, { kind: "toolCall", callId: "c", tool: "render", title: "安排合成配图", input: "{}" }),
+    event(2, { kind: "toolCall", callId: "c", tool, title: "安排合成配图", input: "{}" }),
   ];
   const ctx = (tail: ChatEvent[] = []) => context(replay([...initial, ...tail]), { cid: "c1" });
   const view = (context: ThreadContext) => <MessageScrollerProvider><Thread ctx={context} /></MessageScrollerProvider>;

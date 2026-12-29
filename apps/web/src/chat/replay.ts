@@ -205,7 +205,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
             }
           }
           // 旧服务没有结构化出图回执；不读取 output 来猜作业身份。
-          if (call.tool === "render" && body.outcome.kind === "ok" && "renderJobId" in body &&
+          if ((call.tool === "render" || call.tool === "cad_bom_export") && body.outcome.kind === "ok" && "renderJobId" in body &&
               typeof body.renderJobId === "string" && /^render-[a-zA-Z0-9_-]{1,100}$/.test(body.renderJobId)) {
             call.renderJobId = body.renderJobId;
           }

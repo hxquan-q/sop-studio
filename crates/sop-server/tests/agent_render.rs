@@ -5219,6 +5219,159 @@ fn bom_view_studio() -> Result<Studio> {
 }
 
 #[tokio::test]
+async fn a_chat_bom_plan_draws_in_the_background_and_archives_the_same_figures_as_the_cli() -> Result
+{
+    let studio = bom_view_studio()?;
+    let archived = async || -> Result<Vec<Value>> {
+        let shown = studio.api("artifacts", None).await?;
+        Ok(shown.as_array().cloned().unwrap_or_default())
+    };
+    let refused = studio
+        .tool(
+            "cad_bom_export",
+            json!({"views": [
+                {"kind": "location", "title": "位置", "focus": [{"row": 10}]},
+                {"kind": "part", "title": "螺钉", "focus": [{"row": 11}]}
+            ]}),
+            false,
+        )
+        .await?;
+    let refused = refused.as_str().ok_or("refusal")?;
+    assert!(
+        refused.contains("第 2 张图") && refused.contains("版次 BOM A，图纸 B"),
+        "{refused}"
+    );
+    assert!(
+        studio
+            .events()?
+            .iter()
+            .all(|event| !matches!(event.body, EventBody::Job { .. })),
+        "整份拒绝时不能留下作业"
+    );
+
+    let plan = json!({"views": [
+        {"kind": "location", "title": "支架位置", "focus": [{"row": 10}]},
+        {"kind": "part", "title": "支架外形", "focus": [{"row": 10, "occurrences": ["2"]}]},
+        {"kind": "assembly", "title": "支架装在底板上", "focus": [{"row": 10}], "context": ["1"]},
+        {"kind": "assembly", "title": "两处支架", "focus": [{"row": 10}]}
+    ]});
+    let queued = studio.tool("cad_bom_export", plan.clone(), true).await?;
+    assert_eq!(queued["total"], 4);
+    let id = queued["jobId"].as_str().ok_or("job id")?;
+    let done = studio.finish(&queued["jobId"], 30).await?;
+    assert_eq!(done["state"]["kind"], "done", "{done}");
+    // 两处支架相距太远，这张画不成，其他图照出。
+    let failed = &done["failed"];
+    assert_eq!(failed.as_array().map(Vec::len), Some(1), "{done}");
+    assert_eq!(failed[0]["index"], 4);
+    assert!(
+        failed[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("2 处互不挨着（2、5）")),
+        "{done}"
+    );
+    assert_eq!(done["next"], Value::Null);
+    let views = done["views"].as_array().ok_or("views")?;
+    assert_eq!(views.len(), 3, "{done}");
+    assert_eq!(done["manualImageReviewRequired"], true);
+    assert_eq!(views[1]["rows"][0]["count"], 1);
+    assert_eq!(views[1]["reuse"]["focus"][0]["occurrence"], "2");
+    let last = studio
+        .tool("render_status", json!({"jobId": id, "offset": 2}), true)
+        .await?;
+    assert_eq!(last["views"], json!([views[2]]));
+    assert_eq!(
+        studio.job_events(id).await?,
+        [
+            (0, 4, JobState::Running),
+            (1, 4, JobState::Running),
+            (2, 4, JobState::Running),
+            (3, 4, JobState::Running),
+            (4, 4, JobState::Running),
+            (3, 4, JobState::Completed)
+        ]
+    );
+    let kept = archived().await?;
+    for view in views {
+        assert!(
+            kept.iter().any(|item| item["sha256"] == view["sha256"]),
+            "{view}"
+        );
+    }
+    let (_, listed) = studio
+        .request(Method::GET, "/api/renders", None, false)
+        .await?;
+    assert_eq!(serde_json::from_slice::<Value>(&listed)?, json!([]));
+
+    let mut plan = plan;
+    let _ = plan["views"].as_array_mut().and_then(Vec::pop);
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let manifest = sop_server::export_bom_views(
+        &store,
+        &studio.exe,
+        PROJECT,
+        serde_json::from_value(plan)?,
+        &studio.dir.path().join("cli"),
+        &|_| {},
+    )?;
+    for (view, direct) in views
+        .iter()
+        .zip(manifest["views"].as_array().ok_or("manifest")?)
+    {
+        assert_eq!(view["sha256"], direct["sha256"]);
+        assert_eq!(view["risks"], direct["risks"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_chat_bom_plan_archives_nothing_once_cancelled_or_reviewed_again() -> Result {
+    let studio = bom_view_studio()?;
+    let hold = studio.dir.path().join("rpc.hold");
+    let entered = studio.dir.path().join("rpc.entered");
+    let start = async || -> Result<Value> {
+        let _ = fs::remove_file(&entered);
+        fs::write(&hold, b"")?;
+        let queued = studio
+            .tool(
+                "cad_bom_export",
+                json!({"views": [{"kind": "part", "title": "支架", "focus": [{"row": 10, "occurrences": ["2"]}]}]}),
+                true,
+            )
+            .await?;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(queued["jobId"].clone())
+    };
+
+    let id = start().await?;
+    let path = format!("/api/renders/{}", id.as_str().ok_or("job id")?);
+    let (status, _) = studio.request(Method::DELETE, &path, None, false).await?;
+    assert_eq!(status, StatusCode::OK);
+    fs::remove_file(&hold)?;
+    let events = studio.job_events(id.as_str().ok_or("job id")?).await?;
+    assert_eq!(events.last(), Some(&(0, 1, JobState::Cancelled)));
+
+    let id = start().await?;
+    let table = studio.api("bom-reviews", None).await?;
+    let decision = json!({
+        "verdict": "confirmed", "occurrences": table["rows"][1]["candidates"][0]["occurrences"],
+        "stepSha256": table["stepSha256"], "bomEvidenceSha256": table["rows"][1]["bomEvidenceSha256"], "by": "王工"
+    });
+    studio.api("bom-reviews/11", Some(&decision)).await?;
+    fs::remove_file(&hold)?;
+    let stale = studio.finish(&id, 30).await?;
+    assert_eq!(stale["state"]["code"], "selectionChanged", "{stale}");
+    assert_eq!(stale["views"], json!([]));
+    assert_eq!(studio.api("artifacts", None).await?, json!([]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn cad_bom_views_draws_only_the_rows_that_match_or_were_confirmed() -> Result {
     let studio = bom_view_studio()?;
     let mixed = studio

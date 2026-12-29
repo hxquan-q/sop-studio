@@ -1,0 +1,339 @@
+//! 按图单在后台出一批装配图。核对和画法与 `sop bom export` 相同；图归档到对话，不挂工序。
+
+use sop_model::{BomExportPlan, JobState};
+use sop_render::RenderError;
+
+use super::*;
+use crate::bom_export::Batch;
+use crate::renders::{Figures, JobHandle, RenderFailureCode, RenderJob};
+use cad_preview::bom_views::MAX_ROWS;
+
+const TITLE: &str = "按图单出装配图";
+/// 一张图最多列这么多件没看清的零件。
+const MAX_UNCLEAR: usize = 20;
+
+pub(super) fn schema() -> Value {
+    let xyz = |description: &str| json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": description});
+    let view = object(
+        json!({
+            "kind": {
+                "type": "string",
+                "enum": ["location", "part", "assembly", "pair", "prefab", "exploded", "foolproof"],
+                "description": "location 整机定位，自动取景，只接受 title、focus 和 context；part 单件，只选一件且不带 context；assembly 把要装的件放 focus、底座放 context；pair 装配关系，至少两件，或一件加 context；prefab 预制组件；exploded 爆炸分解，context 和 explode 必填；foolproof 防错细节",
+            },
+            "title": text("图名，写这张图让操作员看清什么，120 字以内单行"),
+            "focus": {
+                "type": "array", "minItems": 1, "maxItems": MAX_ROWS,
+                "items": object(json!({
+                    "row": {"type": "integer", "minimum": 1, "description": "生产 BOM 行号，每行只写一项"},
+                    "occurrences": {
+                        "type": "array", "minItems": 1, "items": {"type": "string"},
+                        "description": "本图要画的实例完整路径，取自该行认定的实例；省略时画整行全部实例",
+                    },
+                }), &["row"]),
+            },
+            "context": ids("作白模参照的实例完整路径，不能与 focus 重复或互相包含。location 最多 8 个，省略时用整机最大的零件；其他图与 focus 合计最多 128 个"),
+            "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "固定机位，不填则自动避挡"},
+            "side": {"type": "string", "enum": ["front", "back"], "description": "back 取 direction 的反方向"},
+            "viewDirection": xyz("观察方向，世界坐标中从相机指向目标；不能与 direction、side=back 或 section 同用"),
+            "framing": object(json!({
+                "target": xyz("画面中心，世界坐标，毫米"),
+                "distance": {"type": "number", "exclusiveMinimum": 0, "description": "相机到中心的距离，毫米；视口高度为它的 0.8 倍"},
+            }), &["target", "distance"]),
+            "section": object(json!({
+                "origin": xyz("剖切面上的一点，世界坐标，毫米"),
+                "normal": xyz("剖切面法向，指向要剖掉的一侧"),
+            }), &["origin", "normal"]),
+            "explode": object(json!({
+                "direction": xyz("焦点件移开的方向，世界坐标，取装入方向的反方向；省略时从 context 中心指向 focus 中心"),
+                "distance": {"type": "number", "exclusiveMinimum": 0, "description": "移开的距离，毫米；省略时取焦点件最大的包围盒对角线长"},
+            }), &[]),
+            "size": object(json!({
+                "width": {"type": "integer", "minimum": 320, "maximum": 1600},
+                "height": {"type": "integer", "minimum": 320, "maximum": 1600},
+            }), &["width", "height"]),
+        }),
+        &["kind", "title", "focus"],
+    );
+    object(
+        json!({"views": {
+            "type": "array", "minItems": 1, "maxItems": 16, "items": view,
+            "description": "按出图顺序列出；定位图放在对应局部图前面，后面的图沿用它给各行的颜色",
+        }}),
+        &["views"],
+    )
+}
+
+/// 核对整份图单，通过后交给后台出图。
+pub(super) async fn execute(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let plan: BomExportPlan = serde_json::from_value(args)
+        .map_err(|e| ApiError::bad_request(format!("图单不对：{e}")))?;
+    let exe = state
+        .solidcraft
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("本机没有配置 SolidCraft，无法出图"))?;
+    let project = ctx.project()?.to_owned();
+    let (id, scope) = (project.clone(), ctx.clone());
+    let (batch, work_dir) = with_store(state, move |store| {
+        scope.still_open(store)?;
+        let batch =
+            Batch::load(store, &id, plan).map_err(|e| match e.downcast::<StoreError>() {
+                Ok(error) => *error,
+                Err(error) => StoreError::Invalid(error.to_string()),
+            })?;
+        Ok((batch, renders::work_dir(store)))
+    })
+    .await?;
+    let total = batch.views.len() as u32;
+    let watch = (state.chat.as_ref())
+        .map(|chat| chat.job_watch(state, &ctx.cid, &ctx.turn_id))
+        .transpose()?;
+    let turn = Some(ctx.turn_id.clone());
+    let (handle, job) = JobHandle::register(&state.renders, &project, None, Vec::new(), turn)?;
+    if let Some(watch) = &watch {
+        watch.progress(&job.id, TITLE, 0, total, JobState::Running);
+    }
+    let work = Work {
+        app: state.clone(),
+        ctx: ctx.clone(),
+        project,
+        exe,
+        work_dir,
+        job: handle.clone(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let id = &handle.id;
+        let outcome = work.run(batch, &|done| {
+            if let Some(watch) = &watch {
+                watch.progress(id, TITLE, done, total, JobState::Running);
+            }
+        });
+        if let Err(code) = &outcome {
+            handle.finish_figures(Figures::default(), Some(*code));
+        }
+        let Some(watch) = watch else { return };
+        let (_, progress) = renders::final_progress(outcome.as_ref().err().copied(), total);
+        let (done, note) = match outcome {
+            Ok(Drawn { views, risky }) => (
+                views,
+                format!(
+                    "- 图单 {id} 出了 {views}/{total} 张，其中 {risky} 张有风险提示。用 render_status 取回并逐张核图。"
+                ),
+            ),
+            Err(code) => (
+                0,
+                format!("- 图单 {id} {}：{}", code.caption(), code.reason()),
+            ),
+        };
+        watch.progress(id, TITLE, done, total, progress);
+        watch.finish(note);
+    });
+    Ok(Output {
+        render_job_id: Some(job.id.clone()),
+        ..Output::json(json!({
+            "jobId": job.id,
+            "state": job.state,
+            "total": total,
+            "note": "图单已核对，正在后台逐张出图，首次打开整机模型可能很慢。收到完成通知后用 render_status 取回，不要轮询",
+        }))
+    })
+}
+
+struct Drawn {
+    views: u32,
+    risky: usize,
+}
+
+struct Work {
+    app: AppState,
+    ctx: Ctx,
+    project: String,
+    exe: PathBuf,
+    work_dir: PathBuf,
+    job: JobHandle,
+}
+
+impl Work {
+    /// 单张没画成只记下原因，其他图照出。图纸或复核结论变了、作业取消时一张都不归档。
+    fn run(self, mut batch: Batch, drawn: &dyn Fn(u32)) -> Result<Drawn, RenderFailureCode> {
+        let mut figures = Figures::default();
+        let mut images = Vec::new();
+        {
+            let mut slot = (self.app.render_session.session)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.check()?;
+            let open = renders::acquire(
+                &mut slot,
+                &self.exe,
+                &batch.step,
+                &batch.sha256,
+                &self.work_dir,
+                &|stage| self.job.stage(stage),
+                &|| self.job.cancelled(),
+            )?;
+            for (index, view) in (1..).zip(std::mem::take(&mut batch.views)) {
+                self.check()?;
+                let title = view.title.clone();
+                let result = if open.renderer.is_broken() {
+                    Err(RenderFailureCode::EngineUnavailable.reason().to_owned())
+                } else {
+                    self.job.stage(&format!("第 {index} 张图：{title}"));
+                    view.draw(&mut open.renderer, batch.origin(&self.project))
+                        .map_err(failure_text)
+                };
+                match result {
+                    Ok((meta, artifact, png)) => {
+                        figures.views.push(brief(index, &meta));
+                        images.push((artifact, png));
+                    }
+                    Err(reason) => figures
+                        .failed
+                        .push(json!({"index": index, "title": title, "reason": reason})),
+                }
+                drawn(index);
+            }
+        }
+        if images.is_empty() {
+            let code = RenderFailureCode::EngineRejected;
+            self.job.finish_figures(figures, Some(code));
+            return Err(code);
+        }
+        let mut store = (self.app.store)
+            .lock()
+            .map_err(|_| RenderFailureCode::StorageUnavailable)?;
+        // 取消和归档共用存储锁，不会取消成功后又冒出图来。
+        self.check()?;
+        (self.ctx.still_open(&store)).map_err(|_| RenderFailureCode::TurnStopped)?;
+        batch.verify(&store, &self.project)?;
+        store
+            .atomic(|store| {
+                for (artifact, png) in images {
+                    store.stage_artifact(&artifact, &png)?;
+                    store.append_event(
+                        &self.ctx.cid,
+                        Some(&self.ctx.turn_id),
+                        &self.ctx.actor,
+                        EventBody::Artifact { artifact },
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(|_| RenderFailureCode::StorageUnavailable)?;
+        let outcome = Drawn {
+            views: figures.views.len() as u32,
+            risky: (figures.views.iter())
+                .filter(|view| view["risks"].as_array().is_some_and(|r| !r.is_empty()))
+                .count(),
+        };
+        self.job.finish_figures(figures, None);
+        Ok(outcome)
+    }
+
+    fn check(&self) -> Result<(), RenderFailureCode> {
+        self.job.cancelled().map_or(Ok(()), Err)
+    }
+}
+
+/// 引擎的 stderr 和临时路径不进入对话，只有出图要求本身的问题照实说明。
+fn failure_text(error: Box<dyn std::error::Error>) -> String {
+    match error.downcast::<RenderError>() {
+        Ok(error) => match *error {
+            RenderError::Invalid(reason) => reason,
+            error => RenderFailureCode::from(error).reason().to_owned(),
+        },
+        Err(error) => error.to_string(),
+    }
+}
+
+/// 交给 Agent 核图用的一项：看清的件只计数，没看清的才列出路径。
+fn brief(index: u32, meta: &Value) -> Value {
+    let mut view = json!({"index": index});
+    for key in [
+        "kind",
+        "title",
+        "sha256",
+        "image",
+        "composition",
+        "risks",
+        "warnings",
+        "explode",
+        "retake",
+        "reuse",
+    ] {
+        if !meta[key].is_null() {
+            view[key] = meta[key].clone();
+        }
+    }
+    let items = |key: &str| meta[key].as_array().into_iter().flatten();
+    view["rows"] = items("focus")
+        .map(|row| {
+            json!({
+                "row": row["row"], "name": row["name"], "state": row["state"],
+                "count": row["occurrences"].as_array().map_or(0, Vec::len),
+            })
+        })
+        .collect();
+    // 定位图逐件数过像素，局部图看有没有命中表面、被谁挡住。
+    let mut unclear: Vec<Value> = items("instances")
+        .filter(|part| match part["visible"].as_bool() {
+            Some(visible) => !visible,
+            None => part["surfaceHit"].is_null() || part.get("blockedBy").is_some(),
+        })
+        .map(|part| json!({"occurrence": part["occurrence"], "blockedBy": part["blockedBy"]}))
+        .collect();
+    if !unclear.is_empty() {
+        view["unclearCount"] = json!(unclear.len());
+        unclear.truncate(MAX_UNCLEAR);
+        view["unclear"] = json!(unclear);
+    }
+    view
+}
+
+/// `render_status` 查图单作业：从 `offset` 起按字节上限返回，图片与 `views` 逐一对应。
+pub(super) async fn status(
+    state: &AppState,
+    ctx: &Ctx,
+    caller: &ToolCaller,
+    job: RenderJob,
+    figures: Arc<Figures>,
+    offset: usize,
+) -> ApiResult<Output> {
+    let (app, ctx, caller) = (state.clone(), ctx.clone(), caller.clone());
+    with_store(state, move |store| {
+        let seen = caller.is_allowed(&app, store, &ctx);
+        let (mut views, mut images) = (Vec::new(), Vec::new());
+        let (mut text_bytes, mut image_bytes) = (0, 0);
+        for view in figures.views.iter().skip(offset) {
+            let png = match view["sha256"].as_str() {
+                Some(sha256) if seen => store.artifact_bytes(&job.project_id, sha256)?.1,
+                _ => Vec::new(),
+            };
+            text_bytes += view.to_string().len();
+            image_bytes += png.len() as u64;
+            if !views.is_empty() && (text_bytes > PAGE_BYTES || image_bytes > MAX_IMAGE_BYTES) {
+                break;
+            }
+            views.push(view);
+            if seen {
+                images.push(("image/png", STANDARD.encode(png)));
+            }
+        }
+        let next = offset.saturating_add(views.len());
+        let mut value = serde_json::to_value(&job)?;
+        value["total"] = json!(figures.views.len());
+        value["offset"] = json!(offset);
+        value["next"] = json!((next < figures.views.len()).then_some(next));
+        value["views"] = json!(views);
+        value["failed"] = json!(figures.failed);
+        if !seen && !views.is_empty() {
+            value["manualImageReviewRequired"] = json!(true);
+            value["note"] = json!(IMAGE_REQUIRES_VISION);
+        }
+        Ok(Output {
+            images,
+            ..Output::json(value)
+        })
+    })
+    .await
+}

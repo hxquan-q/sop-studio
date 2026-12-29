@@ -707,7 +707,7 @@ async fn render_figure(
         )
         .await?;
     assert_eq!(format!("/api/projects/{}", job.project_id), project);
-    assert_eq!(job.page_id, page.id);
+    assert_eq!(job.page_id, Some(page.id.clone()));
     wait_render(http, &job.id).await?;
 
     let finished: Page = http.read(&page_uri).await?;

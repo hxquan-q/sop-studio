@@ -4,4 +4,8 @@ import type { RenderJobState } from "./RenderJobState";
 /**
  * 一次出图作业。
  */
-export type RenderJob = { id: string, projectId: string, pageId: string, state: RenderJobState, };
+export type RenderJob = { id: string, projectId: string, 
+/**
+ * 图要挂到哪一页；按图单出的预览图不挂页，没有这一项。
+ */
+pageId?: string, state: RenderJobState, };

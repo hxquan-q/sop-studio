@@ -45,7 +45,7 @@ export function renderJobEvidence(job: JobView, connected: boolean): RenderEvide
     : { kind: "pending", label: "已入队，等待结果", tone: "info", count, needsReview: true };
 }
 
-/** 只认原生 render 调用带回的作业 ID，以及同一对话、同一轮的公开作业事件。 */
+/** 只认 render 和 cad_bom_export 调用带回的作业 ID，以及同一对话、同一轮的公开作业事件。 */
 export function renderEvidence(call: ToolCall, jobs: Record<string, JobView> | undefined, connected: boolean): RenderEvidence | undefined {
   if (!call.turnId || !call.renderJobId) return;
   const job = jobs?.[scopedJobKey(call.conversationId, call.turnId, call.renderJobId)];
