@@ -6,7 +6,7 @@ use sop_model::CadCandidateBounds;
 use sop_render::{RenderError, Renderer};
 
 use super::*;
-use cad_preview::bom_views::{Placed, part_bounds, placed_bodies, volume};
+use cad_preview::bom_views::{Placed, difference_text, part_bounds, placed_bodies, volume};
 use cad_preview::{Claims, within};
 
 /// 包围盒相距不超过它（毫米）的算挨着。
@@ -37,11 +37,13 @@ impl Places {
             .map(|o| o.component_name.as_str())
     }
 
-    /// `bounds` 是 `target` 自己的包围盒，`items` 是挨着它的实例。
+    /// `bounds` 是 `target` 自己的包围盒，`bomRows` 是认定它或把它当候选的行（没有时按最近的上级
+    /// `bomRowsFrom` 算），`items` 是挨着它的实例。
     pub(crate) fn near(&self, target: &str, claims: &Claims) -> Result<Value, RenderError> {
         let parts = part_bounds(&self.placed);
-        let own = bounds_of(&parts, target)
-            .ok_or_else(|| RenderError::Invalid(format!("实例 {target} 没有实体")))?;
+        let own = bounds_of(&parts, target).ok_or_else(|| {
+            RenderError::Invalid(format!("归档 STEP 中没有实例 {target}，或它没有实体"))
+        })?;
         let near = touching(&parts, target, &own, |path| {
             claims
                 .rows_of(path)
@@ -68,7 +70,28 @@ impl Places {
                 })
             })
             .collect();
-        Ok(json!({"basis": "boundingBox", "bounds": own, "total": near.len(), "items": items}))
+        let mut found = json!({
+            "basis": "boundingBox", "bounds": own, "total": near.len(), "items": items,
+        });
+        let claimed = claims.rows_of(target);
+        if let Some(from) = claimed.iter().map(|(_, own)| *own).max_by_key(|p| p.len()) {
+            found["bomRows"] = (claimed.iter())
+                .filter(|(_, own)| *own == from)
+                .map(|(row, _)| {
+                    let mut out = json!({
+                        "bomRow": row.bom_row, "name": row.name, "matchState": row.state,
+                    });
+                    if !row.differences.is_empty() {
+                        out["differences"] = json!(difference_text(row));
+                    }
+                    out
+                })
+                .collect();
+            if from != target {
+                found["bomRowsFrom"] = json!(from);
+            }
+        }
+        Ok(found)
     }
 }
 

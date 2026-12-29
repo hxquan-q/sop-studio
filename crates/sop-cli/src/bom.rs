@@ -261,39 +261,52 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
 fn print_neighbours(found: &Value) {
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let owners = |part: &Value| {
+        let rows = list(&part["bomRows"]);
+        if rows.is_empty() {
+            return "没有 BOM 行".to_owned();
+        }
+        let named: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let flag = match row["matchState"].as_str() {
+                    Some("matched" | "confirmed") => "",
+                    _ => "（待复核）",
+                };
+                format!("第{}行 {}{flag}", row["bomRow"], text(&row["name"]))
+            })
+            .collect();
+        let more = match part["bomRowCount"].as_u64() {
+            Some(count) if count > rows.len() as u64 => format!(" 等 {count} 行"),
+            _ => String::new(),
+        };
+        named.join("、") + &more
+    };
     for target in list(&found["targets"]) {
+        let from = target["bomRowsFrom"].as_str();
         println!(
-            "{}  {}",
+            "{}  {}  {}{}",
             text(&target["occurrence"]),
-            text(&target["component"])
+            text(&target["component"]),
+            from.map(|path| format!("上级 {path}："))
+                .unwrap_or_default(),
+            owners(&target)
         );
+        for row in list(&target["bomRows"]) {
+            if let Some(differences) = row["differences"].as_str() {
+                println!("    第{}行差异：{differences}", row["bomRow"]);
+            }
+        }
         let items = list(&target["items"]);
+        if items.is_empty() {
+            println!("    1 mm 内没有别的零件");
+        }
         for item in &items {
-            let rows: Vec<String> = list(&item["bomRows"])
-                .iter()
-                .map(|row| {
-                    let flag = match row["matchState"].as_str() {
-                        Some("matched" | "confirmed") => "",
-                        _ => "（待复核）",
-                    };
-                    format!("第{}行 {}{flag}", row["bomRow"], text(&row["name"]))
-                })
-                .collect();
-            let count = item["bomRowCount"].as_u64().unwrap_or_default();
             println!(
-                "    {}  {}  {}{}",
+                "    {}  {}  {}",
                 text(&item["occurrence"]),
                 text(&item["component"]),
-                if rows.is_empty() {
-                    "没有 BOM 行".to_owned()
-                } else {
-                    rows.join("、")
-                },
-                if count > rows.len() as u64 {
-                    format!(" 等 {count} 行")
-                } else {
-                    String::new()
-                }
+                owners(item)
             );
         }
         let total = target["total"].as_u64().unwrap_or_default();

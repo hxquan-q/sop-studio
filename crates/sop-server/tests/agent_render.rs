@@ -5257,8 +5257,14 @@ async fn nearby_parts_name_the_bom_rows_at_the_same_place() -> Result {
     // 和对话里查到的一致。
     assert_eq!(&targets[0]["items"], &found["nearby"]["items"]);
     assert_eq!(targets[0]["bounds"], found["bounds"]);
-    let one = near(NearTarget::Occurrences(vec!["5".into()]))?;
-    assert_eq!(one["targets"][0], targets[1]);
+    assert_eq!(targets[0]["bomRows"][0]["matchState"], "matched");
+    let two = near(NearTarget::Occurrences(vec!["5".into(), "4".into()]))?;
+    assert_eq!(two["targets"][0], targets[1]);
+    // 按路径查待复核的候选时，标明它还没对上。
+    assert_eq!(
+        two["targets"][1]["bomRows"],
+        json!([{"bomRow": 11, "name": "螺钉", "matchState": "needsReview", "differences": "版次 BOM A，图纸 B"}])
+    );
     // 没对上的行不给实例，照列差异。
     let refused = near(NearTarget::Row(11)).err().ok_or("误放行待复核行")?;
     assert!(
