@@ -331,7 +331,10 @@ impl JobHandle {
             }
         }
         let job = RenderJob {
-            id: format!("render-{unique}-{}", entries.len() + 1),
+            id: match page_id {
+                Some(_) => format!("render-{unique}-{}", entries.len() + 1),
+                None => format!("render-plan-{unique}-{}", entries.len() + 1),
+            },
             project_id: project_id.to_owned(),
             page_id: page_id.map(str::to_owned),
             state: RenderJobState::Running {

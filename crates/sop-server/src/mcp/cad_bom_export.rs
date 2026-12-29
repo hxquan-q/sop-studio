@@ -37,7 +37,7 @@ pub(super) fn schema() -> Value {
             "side": {"type": "string", "enum": ["front", "back"], "description": "back 取 direction 的反方向"},
             "viewDirection": xyz("观察方向，世界坐标中从相机指向目标；不能与 direction、side=back 或 section 同用"),
             "framing": object(json!({
-                "target": xyz("画面中心，世界坐标，毫米"),
+                "target": xyz("画面中心，世界坐标，毫米。给 framing 时须同时给 direction 或 viewDirection，因此不能与 section 同用"),
                 "distance": {"type": "number", "exclusiveMinimum": 0, "description": "相机到中心的距离，毫米；视口高度为它的 0.8 倍"},
             }), &["target", "distance"]),
             "section": object(json!({
@@ -117,12 +117,16 @@ pub(super) async fn execute(state: &AppState, ctx: &Ctx, args: Value) -> ApiResu
             Ok(Drawn { views, risky }) => (
                 views,
                 format!(
-                    "- 图单 {id} 出了 {views}/{total} 张，其中 {risky} 张有风险提示。用 render_status 取回并逐张核图。"
+                    "- 图单 {id} 出了 {views}/{total} 张，其中 {risky} 张有风险或警告。用 render_status 取回并逐张核图。"
                 ),
             ),
             Err(code) => (
                 0,
-                format!("- 图单 {id} {}：{}", code.caption(), code.reason()),
+                format!(
+                    "- 图单 {id} {}：{} 用 render_status 查看每张的原因。",
+                    code.caption(),
+                    code.reason()
+                ),
             ),
         };
         watch.progress(id, TITLE, done, total, progress);
@@ -158,6 +162,7 @@ impl Work {
     fn run(self, mut batch: Batch, drawn: &dyn Fn(u32)) -> Result<Drawn, RenderFailureCode> {
         let mut figures = Figures::default();
         let mut images = Vec::new();
+        let mut engine = None;
         {
             let mut slot = (self.app.render_session.session)
                 .lock()
@@ -180,7 +185,11 @@ impl Work {
                 } else {
                     self.job.stage(&format!("第 {index} 张图：{title}"));
                     view.draw(&mut open.renderer, batch.origin(&self.project))
-                        .map_err(failure_text)
+                        .map_err(|error| {
+                            let (code, reason) = failure(error);
+                            engine = engine.or(code);
+                            reason
+                        })
                 };
                 match result {
                     Ok((meta, artifact, png)) => {
@@ -195,7 +204,7 @@ impl Work {
             }
         }
         if images.is_empty() {
-            let code = RenderFailureCode::EngineRejected;
+            let code = engine.unwrap_or(RenderFailureCode::EngineRejected);
             self.job.finish_figures(figures, Some(code));
             return Err(code);
         }
@@ -223,7 +232,11 @@ impl Work {
         let outcome = Drawn {
             views: figures.views.len() as u32,
             risky: (figures.views.iter())
-                .filter(|view| view["risks"].as_array().is_some_and(|r| !r.is_empty()))
+                .filter(|view| {
+                    ["risks", "warnings"]
+                        .iter()
+                        .any(|key| view[key].as_array().is_some_and(|all| !all.is_empty()))
+                })
                 .count(),
         };
         self.job.finish_figures(figures, None);
@@ -235,14 +248,17 @@ impl Work {
     }
 }
 
-/// 引擎的 stderr 和临时路径不进入对话，只有出图要求本身的问题照实说明。
-fn failure_text(error: Box<dyn std::error::Error>) -> String {
+/// 引擎的 stderr 和临时路径不进入对话，只有出图要求本身的问题照实说明。引擎出错时另给类别。
+fn failure(error: Box<dyn std::error::Error>) -> (Option<RenderFailureCode>, String) {
     match error.downcast::<RenderError>() {
         Ok(error) => match *error {
-            RenderError::Invalid(reason) => reason,
-            error => RenderFailureCode::from(error).reason().to_owned(),
+            RenderError::Invalid(reason) => (None, reason),
+            error => {
+                let code = RenderFailureCode::from(error);
+                (Some(code), code.reason().to_owned())
+            }
         },
-        Err(error) => error.to_string(),
+        Err(error) => (None, error.to_string()),
     }
 }
 
@@ -274,14 +290,32 @@ fn brief(index: u32, meta: &Value) -> Value {
             })
         })
         .collect();
-    // 定位图逐件数过像素，局部图看有没有命中表面、被谁挡住。
+    // 定位图逐件数过像素。局部图看有没有命中表面、被谁挡住；焦点是子装配时命中的是下级零件。
+    let hit_inside = |root: &str| {
+        items("anchors").any(|anchor| {
+            !anchor["pixel"].is_null()
+                && anchor["occurrence"]
+                    .as_str()
+                    .is_some_and(|path| cad_preview::within(path, root))
+        })
+    };
     let mut unclear: Vec<Value> = items("instances")
         .filter(|part| match part["visible"].as_bool() {
             Some(visible) => !visible,
-            None => part["surfaceHit"].is_null() || part.get("blockedBy").is_some(),
+            None => {
+                part.get("blockedBy").is_some()
+                    || !part["occurrence"].as_str().is_some_and(hit_inside)
+            }
         })
         .map(|part| json!({"occurrence": part["occurrence"], "blockedBy": part["blockedBy"]}))
         .collect();
+    let seen = &meta["composition"];
+    if unclear.is_empty()
+        && seen["visibleFocus"] == seen["focusCount"]
+        && let Some(risks) = view["risks"].as_array_mut()
+    {
+        risks.retain(|risk| risk != "unconfirmed");
+    }
     if !unclear.is_empty() {
         view["unclearCount"] = json!(unclear.len());
         unclear.truncate(MAX_UNCLEAR);
@@ -336,4 +370,37 @@ pub(super) async fn status(
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_hit_inside_a_subassembly_is_seen() {
+        let meta = |hit: &str| {
+            json!({
+                "risks": ["unconfirmed", "smallFocus"],
+                "composition": {"visibleFocus": 1, "focusCount": 1},
+                "instances": [{"occurrence": "2/6", "surfaceHit": null}],
+                "anchors": [{"occurrence": hit, "point": [0, 0, 0], "pixel": [4, 4]}],
+            })
+        };
+        let inside = brief(1, &meta("2/6/1"));
+        assert_eq!(inside["risks"], json!(["smallFocus"]));
+        assert!(inside.get("unclear").is_none(), "{inside}");
+        let other = brief(1, &meta("2/61"));
+        assert_eq!(other["risks"], json!(["unconfirmed", "smallFocus"]));
+        assert_eq!(other["unclear"][0]["occurrence"], "2/6");
+    }
+
+    #[test]
+    fn engine_failures_keep_their_kind_but_not_their_details() {
+        let (code, reason) = failure(Box::new(RenderError::Exited {
+            stderr: "C:/secret".into(),
+        }));
+        assert_eq!(code, Some(RenderFailureCode::EngineUnavailable));
+        assert!(!reason.contains("secret"));
+        assert_eq!(failure("图片空白".into()), (None, "图片空白".into()));
+    }
 }

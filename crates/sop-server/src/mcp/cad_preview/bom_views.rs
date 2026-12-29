@@ -492,6 +492,7 @@ fn publish(
                 json!({"occurrence": path, "label": layer.label()})
             }).collect::<Vec<_>>(),
             "context": context,
+            "side": Side::Front,
             "viewDirection": figure.view_direction,
             "framing": {"target": figure.target, "distance": figure.distance},
         });

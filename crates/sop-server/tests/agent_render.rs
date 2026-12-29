@@ -5274,6 +5274,13 @@ async fn a_chat_bom_plan_draws_in_the_background_and_archives_the_same_figures_a
     let views = done["views"].as_array().ok_or("views")?;
     assert_eq!(views.len(), 3, "{done}");
     assert_eq!(done["manualImageReviewRequired"], true);
+    for view in views {
+        // 补上 slot 就是一份完整的 render order。
+        let mut order = view["reuse"].clone();
+        order["slot"] = json!(0);
+        assert_eq!(order["intent"], view["title"]);
+        serde_json::from_value::<sop_server::ViewOrder>(order)?;
+    }
     assert_eq!(views[1]["rows"][0]["count"], 1);
     assert_eq!(views[1]["reuse"]["focus"][0]["occurrence"], "2");
     let last = studio

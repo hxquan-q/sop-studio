@@ -32,8 +32,15 @@ type RenderEvidence = {
   needsReview: boolean;
 };
 
+/** 图单里有几张没画成时，作业照常完成，只报实际张数。 */
+export function partialFigures(job: JobView) {
+  return job.state.kind === "completed" && job.done < job.total ? `已出 ${job.done}/${job.total} 张` : undefined;
+}
+
 export function renderJobEvidence(job: JobView, connected: boolean): RenderEvidence {
   const quantity = measuredProgress(job);
+  const partial = partialFigures(job);
+  if (partial) return { kind: "completed", label: partial, tone: "warning", needsReview: false };
   if (job.state.kind === "completed") return { kind: "completed", label: "出图完成", tone: "success", needsReview: false };
   if (job.state.kind === "failed") return { kind: "failed", label: "出图失败", tone: "danger", needsReview: true };
   if (job.state.kind === "cancelled") return { kind: "cancelled", label: "已取消出图", tone: "neutral", needsReview: true };

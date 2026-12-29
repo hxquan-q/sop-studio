@@ -302,6 +302,9 @@ impl Prepared {
                     })
                     .collect();
                 artifact.title = format!("{} · {}", self.title, artifact.title);
+                if meta["reuse"].is_object() {
+                    meta["reuse"]["intent"] = json!(self.title);
+                }
                 (meta, artifact, png)
             }
             Drawing::Local { subject, keep_side } => {

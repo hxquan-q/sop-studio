@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, expect, it, vi } from "vitest";
 import { MessageScrollerProvider } from "@/components/ui/message-scroller";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type { JobState } from "../model/JobState";
 import type { ChatEvent } from "../model/ChatEvent";
 import { replay } from "./replay";
 import { Thread, type ThreadContext } from "./Thread";
@@ -303,6 +304,26 @@ it("仅结构化 view_image 授权阻断显示待人工核图，而不泄露路�
   expect(trace.queryByRole("button", { name: /重试|核图操作/ })).toBeNull();
   expect(trace.queryByRole("link")).toBeNull();
   expect(container).not.toHaveTextContent(secret);
+});
+
+it("图单只出了一部分时报实际张数，全部没出时不让人去核对工序页", () => {
+  const shown = (state: JobState, done: number) => {
+    const view = render(<MessageScrollerProvider><Thread ctx={context(replay([
+      event(1, { kind: "turnStarted", message: { text: "出整套图", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
+      event(2, { kind: "toolCall", callId: "p", tool: "cad_bom_export", title: "按图单出装配图", input: "{}" }),
+      event(3, { kind: "toolResult", callId: "p", outcome: { kind: "ok" }, output: "", pages: [], renderJobId: "render-plan-1" }),
+      event(4, { kind: "job", jobId: "render-plan-1", title: "合成图单", done, total: 4, state }),
+    ]))} /></MessageScrollerProvider>);
+    const card = screen.getByRole("group", { name: "合成图单" });
+    const text = card.textContent;
+    view.unmount();
+    return text;
+  };
+  expect(shown({ kind: "completed" }, 3)).toContain("已出 3/4 张");
+  expect(shown({ kind: "completed" }, 4)).toContain("已完成");
+  const failed = shown({ kind: "failed", message: "合成错误" }, 0);
+  expect(failed).toContain("图片没有保存");
+  expect(failed).not.toContain("工序页");
 });
 
 it("执行记录摘要按出图作业结论计失败，按回执计退回，正常返回的调用不上色", () => {
