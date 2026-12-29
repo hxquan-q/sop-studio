@@ -46,10 +46,12 @@ use crate::routes::{ApiResult, AppState, with_store};
 
 mod assembly_materials;
 mod cad;
+mod cad_bom_export;
 pub(crate) use cad::SequenceScan;
 pub(crate) mod cad_choice;
 mod cad_group;
 mod cad_inspect;
+mod cad_nearby;
 mod cad_placements;
 pub(crate) mod cad_preview;
 mod cad_query;
@@ -374,7 +376,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_properties",
         access: Access::All,
-        description: "按完整实例路径查 SolidCraft 世界坐标、包围盒、位姿和质心。用于辨别重复实例、确定视图中心；位置不是工艺裁定。",
+        description: "按完整实例路径查 SolidCraft 世界坐标、包围盒、位姿和质心。用于辨别重复实例、确定视图中心；位置不是工艺裁定。传 nearby:true 另列包围盒与它相接的零件及所属 BOM 行，穿在它里面的排在前面，用来给同款多件选同一安装位；相接不证明接触或装配关系。",
     },
     ToolDef {
         name: "cad_pick",
@@ -472,6 +474,11 @@ const TOOLS: &[ToolDef] = &[
         description: "传 1 至 8 行生产 BOM 的行号，在 STEP 整机里标出对得上的行并出图：一张定位图，每行一张局部放大（最多四张，其余行列在 detailOmittedRows），每行一种颜色，图上的圈和标签写 BOM 行号，双圈是局部放大的那一件。半透明的是被挡住的部分，visible 按像素逐件判定。rows 逐行给出 state：matched 是图号和件数都对上，confirmed 是工程师确认过，这两种才出图；needsReview 是有候选但对不上，notFound 是没有候选，都不出图，一行也没对上就只返回清单。遇到 needsReview，把 differences 原样告诉工程师，请他在「项目设置 → 资料」确认并等他答复；不得改用别的行，不得用 cad_group 等工具绕过，也不得替他确认。unassigned 是还没归到任何行的组件名和件数，仅供人参考。只有工程师要求看候选长什么样时才传 candidateRow，它只画那一行的候选。只生成预览，不挂工序。",
     },
     ToolDef {
+        name: "cad_bom_export",
+        access: Access::Main,
+        description: "按图单一次出 1 至 16 张装配图，用于给一道工序配整套图：整机定位、单件、局部装配、装配关系、预制组件、爆炸分解和防错细节。每张图按生产 BOM 行号选件，同款多件时用 occurrences 指定同一安装位的那几件，参照件放 context。先核对整份图单，任一行没对上、实例不属于该行时整份拒绝，不出图。通过后在后台逐张出图，不受 30 秒限制，返回 jobId；收到完成通知后用 render_status 按 next 分页取回图片、risks 和 reuse，逐张核图，只重出不合格的。图归档到对话，不挂工序；合格的图用它的 reuse 补 slot 调 render 挂到工序页。",
+    },
+    ToolDef {
         name: "assembly_materials",
         access: Access::All,
         description: "按 pageId 查本工序分料、已明确的 STEP 路径、候选争用和待指认项。组装配图时按物料区分，不把候选总数当本工序用量。",
@@ -539,12 +546,12 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render_status",
         access: Access::All,
-        description: "查出图作业的进度和结果。作业完成后，已挂到页上的配图会随结果返回（模型能读图时）；先看实际图片和 findings 再决定是否补拍或重出。也可用 render_targets 传 pageId、slot（分格时加 cell）核对当前图位的实例与标注。",
+        description: "查出图作业的进度和结果。作业完成后，已挂到页上的配图会随结果返回（模型能读图时）；cad_bom_export 的作业返回 views 和 failed，有 next 时按 offset 续取，图片顺序与 views 一致；先看实际图片和 findings 再决定是否补拍或重出。也可用 render_targets 传 pageId、slot（分格时加 cell）核对当前图位的实例与标注。",
     },
     ToolDef {
         name: "view_image",
         access: Access::All,
-        description: "看本项目的图片。path 传工序配图路径，或用 artifactSha256 回看 cad_gallery、cad_assembly_views、cad_bom_views、cad_group_views、cad_tightening_route 或 cad_review_site 的一张归档图，两者只传一项。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
+        description: "看本项目的图片。path 传工序配图路径，或用 artifactSha256 回看 cad_gallery、cad_assembly_views、cad_bom_views、cad_bom_export、cad_group_views、cad_tightening_route 或 cad_review_site 的一张归档图，两者只传一项。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
     },
     ToolDef {
         name: "write_page",
@@ -715,6 +722,7 @@ fn input_schema(name: &str) -> Value {
         | "cad_assembly_graph" => cad_inspect::schema(name),
         "cad_group" => cad_group::schema(),
         "cad_bom_views" => cad_preview::bom_views::schema(),
+        "cad_bom_export" => cad_bom_export::schema(),
         "cad_preview" => cad_preview::schema(),
         "assembly_materials" => assembly_materials::schema(),
         "cad_assembly_views" => cad_preview::assembly_schema(),
@@ -841,7 +849,13 @@ fn input_schema(name: &str) -> Value {
             }),
             &["commentId", "text"],
         ),
-        "render_status" => object(json!({"jobId": text("render 返回的作业号")}), &["jobId"]),
+        "render_status" => object(
+            json!({
+                "jobId": text("render 或 cad_bom_export 返回的作业号"),
+                "offset": {"type": "integer", "minimum": 0, "description": "只用于 cad_bom_export 的作业：从第几张图起，默认 0；上次结果有 next 时传 next"},
+            }),
+            &["jobId"],
+        ),
         "view_image" => object(
             json!({
                 "path": text("相对项目目录的路径，如 media/A05-0.png；与 artifactSha256 二选一"),
@@ -1008,6 +1022,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_clearance" => "检查干涉与间距",
         "cad_group" => "聚合复合结构实例",
         "cad_bom_views" => "按 BOM 行出图",
+        "cad_bom_export" => "按图单出装配图",
         "cad_preview" => "试拍工序视图",
         "import_findings" => "查导入待核项",
         "library" => "查公司库",
@@ -1461,6 +1476,8 @@ struct RenderTargetsArgs {
 #[serde(rename_all = "camelCase")]
 struct JobArgs {
     job_id: String,
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Deserialize)]
@@ -1727,6 +1744,7 @@ async fn call(
     let exploring = tool.name.starts_with("cad_");
     let result = match tool.name {
         "view_image" => execute_image(state, &ctx, &caller, args).await,
+        "cad_bom_export" => cad_bom_export::execute(state, &ctx, args).await,
         name if exploring => cad::execute(state, &ctx, name, args, &caller).await,
         _ => execute(state, &ctx, &caller, tool.name, args).await,
     };
@@ -2028,9 +2046,12 @@ async fn render_status(
     args: Value,
 ) -> ApiResult<Output> {
     let a: JobArgs = parse(args)?;
-    let (job, saved_panels) = renders::queued(&state.renders, &a.job_id)
-        .filter(|(job, _)| ctx.project_id.as_deref() == Some(job.project_id.as_str()))
+    let (job, saved_panels, figures) = renders::queued(&state.renders, &a.job_id)
+        .filter(|(job, ..)| ctx.project_id.as_deref() == Some(job.project_id.as_str()))
         .ok_or_else(|| ApiError::bad_request(format!("本项目没有出图作业 {}", a.job_id)))?;
+    if let Some(figures) = figures {
+        return cad_bom_export::status(state, ctx, caller, job, figures, a.offset).await;
+    }
     let state_for_store = state.clone();
     let ctx_for_store = ctx.clone();
     let caller_for_store = caller.clone();
@@ -4527,6 +4548,7 @@ mod tests {
             assert!(tools.contains(&"cad_assembly_groups"));
             assert!(!tools.contains(&"cad_group_views"));
             assert!(!tools.contains(&"cad_bom_views"));
+            assert!(!tools.contains(&"cad_bom_export"));
             assert!(!tools.contains(&"cad_tightening_route"));
             assert!(!tools.contains(&"cad_route_draft"));
             assert!(!tools.contains(&"cad_insertion_path"));

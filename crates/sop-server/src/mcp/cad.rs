@@ -55,7 +55,10 @@ pub(super) fn schema(name: &str) -> Value {
     }
     if name == "cad_properties" {
         return object(
-            json!({"occurrence":text("从 cad_tree 或 render_targets 取得的完整实例路径")}),
+            json!({
+                "occurrence": text("从 cad_tree 或 render_targets 取得的完整实例路径"),
+                "nearby": {"type": "boolean", "default": false, "description": "同时列出挨着它的零件和所属 BOM 行，用来在同款多件里选同一安装位"},
+            }),
             &["occurrence"],
         );
     }
@@ -178,7 +181,10 @@ enum Request {
     Review(ReviewSite),
     Tree(cad_tree::TreeArgs),
     Placements(cad_placements::PlacementArgs),
-    Properties(String),
+    Properties {
+        path: String,
+        nearby: bool,
+    },
     Pick(Pick),
     Geometry(cad_query::Query),
     Inspect(cad_inspect::Query),
@@ -199,7 +205,8 @@ struct Inspection {
 }
 
 impl Request {
-    fn draws(&self) -> bool {
+    /// 结果里要写明 BOM 行判定的请求。
+    fn needs_claims(&self) -> bool {
         matches!(
             self,
             Self::Preview(_)
@@ -207,6 +214,7 @@ impl Request {
                 | Self::Group(..)
                 | Self::Review(_)
                 | Self::BomViews(..)
+                | Self::Properties { nearby: true, .. }
         )
     }
 
@@ -231,6 +239,8 @@ impl Request {
         #[serde(deny_unknown_fields)]
         struct Instance {
             occurrence: String,
+            #[serde(default)]
+            nearby: bool,
         }
         let invalid = |e: serde_json::Error| RenderError::Invalid(e.to_string());
         match name {
@@ -238,7 +248,11 @@ impl Request {
             "cad_placements" => cad_placements::parse(args).map(Self::Placements),
             "cad_properties" => {
                 let instance: Instance = serde_json::from_value(args).map_err(invalid)?;
-                sop_render::canonical_occurrence_path(&instance.occurrence).map(Self::Properties)
+                let path = sop_render::canonical_occurrence_path(&instance.occurrence)?;
+                Ok(Self::Properties {
+                    path,
+                    nearby: instance.nearby,
+                })
             }
             "cad_pick" => Pick::parse(args).map(Self::Pick),
             "cad_preview" => cad_preview::request(args).map(Box::new).map(Self::Preview),
@@ -404,11 +418,15 @@ impl Request {
             }
             Self::Placements(args) => cad_placements::run(renderer, args)?,
             Self::Pick(pick) => pick.run(renderer)?,
-            Self::Properties(path) => {
+            Self::Properties { path, nearby } => {
                 let (bounds, props) = renderer.placed_occurrence(&path)?;
-                json!({"occurrence":path,"name":props["name"],"coordinateFrame":"world","units":"mm",
+                let mut meta = json!({"occurrence":path,"name":props["name"],"coordinateFrame":"world","units":"mm",
                     "bounds":bounds,"placement":props["placement"],"bodyCount":props["body_count"],
-                    "centerOfMass":props["total"]["center_of_mass"],"unmeasuredBodies":props["unmeasured_bodies"]})
+                    "centerOfMass":props["total"]["center_of_mass"],"unmeasuredBodies":props["unmeasured_bodies"]});
+                if nearby {
+                    meta["nearby"] = cad_nearby::run(renderer, &path, origin.claims)?;
+                }
+                meta
             }
             Self::Geometry(query) => query.run(renderer)?,
             Self::Inspect(query) => {
@@ -987,7 +1005,7 @@ fn explore(
         if let Some((path, offset)) = &target {
             evidence = Some(fit_key(pid, (path, *offset), record.as_ref())?);
         }
-        let claims = if request.draws() {
+        let claims = if request.needs_claims() {
             let store = app
                 .store
                 .lock()

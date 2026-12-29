@@ -15,6 +15,29 @@
 
 工程师问某几行 BOM 对应哪些零件、装在哪时用 `cad_bom_views({bomRows})`，一次 1 到 8 行，每行一种颜色，返回整机定位图和每行一张局部放大（最多四张，其余行在 `detailOmittedRows`）。圈旁的数字是 BOM 行号：一行不超过 8 件时逐件圈出，更多时只圈一处代表件；双圈是局部放大的那一件。半透明的是被挡住的部分。只有 `matched` 和 `confirmed` 的行出图；`needsReview` 的行照 `differences` 告诉工程师并等他确认，不换行、不换工具绕过。工程师要求看候选时才传 `candidateRow`，图名以「候选，待复核」开头。`drawn.instances[].visible` 为 `false` 表示这一件在定位图里被挡住，或只露出不到一成；`omitted` 是没画的件数。返回 `status:"preparing"` 时等通知再用相同参数调用。这些图是独立预览，不挂工序。
 
+画面里零件太小、局部图因时间不够没出（见 `detailOmittedRows`）时，改用下面的 `cad_bom_export`。
+
+## 给一道工序出整套装配图
+
+工程师要某道工序的装配图、装配关系图或爆炸图时，用 `cad_bom_export({views})` 一次提交，不逐张试拍。只出回答得了具体问题的图，不必七种凑齐。
+
+1. **定料**：`assembly_materials({pageId})` 读本工序每项物料的 `bomRow`、`occurrences` 和用量。只有 `matched`、`confirmed` 的行能作焦点；本工序要装的件没对上时，也不能改放 `context` 继续出图；前序已装好的腔体、基座没对上时可以作 `context` 白模参照，图名里不写它的名称和图号。有行没对上时先出其余的图，并把 `differences` 原样告诉工程师；没对上的零件是图里必不可少的主体时，等他复核后再出。本工序还没分料时，先按 `bom-allocation` 起草分料。工程师只要看图、不要写页时，用 `read_sheet` 读路线表里本工序的原文，再用 `bom` 找出要装的行，出图后说明是按什么选的，请他核对。本工序用量少于整机件数时，扣掉已分给其他工序的实例；分不出是哪几件时只画一处代表位置，并告诉工程师，不自己挑一批当作本工序的。
+2. **选同一安装位**：同款有多件时，局部图只画一处，不按路径顺序取第一件。先从最小的那种零件里选一件（通常是螺钉），用 `cad_properties({occurrence,nearby:true})` 列出挨着它的零件和 BOM 行：本工序的行取列出的那几件，写进各行的 `occurrences`，承接件放 `context`。`insideShare` 大的穿在它里面，腔体这类大件排在最后。换一件再试，直到要画的几行都能在同一处找到；找不到时说明没有同一安装位的依据，不硬凑。大腔体参与时不用 `cad_group`，容易超时。
+3. **定图**：
+   - `location` 放在最前，回答装在整机哪里，之后的图沿用它给各行的颜色，所以 `focus` 列全后面各图会用到的行。其他图没有颜色图例，在 `title` 里写明，例如「支架（黄）」。
+   - `assembly` 回答装到什么上面、朝哪边；`pair` 回答两件怎么贴合。装好后互相遮住的，加 `section`。
+   - `exploded` 回答先后和叠放次序。`explode.direction` 是移开方向：紧固件沿自身轴线从钉头一侧退出，轴线用 `cad_relations({occurrence,mode:"fasteners"})` 查，有两段时直径大的是钉头，只返回一段时按承接件的位置判断；指向钉头的方向就是移开方向；已有 `cad_assembly_sequence` 时取 `insertionDirection` 的反方向。`focus` 会整体平移：只想把螺钉拉开时，`focus` 只放螺钉，它穿过的零件放 `context`。
+   - `prefab` 画预制组件，`part` 画单件外形，`foolproof` 画缺口、极性等防错特征。朝向对错以工艺文件为准。各图图名只写有依据的内容，没核实过的螺纹孔、配合和朝向不写。
+4. **定视角**：先不填，由 Studio 避挡。参照是整机腔体这类大件时，默认取景会把焦点画得很小，局部图直接给 `viewDirection` 和 `framing`，`target` 取焦点件 `bounds` 的中心。要看端面、缺口或缝隙时也给 `viewDirection` 或 `direction`。剖视用 `section`，不能给 `framing`，不放大腔体。
+5. **提交后**：图单有错会整份拒绝并指出第几张，改好重交。返回 `jobId` 后结束本段，等完成通知，不轮询。
+6. **核图**：`render_status({jobId})` 取回，有 `next` 时传 `offset` 续取，图片顺序与 `views` 一致。逐张看图能不能回答图名里的问题，再看 `risks` 和 `warnings`。`warnings` 里有待复核候选或 BOM 差异时，原样告诉工程师。
+   - `detached`：零件分在几处互不挨着，多半选错了安装位，回到第 2 步；有意并排画几处时核对无误即可保留。
+   - `occluded`、`unconfirmed`：看 `unclear` 列出的实例和 `blockedBy`，换视角、加剖视或去掉挡住的参照。
+   - `smallFocus`、`possibleCrop`：减少参照；或沿用该图 `reuse` 里的 `viewDirection` 和 `framing`，把 `distance` 改小或改大。剖视图不能给 `framing`，只能减少参照。
+
+   `failed` 写明没画出来的图和原因。只重交不合格的那几张；局部图要沿用原来的颜色时，连同定位图一起重交。同一张图改两次仍不行就停下，告诉工程师卡在哪里。
+7. **挂到工序页**：工程师要的是工序页配图时，把合格图的 `reuse` 补上 `slot` 调用 `render`，`label` 里的「第N行」改成零件名，同名不同规格的加上规格。只要看图时不挂。
+
 ## 独立展示与复合结构隔离渲染
 
 只有 STEP、还没有工序页时，或需要**把一个装配件 / 多小 BOM 复合结构从整机里单独拎出来渲染（不要周边壳体背景，禁止用带大壳体的 framing 截区块冒充独立组件图）**时：

@@ -285,12 +285,19 @@ impl JobWatch {
         })
     }
 
-    pub(crate) fn progress(&self, job_id: &str, done: u32, total: u32, state: sop_model::JobState) {
+    pub(crate) fn progress(
+        &self,
+        job_id: &str,
+        title: &str,
+        done: u32,
+        total: u32,
+        state: sop_model::JobState,
+    ) {
         let _ = self.tx.send(Input::JobProgress {
             turn_id: self.turn_id.clone(),
             event: Box::new(EventBody::Job {
                 job_id: job_id.into(),
-                title: "工序出图".into(),
+                title: title.into(),
                 done,
                 total,
                 state,

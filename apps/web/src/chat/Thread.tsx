@@ -34,7 +34,7 @@ import type { CadSelectionQuestion } from "../model/CadSelectionQuestion";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { CadCandidatePreviewDialog } from "../pages/operation/CadCandidatePreviewDialog";
-import { measuredProgress, renderEvidence, renderJobEvidence, toolState, type ToolPhase } from "./executionStatus";
+import { measuredProgress, partialFigures, renderEvidence, renderJobEvidence, toolState, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, relativeTime, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
 import { changedPages, questionCanBeAnswered, thoughtSeconds, type AgentView, type Block, type Replay, type ToolCall, type TurnView } from "./replay";
@@ -613,7 +613,9 @@ function Job({ jobKey, ctx }: { jobKey: string; ctx: ThreadContext }) {
   const render = jobId.startsWith("render-");
   const renderProgress = render && running ? renderJobEvidence(job, ctx.feedAvailable) : undefined;
   const canCancel = running && (render || jobId.startsWith("import-"));
-  const flag = job.state.kind === "completed" ? <WorkbenchStatus tone="success">已完成</WorkbenchStatus>
+  const partial = partialFigures(job);
+  const flag = partial ? <WorkbenchStatus tone="warning">{partial}</WorkbenchStatus>
+    : job.state.kind === "completed" ? <WorkbenchStatus tone="success">已完成</WorkbenchStatus>
     : job.state.kind === "cancelled" ? <WorkbenchStatus>已取消</WorkbenchStatus>
     : job.state.kind === "failed" ? <WorkbenchStatus tone="danger">执行失败</WorkbenchStatus>
     : !running ? <WorkbenchStatus>状态未同步</WorkbenchStatus>
@@ -644,7 +646,8 @@ function Job({ jobKey, ctx }: { jobKey: string; ctx: ThreadContext }) {
       </div>}
       {phase === "rejected" && <p className="pl-6 text-xs text-destructive wrap-anywhere" role="alert">未收到取消请求确认。请核对作业状态后再试。</p>}
       {job.state.kind === "failed" && <p className="pl-6 text-xs text-destructive wrap-anywhere">
-        {render ? "未确认出图结果。请先核对工序页，再决定是否重试。" : "无法确认作业结果。请先核对资料。"}
+        {jobId.startsWith("render-plan-") ? "未确认出图结果。请先核对对话里的图片，再决定是否重试。"
+          : render ? "未确认出图结果。请先核对工序页，再决定是否重试。" : "无法确认作业结果。请先核对资料。"}
       </p>}
     </div>
   );

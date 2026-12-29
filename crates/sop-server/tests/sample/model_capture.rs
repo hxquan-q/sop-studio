@@ -100,7 +100,7 @@ pub(super) async fn collect(port: u16, pid: &str, dir: &Path) -> Result {
     if jobs.len() != 1
         || !jobs.iter().all(|job| {
             job.project_id == pid
-                && job.page_id == page.id
+                && job.page_id.as_deref() == Some(page.id.as_str())
                 && matches!(job.state, RenderJobState::Done { .. })
         })
     {

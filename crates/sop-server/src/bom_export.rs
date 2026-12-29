@@ -1,4 +1,4 @@
-//! CLI 一次核对整批 BOM 选件，只打开一个模型。所有图片和清单一起发布。
+//! 一次核对整批 BOM 选件，只打开一个模型。命令行把图片和清单一起发布，对话里归档成预览图。
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -9,20 +9,25 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use sop_model::{
     ArtifactKind, BomExportKind as Kind, BomExportPlan, BomExportView, BomLineReview,
-    BomReviewReport, RenderStyle, ViewPurpose,
+    BomReviewReport, CadCandidateBounds, RenderStyle, StudioArtifact, ViewPurpose,
 };
-use sop_render::{FocusTarget, LABEL_GROUP_COLORS, Renderer, canonical_occurrence_path};
+use sop_render::{
+    FocusTarget, LABEL_GROUP_COLORS, RenderError, Renderer, canonical_occurrence_path,
+};
 use sop_store::Store;
 
 use crate::bom_figures::verify_snapshot;
 use crate::mcp::cad_choice;
 use crate::mcp::cad_preview::{Claims, Origin, Subject, bom_views, within};
-use crate::renders;
+use crate::renders::{self, RenderFailureCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-struct Selected<'a> {
-    row: &'a BomLineReview,
+/// 包围盒相距超过它（毫米）的零件不算挨着。
+const APART_MM: f64 = 1.0;
+
+struct Selected {
+    row: BomLineReview,
     paths: Vec<String>,
 }
 
@@ -34,26 +39,28 @@ enum Drawing {
     },
 }
 
-struct Prepared<'a> {
+pub(crate) struct Prepared {
     kind: &'static str,
-    title: String,
-    focus: Vec<Selected<'a>>,
+    pub(crate) title: String,
+    focus: Vec<Selected>,
+    /// 焦点和参照应当挨在一起的图，列出全部实例。
+    joined: Vec<String>,
     drawing: Drawing,
 }
 
-fn prepare<'a>(
+fn prepare(
     mut view: BomExportView,
-    rows: &'a [BomLineReview],
+    rows: &[BomLineReview],
     known: &HashSet<&str>,
     location: &[u32],
-) -> Result<Prepared<'a>> {
+) -> Result<Prepared> {
     if !(1..=bom_views::MAX_ROWS).contains(&view.focus.len()) {
         return Err(format!("focus 需指定 1 至 {} 个不同的 BOM 行", bom_views::MAX_ROWS).into());
     }
     if view.context.len() > 128 {
         return Err("每张图的焦点与参照合计不超过 128 个实例".into());
     }
-    let mut focus: Vec<Selected<'_>> = Vec::new();
+    let mut focus: Vec<Selected> = Vec::new();
     let mut used: Vec<(String, String)> = Vec::new();
     let mut select = |path: &str, owner: &str| -> Result<String> {
         let path = canonical_occurrence_path(path).map_err(|e| format!("{owner}：{e}"))?;
@@ -105,7 +112,7 @@ fn prepare<'a>(
             selected.push(path);
         }
         focus.push(Selected {
-            row,
+            row: row.clone(),
             paths: selected,
         });
     }
@@ -145,6 +152,7 @@ fn prepare<'a>(
                 kind: "location",
                 title: view.title,
                 focus,
+                joined: Vec::new(),
                 drawing: Drawing::Location(args),
             });
         }
@@ -160,7 +168,7 @@ fn prepare<'a>(
     }
     let mut targets = Vec::new();
     for selected in &focus {
-        let row = selected.row;
+        let row = &selected.row;
         let prefix = location
             .iter()
             .position(|&n| n == row.bom_row)
@@ -172,6 +180,15 @@ fn prepare<'a>(
         }));
     }
     sop_render::group_assembly_targets(&mut targets);
+    let joined = if matches!(
+        view.kind,
+        Kind::Assembly | Kind::Pair | Kind::Prefab | Kind::Exploded
+    ) {
+        let paths = targets.iter().map(|target| &target.occurrence);
+        paths.chain(&view.context).cloned().collect()
+    } else {
+        Vec::new()
+    };
     let purpose = if view.kind == Kind::Foolproof {
         ViewPurpose::Foolproof
     } else {
@@ -190,6 +207,7 @@ fn prepare<'a>(
         kind,
         title: view.title,
         focus,
+        joined,
         drawing: Drawing::Local {
             subject: Box::new(subject),
             keep_side: view.side.is_some(),
@@ -197,8 +215,54 @@ fn prepare<'a>(
     })
 }
 
-impl Prepared<'_> {
-    fn draw(self, renderer: &mut Renderer, origin: Origin<'_>) -> Result<(Value, Vec<u8>)> {
+/// 不挨着的几处各取一个实例。装好的零件至少隔着别的件连在一起，分成几处多半是选件不在同一安装位。
+fn separate_places(paths: &[String], bounds: &[CadCandidateBounds]) -> Vec<String> {
+    let near = |a: &CadCandidateBounds, b: &CadCandidateBounds| {
+        (0..3).all(|i| a.min[i] <= b.max[i] + APART_MM && b.min[i] <= a.max[i] + APART_MM)
+    };
+    let mut left: Vec<usize> = (0..bounds.len()).collect();
+    let mut places = Vec::new();
+    while let Some(first) = left.first().copied() {
+        places.push(paths[first].clone());
+        let mut reached = vec![first];
+        while let Some(at) = reached.pop() {
+            left.retain(|&i| {
+                let joins = near(&bounds[at], &bounds[i]);
+                if joins && i != at {
+                    reached.push(i);
+                }
+                !joins
+            });
+        }
+    }
+    places
+}
+
+fn apart_note(places: &[String]) -> Option<String> {
+    const LISTED: usize = 4;
+    if places.len() < 2 {
+        return None;
+    }
+    let mut listed = places[..places.len().min(LISTED)].join("、");
+    if places.len() > LISTED {
+        listed.push_str(" 等");
+    }
+    Some(format!(
+        "图中零件分在 {} 处互不挨着（{listed}），请核对选的是不是同一安装位",
+        places.len()
+    ))
+}
+
+impl Prepared {
+    pub(crate) fn draw(
+        self,
+        renderer: &mut Renderer,
+        origin: Origin<'_>,
+    ) -> Result<(Value, StudioArtifact, Vec<u8>)> {
+        let bounds = (self.joined.iter())
+            .map(|path| renderer.occurrence_bounds(path))
+            .collect::<std::result::Result<Vec<_>, RenderError>>()?;
+        let apart = apart_note(&separate_places(&self.joined, &bounds));
         let (mut meta, mut artifact, png) = match self.drawing {
             Drawing::Location(args) => {
                 // 定位器只看这次点选的实例；复核与参照警告仍用原表。
@@ -222,7 +286,7 @@ impl Prepared<'_> {
                 };
                 let (mut summary, mut images) =
                     bom_views::draw(renderer, args, report, origin.project, origin.claims, 0)?;
-                let (artifact, png) = images.pop().ok_or("没有生成定位图")?;
+                let (mut artifact, png) = images.pop().ok_or("没有生成定位图")?;
                 let mut meta = summary["views"][0].take();
                 meta["context"] = summary["context"]["occurrences"].take();
                 meta["instances"] = summary["rows"]
@@ -237,6 +301,10 @@ impl Prepared<'_> {
                             .cloned()
                     })
                     .collect();
+                artifact.title = format!("{} · {}", self.title, artifact.title);
+                if meta["reuse"].is_object() {
+                    meta["reuse"]["intent"] = json!(self.title);
+                }
                 (meta, artifact, png)
             }
             Drawing::Local { subject, keep_side } => {
@@ -252,7 +320,7 @@ impl Prepared<'_> {
                         artifact.warnings.push(format!(
                             "第{}行：{}",
                             selected.row.bom_row,
-                            bom_views::difference_text(selected.row)
+                            bom_views::difference_text(&selected.row)
                         ));
                     }
                 }
@@ -261,7 +329,11 @@ impl Prepared<'_> {
         };
         let risks = meta["risks"].as_array().ok_or("出图结果缺少风险判定")?;
         if png.is_empty() || risks.iter().any(|risk| risk == "blank") {
-            return Err("没有生成图片或图片空白".into());
+            return Err(match apart {
+                Some(apart) => format!("零件太小，图片近乎空白。{apart}"),
+                None => "没有生成图片或图片空白".to_owned(),
+            }
+            .into());
         }
         let composition = &meta["composition"];
         let expected: usize = self.focus.iter().map(|f| f.paths.len()).sum();
@@ -279,6 +351,12 @@ impl Prepared<'_> {
                 .warnings
                 .push("焦点存在遮挡，请核对各实例的 blockedBy".into());
         }
+        if let Some(apart) = apart {
+            artifact.warnings.push(apart);
+            if let Some(risks) = meta["risks"].as_array_mut() {
+                risks.push(json!("detached"));
+            }
+        }
         meta["kind"] = json!(self.kind);
         meta["title"] = json!(self.title);
         meta["focus"] = self
@@ -292,7 +370,7 @@ impl Prepared<'_> {
             })
             .collect();
         meta["warnings"] = json!(artifact.warnings);
-        Ok((meta, png))
+        Ok((meta, artifact, png))
     }
 }
 
@@ -326,11 +404,11 @@ fn require_new_directory(out: &Path) -> Result<()> {
     }
 }
 
-fn prepare_batch<'a>(
+fn prepare_batch(
     plan: BomExportPlan,
-    rows: &'a [BomLineReview],
+    rows: &[BomLineReview],
     known: &HashSet<&str>,
-) -> Result<Vec<Prepared<'a>>> {
+) -> Result<Vec<Prepared>> {
     if !(1..=16).contains(&plan.views.len()) {
         return Err("views 一次指定 1 至 16 张图".into());
     }
@@ -347,18 +425,18 @@ fn prepare_batch<'a>(
     Ok(prepared)
 }
 
-pub fn export_bom_views(
-    store: &Store,
-    solidcraft: &Path,
-    project: &str,
-    plan: BomExportPlan,
-    out: &Path,
-    stage: &dyn Fn(&str),
-) -> Result<Value> {
-    let out = std::path::absolute(out)?;
-    require_new_directory(&out)?;
-    let report = store.bom_review_report(project)?;
-    let (prepared, step) = {
+/// 已核对的图单。出图和发布前的复查都按这份判定。
+pub(crate) struct Batch {
+    pub(crate) views: Vec<Prepared>,
+    pub(crate) step: PathBuf,
+    pub(crate) sha256: String,
+    rows: Vec<BomLineReview>,
+    claims: Claims,
+}
+
+impl Batch {
+    pub(crate) fn load(store: &Store, project: &str, plan: BomExportPlan) -> Result<Self> {
+        let report = store.bom_review_report(project)?;
         let (record, step) = verify_sources(store, project, &report.step_sha256)?;
         // 参照允许未匹配的实例，不能只从已经对上的 BOM 行找。
         let matches = &record.matches;
@@ -374,25 +452,59 @@ pub fn export_bom_views(
                     .map(|o| o.occurrence_id.as_str()),
             )
             .collect();
-        (prepare_batch(plan, &report.rows, &known)?, step)
-    };
+        Ok(Self {
+            views: prepare_batch(plan, &report.rows, &known)?,
+            step,
+            sha256: report.step_sha256,
+            claims: Claims::from_rows(&report.rows, store.reviewed_ingest(project)?.matches),
+            rows: report.rows,
+        })
+    }
+
+    pub(crate) fn origin<'a>(&'a self, project: &'a str) -> Origin<'a> {
+        Origin {
+            project,
+            sha256: &self.sha256,
+            claims: &self.claims,
+        }
+    }
+
+    /// 出图期间归档原件和复核结论都没变。
+    pub(crate) fn verify(
+        &self,
+        store: &Store,
+        project: &str,
+    ) -> std::result::Result<(), RenderFailureCode> {
+        verify_sources(store, project, &self.sha256)
+            .map_err(|_| RenderFailureCode::SourceChanged)?;
+        verify_snapshot(store, project, &self.sha256, &self.rows)
+            .map_err(|_| RenderFailureCode::SelectionChanged)
+    }
+}
+
+pub fn export_bom_views(
+    store: &Store,
+    solidcraft: &Path,
+    project: &str,
+    plan: BomExportPlan,
+    out: &Path,
+    stage: &dyn Fn(&str),
+) -> Result<Value> {
+    let out = std::path::absolute(out)?;
+    require_new_directory(&out)?;
+    let mut batch = Batch::load(store, project, plan)?;
+    let prepared = std::mem::take(&mut batch.views);
     let parent = out.parent().ok_or("请指定新目录")?;
     fs::create_dir_all(parent)?;
     let temp = tempfile::Builder::new()
         .prefix(".sop-")
         .tempdir_in(parent)?;
-    let claims = Claims::from_rows(&report.rows, store.reviewed_ingest(project)?.matches);
-    let origin = Origin {
-        project,
-        sha256: &report.step_sha256,
-        claims: &claims,
-    };
     let mut slot = None;
     let open = renders::acquire(
         &mut slot,
         solidcraft,
-        &step,
-        origin.sha256,
+        &batch.step,
+        &batch.sha256,
         &renders::work_dir(store),
         stage,
         &|| None,
@@ -402,8 +514,8 @@ pub fn export_bom_views(
     for (number, view) in (1..).zip(prepared) {
         stage(&format!("第 {number} 张图：{}", view.title));
         let file = format!("{number:02}-{}.png", view.kind);
-        let (mut meta, png) = view
-            .draw(&mut open.renderer, origin)
+        let (mut meta, _, png) = view
+            .draw(&mut open.renderer, batch.origin(project))
             .map_err(|e| format!("第 {number} 张图：{e}"))?;
         fs::write(temp.path().join(&file), png)?;
         meta["index"] = json!(number);
@@ -411,14 +523,15 @@ pub fn export_bom_views(
         views.push(meta);
     }
     let manifest = json!({
-        "projectId": project, "stepSha256": origin.sha256,
+        "projectId": project, "stepSha256": batch.sha256,
         "solidcraftVersion": open.renderer.version(), "views": views,
     });
     let mut bytes = serde_json::to_vec_pretty(&manifest)?;
     bytes.push(b'\n');
     fs::write(temp.path().join("manifest.json"), bytes)?;
-    verify_sources(store, project, origin.sha256)?;
-    verify_snapshot(store, project, origin.sha256, &report.rows)?;
+    batch
+        .verify(store, project)
+        .map_err(|_| "出图期间图纸或复核结果变了，图片没有保存，请重新出图")?;
     require_new_directory(&out)?;
     fs::rename(temp.path(), out)?;
     let _ = temp.keep();
@@ -452,6 +565,21 @@ mod tests {
             "{text}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn parts_joined_through_others_are_one_place() {
+        let at = |x: f64, width: f64| CadCandidateBounds {
+            min: [x, 0.0, 0.0],
+            max: [x + width, 5.0, 5.0],
+        };
+        let paths = ["2/1", "2/2", "2/3"].map(str::to_owned);
+        // 两颗螺钉隔着底板连在一起；去掉底板就是两处。
+        let screws = [at(0.0, 5.0), at(90.0, 5.0)];
+        let joined = [screws[0], screws[1], at(-10.0, 120.0)];
+        assert_eq!(separate_places(&paths, &joined), ["2/1"]);
+        assert_eq!(separate_places(&paths[..2], &screws), ["2/1", "2/2"]);
+        assert!(separate_places(&[], &[]).is_empty());
     }
 
     #[test]

@@ -66,6 +66,10 @@ $report.rows | Format-Table bomRow, name, state, count
 
 [七种图的完整示例](../scripts/fixtures/bom-views.json)使用仓库的[合成 BOM](../scripts/fixtures/legacy-production-bom.xls)和[公开双圆柱 STEP](verification/solidcraft.md)。先用 `bom list` 核对第 2 行已认定的两件为 `2/4` 和 `2/5`。如果 STEP 文件名与图号相同，内核可能将父装配也命名为同一图号。此时先由工程师核对父子关系和件数，不要直接导出。
 
+`assembly`、`pair`、`prefab` 和 `exploded` 会检查图中零件是否挨着，隔着其他件相连也算。分在几处时，清单的 `risks` 带 `detached`，`warnings` 列出各处的实例。这通常说明同款多件没有选到同一安装位。
+
+对话里的 Agent 用 `cad_bom_export` 提交同样格式的图单，图归档到对话，不写入目录。
+
 ## 导出并核对
 
 ```powershell

@@ -34,7 +34,7 @@ it("discovers Agent jobs launched after mount, then refreshes published drawings
   await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
   expect(hook.result.current.busy).toBe(true);
   expect(hook.result.current.job?.id).toBe(pending.id);
-  expect(hook.result.current.jobForPage(pending.pageId)?.id).toBe(pending.id);
+  expect(hook.result.current.jobForPage("second")?.id).toBe(pending.id);
   expect(hook.result.current.jobForPage("other-page")).toBeUndefined();
 
   await act(async () => { await vi.advanceTimersByTimeAsync(1250); });
