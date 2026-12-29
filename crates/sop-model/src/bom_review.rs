@@ -191,3 +191,49 @@ pub struct ViewerAssembly {
     pub body_count: usize,
     pub rows: Vec<ViewerMaterial>,
 }
+
+/// 桌面查看器的装配视图，出图前须在项目中重新核对。
+/// version 为格式版本，title 为局部图标题，engine_revision 为 SolidCraft 的 40 位提交标识。
+/// step_sha256 和 bom_sha256 取自原件，没加载 BOM 时后者为空。
+/// camera 记录眼位、目标和屏幕上方向，scale 为正交视口高度或透视竖直视场角（度）。
+/// viewport 按宽、高记录像素数，focus 按 BOM 行列出选中的安装位置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerSnapshot {
+    pub version: u32,
+    pub title: String,
+    pub step_sha256: String,
+    pub bom_sha256: Option<String>,
+    pub engine_revision: String,
+    pub camera: crate::Camera,
+    pub viewport: [u32; 2],
+    pub focus: Vec<ViewerFocus>,
+}
+
+impl ViewerSnapshot {
+    pub const VERSION: u32 = 1;
+    pub const MAX_BYTES: u64 = 16 << 20;
+}
+
+/// row 为生产 BOM 行号，未加载 BOM 时仅为查看器的临时索引。part_no 为该行料号。
+/// state 为选件时的匹配状态，复核以项目为准。occurrences 只含本次选中的实例。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerFocus {
+    pub row: u32,
+    pub part_no: String,
+    pub state: crate::BomMatchState,
+    pub occurrences: Vec<ViewerPlacement>,
+}
+
+/// id 为以 / 分隔的完整数字路径，跨引擎版本可能变化。
+/// path 为从最外层到所选实例的完整名称链，用于在项目中重定位。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerPlacement {
+    pub id: String,
+    pub path: Vec<String>,
+}

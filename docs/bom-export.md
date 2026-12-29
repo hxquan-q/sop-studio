@@ -25,6 +25,25 @@ $report.rows | Format-Table bomRow, name, state, count
 
 每件附包围盒的中心和尺寸（世界坐标，毫米），可用来定取景中心。挨着按包围盒判断（相距不超过 1 mm），不证明接触或装配关系。没对上的行没有认定的实例，只报差异。
 
+## 从装配查看器带入选件和视角
+
+用同一份 STEP 和生产 BOM 打开装配。在清单里勾选这张图要画的实例，切到正交视图，调整角度和缩放，按 `Ctrl+S` 保存 `.view.json`。逐处定位只改变镜头，仍勾选四处就会带入四处。只画一处时，展开该行并只勾选那一处。用 `Ctrl+L` 可以在原装配中恢复选件和镜头。
+
+以下命令把一份视图转成一张 `assembly` 局部图的图单。选好输出文件名，保留已有图单。
+
+```powershell
+$output = Join-Path $PWD '局部图单.json'
+if (Test-Path -LiteralPath $output) { throw '图单已存在，请换个文件名' }
+$plan = .\sop.exe bom plan --store $store $project --view .\安装位.view.json
+if ($LASTEXITCODE -ne 0) { throw '请核对原件、复核状态和视角' }
+[IO.File]::WriteAllText($output, ($plan -join [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
+.\sop.exe bom export --store $store $project --plan $output --out .\局部图
+```
+
+项目须登记 STEP 和 BOM 两份原件。转换会核对两份原件的摘要、行号、料号和项目当前认定的实例。不同内核版本可能为同一位置分配不同编号，程序在该行内按完整实例名称链重新定位。找不到唯一位置、行待复核或选件互相嵌套时，先在 Studio 核实。
+
+图单保留视线方向、中心和取景高度，按视口比例把每边调整到 320 至 1600 像素。出图使用 Studio 的标色和标注。透视、翻转或滚转的镜头无法转成图单。保存前先退出剖切和爆炸视图。单独打开 STEP 或只看整机时可以保存视图，转换图单还需要生产 BOM 和已勾选的实例。
+
 ## 写图单
 
 把下面的内容存为 UTF-8 文件 `图单.json`。示例使用公开双圆柱样件，实际出图时换成上一步查到的行号和路径。

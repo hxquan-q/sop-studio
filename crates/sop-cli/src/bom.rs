@@ -2,15 +2,16 @@
 
 use std::error::Error;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
-use sop_model::{BomExportPlan, BomLineReview, BomMatchState};
+use sop_model::{BomExportPlan, BomLineReview, BomMatchState, ViewerSnapshot};
 use sop_server::{
     BomFigures, MAX_FIGURE_ROWS, NearTarget, bom_difference_text, draw_bom_rows, export_bom_views,
-    list_bom_neighbours,
+    list_bom_neighbours, plan_bom_view,
 };
 
 use crate::StoreArg;
@@ -55,6 +56,16 @@ pub enum BomCommand {
         /// 输出 JSON
         #[arg(long)]
         json: bool,
+    },
+    /// 核对桌面查看器快照，输出一张局部图的 JSON 图单
+    Plan {
+        #[command(flatten)]
+        store: StoreArg,
+        /// 项目编号，见 `sop projects`
+        project: String,
+        /// 桌面查看器保存的 JSON 快照
+        #[arg(long)]
+        view: PathBuf,
     },
     /// 按 BOM 行和指定实例批量出图，整批成功后写入新目录
     Export {
@@ -181,6 +192,27 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 print_neighbours(&found);
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        BomCommand::Plan {
+            store,
+            project,
+            view,
+        } => {
+            let mut bytes = Vec::new();
+            fs::File::open(&view)
+                .and_then(|file| {
+                    file.take(ViewerSnapshot::MAX_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                })
+                .map_err(|e| format!("无法读取视图 {}：{e}", view.display()))?;
+            if bytes.len() as u64 > ViewerSnapshot::MAX_BYTES {
+                return Err("视图超过 16 MB，请减少选件".into());
+            }
+            let snapshot =
+                serde_json::from_slice(&bytes).map_err(|e| format!("视图格式无效：{e}"))?;
+            let plan = plan_bom_view(&store.open_existing()?, &project, &snapshot)?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(ExitCode::SUCCESS)
         }
         BomCommand::Export {

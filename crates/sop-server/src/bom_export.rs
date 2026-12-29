@@ -1,6 +1,6 @@
 //! 一次核对整批 BOM 选件，只打开一个模型。命令行把图片和清单一起发布，对话里归档成预览图。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::io::ErrorKind;
@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use sop_model::{
     ArtifactKind, BomExportKind as Kind, BomExportPlan, BomExportView, BomLineReview,
-    BomReviewReport, CadCandidateBounds, RenderStyle, StudioArtifact, ViewPurpose,
+    BomReviewReport, CadCandidateBounds, Camera, Projection, RenderStyle, StudioArtifact,
+    ViewPurpose, ViewerSnapshot,
 };
 use sop_render::{
     FocusTarget, LABEL_GROUP_COLORS, RenderError, Renderer, canonical_occurrence_path,
 };
-use sop_store::Store;
+use sop_store::{IngestRecord, Store};
 
 use crate::bom_figures::verify_snapshot;
 use crate::mcp::cad_choice;
@@ -48,6 +49,29 @@ pub(crate) struct Prepared {
     drawing: Drawing,
 }
 
+fn settled_row(rows: &[BomLineReview], n: u32) -> Result<&BomLineReview> {
+    let row = rows
+        .iter()
+        .find(|r| r.bom_row == n)
+        .ok_or_else(|| format!("归档 BOM 中没有第 {n} 行"))?;
+    if !row.state.is_settled() {
+        return Err(cad_choice::unsettled(row, "出图").into());
+    }
+    Ok(row)
+}
+
+fn select_path(used: &mut Vec<(String, String)>, path: &str, owner: &str) -> Result<String> {
+    let path = canonical_occurrence_path(path).map_err(|e| format!("{owner}：{e}"))?;
+    if let Some((other, previous)) = used
+        .iter()
+        .find(|(other, _)| within(&path, other) || within(other, &path))
+    {
+        return Err(format!("{owner} 实例 {path} 与 {previous} 实例 {other} 重复或嵌套").into());
+    }
+    used.push((path.clone(), owner.to_owned()));
+    Ok(path)
+}
+
 fn prepare(
     mut view: BomExportView,
     rows: &[BomLineReview],
@@ -61,30 +85,11 @@ fn prepare(
         return Err("每张图的焦点与参照合计不超过 128 个实例".into());
     }
     let mut focus: Vec<Selected> = Vec::new();
-    let mut used: Vec<(String, String)> = Vec::new();
-    let mut select = |path: &str, owner: &str| -> Result<String> {
-        let path = canonical_occurrence_path(path).map_err(|e| format!("{owner}：{e}"))?;
-        if let Some((other, previous)) = used
-            .iter()
-            .find(|(other, _)| within(&path, other) || within(other, &path))
-        {
-            return Err(
-                format!("{owner} 实例 {path} 与 {previous} 实例 {other} 重复或嵌套").into(),
-            );
-        }
-        used.push((path.clone(), owner.to_owned()));
-        Ok(path)
-    };
+    let mut used = Vec::new();
     let mut count = 0;
     for item in view.focus {
         let n = item.row;
-        let row = rows
-            .iter()
-            .find(|r| r.bom_row == n)
-            .ok_or_else(|| format!("归档 BOM 中没有第 {n} 行"))?;
-        if !row.state.is_settled() {
-            return Err(cad_choice::unsettled(row, "出图").into());
-        }
+        let row = settled_row(rows, n)?;
         if focus.iter().any(|f| f.row.bom_row == n) {
             return Err(format!("BOM 第 {n} 行重复，请把实例放在同一项里").into());
         }
@@ -105,7 +110,7 @@ fn prepare(
         let owner = format!("BOM 第 {n} 行");
         let mut selected = Vec::new();
         for path in paths {
-            let path = select(&path, &owner)?;
+            let path = select_path(&mut used, &path, &owner)?;
             if !row.occurrences().any(|id| id == path) {
                 return Err(format!("实例 {path} 不属于 {owner} 认定的实例").into());
             }
@@ -117,7 +122,7 @@ fn prepare(
         });
     }
     for path in &mut view.context {
-        *path = select(path, "context")?;
+        *path = select_path(&mut used, path, "context")?;
         if !known.contains(path.as_str()) {
             return Err(format!("归档 STEP 中没有参照实例 {path}").into());
         }
@@ -374,11 +379,7 @@ impl Prepared {
     }
 }
 
-fn verify_sources(
-    store: &Store,
-    project: &str,
-    expected: &str,
-) -> Result<(sop_store::IngestRecord, PathBuf)> {
+fn verify_sources(store: &Store, project: &str, expected: &str) -> Result<(IngestRecord, PathBuf)> {
     let (record, sha256) = store.material_sources(project)?;
     let (step, file) = store.step_source(project)?;
     if sha256 != expected || file.sha256 != expected {
@@ -425,6 +426,141 @@ fn prepare_batch(
     Ok(prepared)
 }
 
+fn archived_placements(record: &IngestRecord) -> impl Iterator<Item = (&str, &[String])> {
+    let matches = &record.matches;
+    matches
+        .lines
+        .iter()
+        .flat_map(|line| &line.candidates)
+        .map(|c| (c.occurrence_id.as_str(), c.path.as_slice()))
+        .chain(
+            matches
+                .unmatched_occurrences
+                .iter()
+                .map(|o| (o.occurrence_id.as_str(), o.path.as_slice())),
+        )
+}
+
+/// 只核对原件、选件和相机，返回可直接交给 BOM 导出的局部图图单。
+pub fn plan_bom_view(store: &Store, project: &str, snapshot: &ViewerSnapshot) -> Result<Value> {
+    let (record, step) = store.material_sources(project)?;
+    let report = store.bom_review_report(project)?;
+    if step != report.step_sha256 {
+        return Err("核对快照期间 STEP 原件变了，请重新核对".into());
+    }
+    snapshot_plan(snapshot, &record, &report)
+}
+
+fn snapshot_plan(
+    snapshot: &ViewerSnapshot,
+    record: &IngestRecord,
+    report: &BomReviewReport,
+) -> Result<Value> {
+    if snapshot.version != ViewerSnapshot::VERSION {
+        return Err(format!("不支持查看器快照版本 {}", snapshot.version).into());
+    }
+    let revision = &snapshot.engine_revision;
+    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("engineRevision 须为 40 位十六进制提交标识".into());
+    }
+    if snapshot.step_sha256 != report.step_sha256 {
+        return Err("快照与项目的 STEP 原件摘要不一致".into());
+    }
+    let bom = record.bom_source.as_ref().ok_or("项目未记录 BOM 原件")?;
+    if snapshot.bom_sha256.as_deref().ok_or("快照未加载 BOM")? != bom.sha256 {
+        return Err("快照与项目的 BOM 原件摘要不一致".into());
+    }
+
+    if !(1..=bom_views::MAX_ROWS).contains(&snapshot.focus.len()) {
+        return Err(format!("局部图需选择 1 至 {} 个不同的 BOM 行", bom_views::MAX_ROWS).into());
+    }
+    let names: HashMap<_, _> = archived_placements(record).collect();
+    let mut used = Vec::new();
+    let mut focus = Vec::new();
+    for item in &snapshot.focus {
+        let row = settled_row(&report.rows, item.row)?;
+        let owner = format!("快照 BOM 第 {} 行", item.row);
+        if item.part_no.trim().is_empty() || item.part_no != row.part_no {
+            return Err(format!("{owner} 料号与项目不符").into());
+        }
+        let mut occurrences = Vec::new();
+        for place in &item.occurrences {
+            if used.len() == bom_views::MAX_TARGETS {
+                return Err(format!("每张局部图最多选择 {} 个实例", bom_views::MAX_TARGETS).into());
+            }
+            select_path(&mut used, &place.id, &owner)?;
+            if place.path.is_empty() || place.path.iter().any(|name| name.trim().is_empty()) {
+                return Err(format!("{owner} 实例 {} 缺少完整名称链", place.id).into());
+            }
+            let mut found = row
+                .occurrences()
+                .filter(|&id| names.get(id).copied() == Some(place.path.as_slice()));
+            let id = found.next().ok_or_else(|| {
+                format!("{owner} 实例 {} 的完整名称链未匹配该行认定的实例", place.id)
+            })?;
+            if found.next().is_some() {
+                return Err(format!("{owner} 实例 {} 的完整名称链有歧义", place.id).into());
+            }
+            occurrences.push(id);
+        }
+        focus.push(json!({"row": item.row, "occurrences": occurrences}));
+    }
+
+    let camera = &snapshot.camera;
+    let direction = snapshot_direction(camera)?;
+    let [w, h] = snapshot.viewport;
+    let min = 320.0 / f64::from(w.min(h));
+    let max = 1600.0 / f64::from(w.max(h));
+    if w == 0 || h == 0 || min > max {
+        return Err("视口宽高须为正，且能等比缩放到每边 320 至 1600 像素".into());
+    }
+    let scale = 1.0_f64.clamp(min, max);
+    let [width, height] = snapshot
+        .viewport
+        .map(|v| (f64::from(v) * scale).round() as u32);
+    let plan = json!({"views": [{
+        "kind": "assembly", "title": snapshot.title, "focus": focus,
+        "viewDirection": direction,
+        "framing": {"target": camera.target, "distance": camera.scale / 0.8},
+        "size": {"width": width, "height": height},
+    }]});
+    let parsed = serde_json::from_value(plan.clone())?;
+    prepare_batch(parsed, &report.rows, &HashSet::new())?;
+    Ok(plan)
+}
+
+fn snapshot_direction(camera: &Camera) -> Result<[f64; 3]> {
+    if camera.projection != Projection::Orthographic {
+        return Err("局部图不支持透视相机，请切换为正交投影".into());
+    }
+    let unit = |v: [f64; 3]| -> Result<[f64; 3]> {
+        let length = v[0].hypot(v[1]).hypot(v[2]);
+        if !length.is_finite() || length == 0.0 {
+            return Err("相机视线和屏幕上方向须为有效的非零向量".into());
+        }
+        Ok(v.map(|x| x / length))
+    };
+    let offset = [0, 1, 2].map(|i| camera.target[i] - camera.eye[i]);
+    let distance = offset[0].hypot(offset[1]).hypot(offset[2]);
+    if !camera.scale.is_finite()
+        || camera.scale <= 0.0
+        || (distance * 0.8 - camera.scale).abs() > camera.scale * 1e-6
+    {
+        return Err("正交取景高度与相机距离不符".into());
+    }
+    let direction = unit(offset)?;
+    let up = unit(camera.up)?;
+    let [_, expected] = sop_render::view_axes(direction);
+    if up
+        .into_iter()
+        .zip(expected)
+        .any(|(a, b)| (a - b).abs() > 1e-6)
+    {
+        return Err("图单无法保留相机翻转或滚转，请在查看器中恢复默认上方向".into());
+    }
+    Ok(direction)
+}
+
 /// 已核对的图单。出图和发布前的复查都按这份判定。
 pub(crate) struct Batch {
     pub(crate) views: Vec<Prepared>,
@@ -439,19 +575,7 @@ impl Batch {
         let report = store.bom_review_report(project)?;
         let (record, step) = verify_sources(store, project, &report.step_sha256)?;
         // 参照允许未匹配的实例，不能只从已经对上的 BOM 行找。
-        let matches = &record.matches;
-        let known = matches
-            .lines
-            .iter()
-            .flat_map(|line| &line.candidates)
-            .map(|c| c.occurrence_id.as_str())
-            .chain(
-                matches
-                    .unmatched_occurrences
-                    .iter()
-                    .map(|o| o.occurrence_id.as_str()),
-            )
-            .collect();
+        let known = archived_placements(&record).map(|(id, _)| id).collect();
         Ok(Self {
             views: prepare_batch(plan, &report.rows, &known)?,
             step,
@@ -542,6 +666,154 @@ pub fn export_bom_views(
 mod tests {
     use super::*;
     use sop_model::{BomDifference, BomDifferenceField, BomMatchState};
+
+    fn snapshot_fixture() -> Result<(ViewerSnapshot, IngestRecord, BomReviewReport)> {
+        let snapshot = serde_json::from_value(json!({
+            "version": 1, "title": "右侧销的位置", "engineRevision": "c".repeat(40),
+            "stepSha256": "a".repeat(64), "bomSha256": "b".repeat(64),
+            "camera": {
+                "eye": [-59, -78, 3], "target": [1, 2, 3], "up": [0, 0, 1],
+                "projection": "orthographic", "scale": 80
+            },
+            "viewport": [1920, 1080],
+            "focus": [{"row": 10, "partNo": "P10", "state": "matched",
+                "occurrences": [{"id": "2/4", "path": ["右座", "销"]}]}]
+        }))?;
+        let record = serde_json::from_value(json!({
+            "sources": [], "bom": [], "allocations": [], "findings": [],
+            "bomSource": {"path": "bom.xls", "sha256": "b".repeat(64), "declarations": {}},
+            "matches": {
+                "lines": [{"row": 10, "candidates": [{
+                    "occurrenceId": "2/4", "path": ["左座", "销"], "bodyCount": 1,
+                    "basis": {"kind": "name", "name": "销"}, "rank": 3
+                }]}],
+                "unmatchedOccurrences": [{
+                    "occurrenceId": "3/4", "path": ["右座", "销"],
+                    "componentName": "销", "bodies": ["1"]
+                }]
+            }
+        }))?;
+        let report = BomReviewReport {
+            step_sha256: "a".repeat(64),
+            rows: vec![cad_choice::judged(
+                10,
+                BomMatchState::Confirmed,
+                &["2/4", "3/4"],
+            )],
+            unassigned: Vec::new(),
+        };
+        Ok((snapshot, record, report))
+    }
+
+    #[test]
+    fn snapshot_relocates_only_the_selected_instance_and_keeps_the_camera() -> Result<()> {
+        let (snapshot, record, report) = snapshot_fixture()?;
+        let plan = snapshot_plan(&snapshot, &record, &report)?;
+        assert_eq!(
+            plan,
+            json!({"views": [{
+                "kind": "assembly", "title": "右侧销的位置",
+                "focus": [{"row": 10, "occurrences": ["3/4"]}],
+                "viewDirection": [0.6, 0.8, 0.0],
+                "framing": {"target": [1.0, 2.0, 3.0], "distance": 100.0},
+                "size": {"width": 1600, "height": 900}
+            }]})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_requires_the_same_originals_and_a_current_review() -> Result<()> {
+        let (snapshot, mut record, mut report) = snapshot_fixture()?;
+        for (field, value) in [
+            ("version", json!(2)),
+            ("engineRevision", json!("g".repeat(40))),
+            ("stepSha256", json!("d".repeat(64))),
+            ("bomSha256", json!("e".repeat(64))),
+            ("bomSha256", Value::Null),
+            ("focus", json!([])),
+        ] {
+            let mut input = serde_json::to_value(&snapshot)?;
+            input[field] = value;
+            let invalid = serde_json::from_value(input)?;
+            assert!(
+                snapshot_plan(&invalid, &record, &report).is_err(),
+                "{field}"
+            );
+        }
+        report.rows[0].state = BomMatchState::NeedsReview;
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        report.rows[0] = cad_choice::judged(10, BomMatchState::Matched, &["2/4"]);
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        report.rows[0] = cad_choice::judged(10, BomMatchState::Matched, &["3/4"]);
+        snapshot_plan(&snapshot, &record, &report)?;
+        record.bom_source = None;
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_never_uses_an_old_id_to_break_a_tie_or_fill_a_gap() -> Result<()> {
+        let (snapshot, mut record, report) = snapshot_fixture()?;
+        for (field, value) in [
+            ("row", json!(11)),
+            ("partNo", json!("P11")),
+            ("occurrences", json!([])),
+            ("occurrences", json!([{"id":"2/4", "path":["销"]}])),
+            (
+                "occurrences",
+                json!([
+                    {"id":"2/4", "path":["右座","销"]}, {"id":"2/5", "path":["右座","销"]}
+                ]),
+            ),
+            (
+                "occurrences",
+                json!([
+                    {"id":"2/4", "path":["右座","销"]}, {"id":"2/4/1", "path":["左座","销"]}
+                ]),
+            ),
+        ] {
+            let mut input = serde_json::to_value(&snapshot)?;
+            input["focus"][0][field] = value;
+            let invalid = serde_json::from_value(input)?;
+            assert!(
+                snapshot_plan(&invalid, &record, &report).is_err(),
+                "{field}"
+            );
+        }
+        record.matches.lines[0].candidates[0].path = vec!["右座".into(), "销".into()];
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rejects_perspective_flip_roll_and_degenerate_views() -> Result<()> {
+        let (mut snapshot, record, report) = snapshot_fixture()?;
+        snapshot.viewport = [200, 100];
+        snapshot.camera.eye = [1.0, 2.0, 8.0];
+        snapshot.camera.up = [0.0, 1.0, 0.0];
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        snapshot.camera.scale = 4.0;
+        let plan = snapshot_plan(&snapshot, &record, &report)?;
+        assert_eq!(plan["views"][0]["viewDirection"], json!([0.0, 0.0, -1.0]));
+        assert_eq!(plan["views"][0]["size"], json!({"width":640, "height":320}));
+        for viewport in [[0, 720], [1920, 320]] {
+            snapshot.viewport = viewport;
+            assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        }
+        snapshot.viewport = [800, 600];
+        for up in [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0; 3]] {
+            snapshot.camera.up = up;
+            assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        }
+        snapshot.camera.up = [0.0, 1.0, 0.0];
+        snapshot.camera.projection = Projection::Perspective;
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        snapshot.camera.projection = Projection::Orthographic;
+        snapshot.camera.eye = snapshot.camera.target;
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        Ok(())
+    }
 
     #[test]
     fn mixed_batch_reports_the_view_and_unsettled_row() -> Result<()> {
