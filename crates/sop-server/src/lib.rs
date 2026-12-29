@@ -6,6 +6,7 @@ mod api;
 mod assets;
 mod bom_export;
 mod bom_figures;
+mod bom_near;
 mod bom_reviews;
 mod chat_api;
 mod comments;
@@ -27,6 +28,7 @@ pub use api::{
 pub use assets::{Asset, DirAssets, WebAssets};
 pub use bom_export::export_bom_views;
 pub use bom_figures::{BomFigures, draw_bom_rows};
+pub use bom_near::{NearTarget, list_bom_neighbours};
 pub use error::ApiError;
 pub use imports::{ImportJob, ImportState};
 pub use mcp::cad_preview::bom_views::{
