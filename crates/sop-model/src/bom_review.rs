@@ -3,6 +3,18 @@ use ts_rs::TS;
 
 use crate::Quantity;
 
+/// accentModel 多焦点装配图按标签前缀分组：前缀、颜色、中文色名，前缀相同即同色。
+pub const LABEL_GROUP_COLORS: &[(&str, &str, &str)] = &[
+    ("1:", "#EAB308", "黄"),
+    ("2:", "#DC2626", "红"),
+    ("3:", "#16A34A", "绿"),
+    ("4:", "#2563EB", "蓝"),
+    ("5:", "#9333EA", "紫"),
+    ("6:", "#E8590C", "橙"),
+    ("7:", "#0891B2", "青"),
+    ("8:", "#DB2777", "粉"),
+];
+
 /// 一行生产 BOM 与 STEP 实例对得上的程度。只有 matched 和 confirmed 能直接出图、当身份依据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
