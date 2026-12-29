@@ -55,8 +55,16 @@ pub(super) fn schema() -> Value {
         }),
         &["kind", "title", "focus"],
     );
+    let digest = json!({"type":"string", "pattern":"^[a-f0-9]{64}$"});
+    let mut source = object(
+        json!({
+            "stepSha256": digest, "bomSha256": digest, "selectionSha256": digest,
+        }),
+        &["stepSha256", "bomSha256", "selectionSha256"],
+    );
+    source["description"] = json!("仅用于从装配查看器转换的局部图，原样保留图单内的原件和选件摘要");
     object(
-        json!({"views": {
+        json!({"source": source, "views": {
             "type": "array", "minItems": 1, "maxItems": 16, "items": view,
             "description": "按出图顺序列出；定位图放在对应局部图前面，后面的图沿用它给各行的颜色",
         }}),
@@ -198,6 +206,9 @@ impl Work {
                 &|| self.job.cancelled(),
             )
             .map_err(RenderFailureCode::from)?;
+            batch
+                .verify_renderer(&mut open.renderer)
+                .map_err(RenderFailureCode::from)?;
             for (index, view) in (1..).zip(std::mem::take(&mut batch.views)) {
                 self.check()?;
                 let title = view.title.clone();

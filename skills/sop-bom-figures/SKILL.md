@@ -5,7 +5,7 @@ description: 用 SOP Studio 的 sop 命令行，按 BOM 行在 STEP 整机里找
 
 # 按 BOM 行找零件和出装配图
 
-`sop` 读 SOP Studio 里已经导入的项目，不用打开界面。本技能只用 `sop projects` 和 `sop bom` 下的 `list`、`near`、`render`、`export`，这几条不改项目，也不能确认复核结论。
+`sop` 读 SOP Studio 里已经导入的项目，不用打开界面。本技能只用 `sop projects` 和 `sop bom` 下的 `list`、`near`、`render`、`plan`、`export`，这几条不改项目，也不能确认复核结论。
 
 ## 先守住这几条
 

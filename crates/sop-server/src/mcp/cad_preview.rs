@@ -17,6 +17,7 @@ use sop_render::{
 
 /// 不填 size 时的预览像素尺寸。
 const DEFAULT_SIZE: [u32; 2] = [1024, 768];
+pub(crate) const MAX_LOCAL_INSTANCES: usize = 128;
 /// 多视角对照页每格的默认像素尺寸；总图约 1292x972，便于一次看全四个候选。
 const SHEET_CELL_SIZE: [u32; 2] = [640, 480];
 const SHEET_KEYS: [&str; 4] = ["A", "B", "C", "D"];
@@ -490,10 +491,12 @@ impl Subject {
         if request.intent.chars().count() > 120 || request.intent.chars().any(char::is_control) {
             return Err(RenderError::Invalid("图名请用 120 字以内的单行文字".into()));
         }
-        if request.focus.is_empty() || request.focus.len() + request.context.len() > 128 {
-            return Err(RenderError::Invalid(
-                "请指定焦点，每张图的焦点与参照合计不超过 128 个实例".into(),
-            ));
+        if request.focus.is_empty()
+            || request.focus.len() + request.context.len() > MAX_LOCAL_INSTANCES
+        {
+            return Err(RenderError::Invalid(format!(
+                "请指定焦点，每张图的焦点与参照合计不超过 {MAX_LOCAL_INSTANCES} 个实例"
+            )));
         }
         match kind {
             ArtifactKind::Part if request.focus.len() != 1 || !request.context.is_empty() => {

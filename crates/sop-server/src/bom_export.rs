@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use sop_model::{
-    ArtifactKind, BomExportKind as Kind, BomExportPlan, BomExportView, BomLineReview,
-    BomReviewReport, CadCandidateBounds, Camera, Projection, RenderStyle, StudioArtifact,
-    ViewPurpose, ViewerSnapshot,
+    ArtifactKind, BomExportKind as Kind, BomExportPlan, BomExportSource, BomExportView,
+    BomLineReview, BomReviewReport, CadCandidateBounds, Camera, Projection, RenderStyle,
+    StudioArtifact, ViewPurpose, ViewerPlacement, ViewerSnapshot,
 };
 use sop_render::{
     FocusTarget, LABEL_GROUP_COLORS, RenderError, Renderer, canonical_occurrence_path,
@@ -19,7 +19,7 @@ use sop_store::{IngestRecord, Store};
 
 use crate::bom_figures::verify_snapshot;
 use crate::mcp::cad_choice;
-use crate::mcp::cad_preview::{Claims, Origin, Subject, bom_views, within};
+use crate::mcp::cad_preview::{Claims, MAX_LOCAL_INSTANCES, Origin, Subject, bom_views, within};
 use crate::renders::{self, RenderFailureCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -441,6 +441,95 @@ fn archived_placements(record: &IngestRecord) -> impl Iterator<Item = (&str, &[S
         )
 }
 
+/// 同一个实例可以出现在多行的候选中。不同实例即使只有一个已认定，也不能共用名称链。
+struct Placements<'a> {
+    names: HashMap<&'a str, &'a [String]>,
+    ids: HashMap<&'a [String], Option<&'a str>>,
+}
+
+impl<'a> Placements<'a> {
+    fn index(items: impl Iterator<Item = (&'a str, &'a [String])>) -> Result<Self> {
+        let mut names = HashMap::new();
+        let mut ids = HashMap::new();
+        for (id, path) in items {
+            if names
+                .insert(id, path)
+                .is_some_and(|previous| previous != path)
+            {
+                return Err(format!("实例 {id} 的名称链不一致").into());
+            }
+            let entry = ids.entry(path).or_insert(Some(id));
+            if *entry != Some(id) {
+                *entry = None;
+            }
+        }
+        Ok(Self { names, ids })
+    }
+
+    fn unique(&self, path: &[String], owner: &str) -> Result<&'a str> {
+        if path.is_empty() || path.iter().any(|name| name.trim().is_empty()) {
+            return Err(format!("{owner} 缺少完整名称链").into());
+        }
+        match self.ids.get(path) {
+            Some(Some(id)) => Ok(id),
+            Some(None) => Err(format!("{owner} 的完整名称链有歧义，请核对全部安装位").into()),
+            None => Err(format!("{owner} 的完整名称链未匹配任何实例").into()),
+        }
+    }
+
+    fn check(&self, expected: &[ViewerPlacement]) -> Result<()> {
+        for placement in expected {
+            if self.unique(&placement.path, &placement.id)? != placement.id {
+                return Err(format!("实例 {} 的安装位置已改变，请重新核对", placement.id).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+struct BoundView {
+    source: BomExportSource,
+    placements: Vec<ViewerPlacement>,
+}
+
+fn bind_view(
+    views: &[Prepared],
+    record: &IngestRecord,
+    step: &str,
+    index: &Placements<'_>,
+) -> Result<BoundView> {
+    let [view] = views else {
+        return Err("查看器图单只包含一张局部图".into());
+    };
+    let count: usize = view.focus.iter().map(|selected| selected.paths.len()).sum();
+    if view.kind != "assembly" || view.joined.len() != count {
+        return Err("查看器图单只支持选定的装配实例".into());
+    }
+    let mut evidence = Vec::new();
+    let mut placements = Vec::new();
+    for selected in &view.focus {
+        for id in &selected.paths {
+            let names = index
+                .names
+                .get(id.as_str())
+                .ok_or_else(|| format!("归档中没有实例 {id}"))?;
+            evidence.push((selected.row.bom_row, &selected.row.part_no, id, names));
+            placements.push(ViewerPlacement {
+                id: id.clone(),
+                path: names.to_vec(),
+            });
+        }
+    }
+    index.check(&placements)?;
+    let bom = record.bom_source.as_ref().ok_or("项目未记录 BOM 原件")?;
+    let source = BomExportSource {
+        step_sha256: step.to_owned(),
+        bom_sha256: bom.sha256.clone(),
+        selection_sha256: sop_store::sha256_hex(&serde_json::to_vec(&evidence)?),
+    };
+    Ok(BoundView { source, placements })
+}
+
 /// 只核对原件、选件和相机，返回可直接交给 BOM 导出的局部图图单。
 pub fn plan_bom_view(store: &Store, project: &str, snapshot: &ViewerSnapshot) -> Result<Value> {
     let (record, step) = store.material_sources(project)?;
@@ -474,7 +563,7 @@ fn snapshot_plan(
     if !(1..=bom_views::MAX_ROWS).contains(&snapshot.focus.len()) {
         return Err(format!("局部图需选择 1 至 {} 个不同的 BOM 行", bom_views::MAX_ROWS).into());
     }
-    let names: HashMap<_, _> = archived_placements(record).collect();
+    let index = Placements::index(archived_placements(record))?;
     let mut used = Vec::new();
     let mut focus = Vec::new();
     for item in &snapshot.focus {
@@ -485,21 +574,13 @@ fn snapshot_plan(
         }
         let mut occurrences = Vec::new();
         for place in &item.occurrences {
-            if used.len() == bom_views::MAX_TARGETS {
-                return Err(format!("每张局部图最多选择 {} 个实例", bom_views::MAX_TARGETS).into());
+            if used.len() == MAX_LOCAL_INSTANCES {
+                return Err(format!("每张局部图最多选择 {MAX_LOCAL_INSTANCES} 个实例").into());
             }
             select_path(&mut used, &place.id, &owner)?;
-            if place.path.is_empty() || place.path.iter().any(|name| name.trim().is_empty()) {
-                return Err(format!("{owner} 实例 {} 缺少完整名称链", place.id).into());
-            }
-            let mut found = row
-                .occurrences()
-                .filter(|&id| names.get(id).copied() == Some(place.path.as_slice()));
-            let id = found.next().ok_or_else(|| {
-                format!("{owner} 实例 {} 的完整名称链未匹配该行认定的实例", place.id)
-            })?;
-            if found.next().is_some() {
-                return Err(format!("{owner} 实例 {} 的完整名称链有歧义", place.id).into());
+            let id = index.unique(&place.path, &format!("{owner} 实例 {}", place.id))?;
+            if !row.occurrences().any(|candidate| candidate == id) {
+                return Err(format!("{owner} 未认定安装位 {id}").into());
             }
             occurrences.push(id);
         }
@@ -518,14 +599,15 @@ fn snapshot_plan(
     let [width, height] = snapshot
         .viewport
         .map(|v| (f64::from(v) * scale).round() as u32);
-    let plan = json!({"views": [{
+    let mut plan = json!({"views": [{
         "kind": "assembly", "title": snapshot.title, "focus": focus,
         "viewDirection": direction,
         "framing": {"target": camera.target, "distance": camera.scale / 0.8},
         "size": {"width": width, "height": height},
     }]});
     let parsed = serde_json::from_value(plan.clone())?;
-    prepare_batch(parsed, &report.rows, &HashSet::new())?;
+    let views = prepare_batch(parsed, &report.rows, &HashSet::new())?;
+    plan["source"] = json!(bind_view(&views, record, &report.step_sha256, &index)?.source);
     Ok(plan)
 }
 
@@ -550,6 +632,13 @@ fn snapshot_direction(camera: &Camera) -> Result<[f64; 3]> {
     }
     let direction = unit(offset)?;
     let up = unit(camera.up)?;
+    // Orbit 相机可记录世界上方向，比较的是它在屏幕上的投影。
+    let along = up
+        .into_iter()
+        .zip(direction)
+        .map(|(a, b)| a * b)
+        .sum::<f64>();
+    let up = unit([0, 1, 2].map(|i| up[i] - direction[i] * along))?;
     let [_, expected] = sop_render::view_axes(direction);
     if up
         .into_iter()
@@ -566,18 +655,32 @@ pub(crate) struct Batch {
     pub(crate) views: Vec<Prepared>,
     pub(crate) step: PathBuf,
     pub(crate) sha256: String,
+    bound: Option<BoundView>,
     rows: Vec<BomLineReview>,
     claims: Claims,
 }
 
 impl Batch {
-    pub(crate) fn load(store: &Store, project: &str, plan: BomExportPlan) -> Result<Self> {
+    pub(crate) fn load(store: &Store, project: &str, mut plan: BomExportPlan) -> Result<Self> {
         let report = store.bom_review_report(project)?;
         let (record, step) = verify_sources(store, project, &report.step_sha256)?;
         // 参照允许未匹配的实例，不能只从已经对上的 BOM 行找。
         let known = archived_placements(&record).map(|(id, _)| id).collect();
+        let source = plan.source.take();
+        let views = prepare_batch(plan, &report.rows, &known)?;
+        let bound = if let Some(expected) = source {
+            let index = Placements::index(archived_placements(&record))?;
+            let current = bind_view(&views, &record, &report.step_sha256, &index)?;
+            if expected != current.source {
+                return Err("图单与项目的原件或选件不一致，请重新转换视图".into());
+            }
+            Some(current)
+        } else {
+            None
+        };
         Ok(Self {
-            views: prepare_batch(plan, &report.rows, &known)?,
+            views,
+            bound,
             step,
             sha256: report.step_sha256,
             claims: Claims::from_rows(&report.rows, store.reviewed_ingest(project)?.matches),
@@ -593,14 +696,43 @@ impl Batch {
         }
     }
 
+    pub(crate) fn verify_renderer(
+        &self,
+        renderer: &mut Renderer,
+    ) -> std::result::Result<(), RenderError> {
+        let Some(bound) = &self.bound else {
+            return Ok(());
+        };
+        let actual = crate::mcp::read_component_occurrences(renderer)?;
+        Placements::index(
+            actual
+                .iter()
+                .map(|o| (o.occurrence_id.as_str(), o.path.as_slice())),
+        )
+        .and_then(|index| index.check(&bound.placements))
+        .map_err(|e| RenderError::Invalid(format!("出图内核的装配树与图单不一致：{e}")))
+    }
+
     /// 出图期间归档原件和复核结论都没变。
     pub(crate) fn verify(
         &self,
         store: &Store,
         project: &str,
     ) -> std::result::Result<(), RenderFailureCode> {
-        verify_sources(store, project, &self.sha256)
+        let (record, _) = verify_sources(store, project, &self.sha256)
             .map_err(|_| RenderFailureCode::SourceChanged)?;
+        if let Some(bound) = &self.bound {
+            if record
+                .bom_source
+                .as_ref()
+                .is_none_or(|bom| bom.sha256 != bound.source.bom_sha256)
+            {
+                return Err(RenderFailureCode::SourceChanged);
+            }
+            Placements::index(archived_placements(&record))
+                .and_then(|index| index.check(&bound.placements))
+                .map_err(|_| RenderFailureCode::SelectionChanged)?;
+        }
         verify_snapshot(store, project, &self.sha256, &self.rows)
             .map_err(|_| RenderFailureCode::SelectionChanged)
     }
@@ -634,6 +766,7 @@ pub fn export_bom_views(
         &|| None,
     )
     .map_err(|e| e.to_string())?;
+    batch.verify_renderer(&mut open.renderer)?;
     let mut views = Vec::new();
     for (number, view) in (1..).zip(prepared) {
         stage(&format!("第 {number} 张图：{}", view.title));
@@ -708,7 +841,28 @@ mod tests {
     #[test]
     fn snapshot_relocates_only_the_selected_instance_and_keeps_the_camera() -> Result<()> {
         let (snapshot, record, report) = snapshot_fixture()?;
-        let plan = snapshot_plan(&snapshot, &record, &report)?;
+        let mut plan = snapshot_plan(&snapshot, &record, &report)?;
+        let mut parsed: BomExportPlan = serde_json::from_value(plan.clone())?;
+        let expected = parsed.source.take().ok_or("图单缺少原件依据")?;
+        assert_eq!(expected.step_sha256, report.step_sha256);
+        assert_eq!(Some(expected.bom_sha256.clone()), snapshot.bom_sha256);
+        let views = prepare_batch(parsed, &report.rows, &HashSet::new())?;
+        let index = Placements::index(archived_placements(&record))?;
+        let binding = bind_view(&views, &record, &report.step_sha256, &index)?;
+        assert_eq!(expected, binding.source);
+        let mut reindexed = record.clone();
+        reindexed.matches.unmatched_occurrences[0].occurrence_id = "9/4".into();
+        let actual = Placements::index(archived_placements(&reindexed))?;
+        assert!(actual.check(&binding.placements).is_err());
+        let mut different = report.clone();
+        different.rows[0].part_no = "P11".into();
+        let parsed: BomExportPlan = serde_json::from_value(plan.clone())?;
+        let other = prepare_batch(parsed, &different.rows, &HashSet::new())?;
+        assert_ne!(
+            expected,
+            bind_view(&other, &record, &report.step_sha256, &index)?.source
+        );
+        plan.as_object_mut().ok_or("图单应为对象")?.remove("source");
         assert_eq!(
             plan,
             json!({"views": [{
@@ -783,6 +937,20 @@ mod tests {
         }
         record.matches.lines[0].candidates[0].path = vec!["右座".into(), "销".into()];
         assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguity_is_checked_across_the_whole_tree_before_reviewed_rows() -> Result<()> {
+        let (mut snapshot, mut record, mut report) = snapshot_fixture()?;
+        report.rows[0] = cad_choice::judged(10, BomMatchState::Confirmed, &["3/4"]);
+        snapshot.camera.eye = [1., -58., 83.];
+        assert!(snapshot_plan(&snapshot, &record, &report).is_ok());
+        record.matches.lines[0].candidates[0].path = vec!["右座".into(), "销".into()];
+        let error = snapshot_plan(&snapshot, &record, &report)
+            .err()
+            .ok_or("应拒绝重名位置")?;
+        assert!(error.to_string().contains("歧义"));
         Ok(())
     }
 

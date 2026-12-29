@@ -50,6 +50,7 @@ mod cad_bom_export;
 pub(crate) use cad::SequenceScan;
 pub(crate) mod cad_choice;
 mod cad_group;
+pub(crate) use cad_group::read_component_occurrences;
 mod cad_inspect;
 pub(crate) mod cad_nearby;
 mod cad_placements;

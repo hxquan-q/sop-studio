@@ -560,7 +560,7 @@ fn map_occurrence_bodies(
 }
 
 /// 一次 `component.list` 拿到全机所有实例的展开结果，供元数据与外部邻居实体名反查复用。
-pub(super) fn read_component_occurrences(
+pub(crate) fn read_component_occurrences(
     renderer: &mut Renderer,
 ) -> Result<Vec<sop_ingest::Occurrence>, RenderError> {
     let components = renderer.tool(

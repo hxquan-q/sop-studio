@@ -7,7 +7,19 @@ use crate::{Explode, Framing, SectionPlane, Side, ViewDirection};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BomExportPlan {
+    /// 从装配查看器生成的图单保留原件和选件依据。手写图单按项目当前认定核对。
+    #[serde(default, deserialize_with = "present")]
+    pub source: Option<BomExportSource>,
     pub views: Vec<BomExportView>,
+}
+
+/// STEP、生产 BOM 的原件摘要以及所选行、料号、实例路径和完整名称链的摘要。
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BomExportSource {
+    pub step_sha256: String,
+    pub bom_sha256: String,
+    pub selection_sha256: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
