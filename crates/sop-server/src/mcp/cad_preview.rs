@@ -45,6 +45,14 @@ impl Claims {
         }))
     }
 
+    /// 把这个实例或它的上级列为候选的 BOM 行，以及行里写的那个实例。
+    pub(super) fn rows_of<'a>(&'a self, path: &str) -> Vec<(&'a BomLineReview, &'a str)> {
+        let rows = self.0.as_ref().map_or(&[][..], |(rows, _)| rows);
+        rows.iter()
+            .filter_map(|row| Some((row, row.occurrences().find(|own| within(path, own))?)))
+            .collect()
+    }
+
     /// 焦点是候选，或藏完只剩候选时，在图名里标明；参照件是候选只写进警告。
     fn mark(
         &self,

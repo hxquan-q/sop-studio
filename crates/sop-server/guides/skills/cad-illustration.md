@@ -22,11 +22,11 @@
 工程师要某道工序的装配图、装配关系图或爆炸图时，用 `cad_bom_export({views})` 一次提交，不逐张试拍。只出回答得了具体问题的图，不必七种凑齐。
 
 1. **定料**：`assembly_materials({pageId})` 读本工序每项物料的 `bomRow`、`occurrences` 和用量。只有 `matched`、`confirmed` 的行能作焦点。有行没对上时先出其余的图，并把 `differences` 原样告诉工程师；没对上的零件是图里必不可少的主体时，等他复核后再出。本工序还没分料时，先按 `bom-allocation` 起草分料。工程师只要看图、不要写页时，用 `bom` 按工序名和工艺原文找出要装的行，出图后说明是按什么选的，请他核对。
-2. **选同一安装位**：同款有多件时，局部图只画一处，不按路径顺序取第一件。用 `cad_relations({occurrence})` 从一件查出同一孔串上的螺钉、垫片和承接件，或用 `cad_group({bomRows})` 取同一簇的实例，把这几件写进各行的 `occurrences`。承接件放 `context`。
+2. **选同一安装位**：同款有多件时，局部图只画一处，不按路径顺序取第一件。先从最小的那种零件里选一件（通常是螺钉），用 `cad_properties({occurrence,nearby:true})` 列出挨着它的零件和 BOM 行：本工序的行取列出的那几件，写进各行的 `occurrences`，承接件放 `context`。`insideShare` 大的穿在它里面，腔体这类大件排在最后。换一件再试，直到要画的几行都能在同一处找到；找不到时说明没有同一安装位的依据，不硬凑。大腔体参与时不用 `cad_group`，容易超时。
 3. **定图**：
    - `location` 放在最前，回答装在整机哪里，之后的图沿用它给各行的颜色。
    - `assembly` 回答装到什么上面、朝哪边；`pair` 回答两件怎么贴合。装好后互相遮住的，加 `section`。
-   - `exploded` 回答先后和叠放次序。`explode.direction` 是移开方向：取 `cad_relations` 的孔轴，从螺钉头一侧退出；已有 `cad_assembly_sequence` 时取 `insertionDirection` 的反方向。
+   - `exploded` 回答先后和叠放次序。`explode.direction` 是移开方向：紧固件沿自身轴线从钉头一侧退出，轴线用 `cad_relations({occurrence,mode:"fasteners"})` 查，直径大的一段是钉头，指向钉头的方向就是移开方向；已有 `cad_assembly_sequence` 时取 `insertionDirection` 的反方向。
    - `prefab` 画预制组件，`part` 画单件外形，`foolproof` 画缺口、极性等防错特征。朝向对错以工艺文件为准，图名里不写没有依据的结论。
 4. **定视角**：先不填，由 Studio 避挡。要看端面、缺口或缝隙时才给 `viewDirection` 或 `direction`，剖视用 `section`。
 5. **提交后**：图单有错会整份拒绝并指出第几张，改好重交。返回 `jobId` 后结束本段，等完成通知，不轮询。

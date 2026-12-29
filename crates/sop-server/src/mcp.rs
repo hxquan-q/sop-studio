@@ -51,6 +51,7 @@ pub(crate) use cad::SequenceScan;
 pub(crate) mod cad_choice;
 mod cad_group;
 mod cad_inspect;
+mod cad_nearby;
 mod cad_placements;
 pub(crate) mod cad_preview;
 mod cad_query;
@@ -375,7 +376,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_properties",
         access: Access::All,
-        description: "按完整实例路径查 SolidCraft 世界坐标、包围盒、位姿和质心。用于辨别重复实例、确定视图中心；位置不是工艺裁定。",
+        description: "按完整实例路径查 SolidCraft 世界坐标、包围盒、位姿和质心。用于辨别重复实例、确定视图中心；位置不是工艺裁定。传 nearby:true 另列包围盒与它相接的零件及所属 BOM 行，穿在它里面的排在前面，用来给同款多件选同一安装位；相接不证明接触或装配关系。",
     },
     ToolDef {
         name: "cad_pick",

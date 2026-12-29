@@ -41,7 +41,7 @@ pub(crate) struct Args {
     context: Vec<String>,
 }
 
-type Placed = Vec<(String, CadCandidateBounds)>;
+pub(in crate::mcp) type Placed = Vec<(String, CadCandidateBounds)>;
 
 /// 出图前备好的判定、实例树和全部实体的位置。
 pub(in crate::mcp) struct Prepared {
@@ -313,7 +313,7 @@ struct PlacedBody {
 }
 
 /// 整机全部实体的所属实例和世界包围盒：从顶层实例各查一次，不逐个查零件。
-fn placed_bodies(
+pub(in crate::mcp) fn placed_bodies(
     renderer: &mut Renderer,
     occurrences: &[Occurrence],
 ) -> Result<Placed, RenderError> {
@@ -333,12 +333,14 @@ fn placed_bodies(
     Ok(placed)
 }
 
-fn volume(bounds: &CadCandidateBounds) -> f64 {
+pub(in crate::mcp) fn volume(bounds: &CadCandidateBounds) -> f64 {
     (0..3).map(|i| bounds.max[i] - bounds.min[i]).product()
 }
 
 /// 每个零件的世界包围盒。
-fn part_bounds(placed: &[(String, CadCandidateBounds)]) -> BTreeMap<&str, CadCandidateBounds> {
+pub(in crate::mcp) fn part_bounds(
+    placed: &[(String, CadCandidateBounds)],
+) -> BTreeMap<&str, CadCandidateBounds> {
     let mut parts = BTreeMap::<&str, CadCandidateBounds>::new();
     for (path, bounds) in placed {
         parts

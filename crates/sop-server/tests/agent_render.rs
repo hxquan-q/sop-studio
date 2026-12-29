@@ -5219,6 +5219,36 @@ fn bom_view_studio() -> Result<Studio> {
 }
 
 #[tokio::test]
+async fn nearby_parts_name_the_bom_rows_at_the_same_place() -> Result {
+    let studio = bom_view_studio()?;
+    let plain = studio
+        .tool("cad_properties", json!({"occurrence": "2"}), true)
+        .await?;
+    assert!(plain.get("nearby").is_none());
+    let found = studio
+        .tool(
+            "cad_properties",
+            json!({"occurrence": "2", "nearby": true}),
+            true,
+        )
+        .await?;
+    let items = found["nearby"]["items"].as_array().ok_or("nearby")?;
+    let paths: Vec<_> = items.iter().map(|item| &item["occurrence"]).collect();
+    // 底板最大排最后；同款的另一处支架和远处的零件不列。
+    assert_eq!(paths.len(), 3, "{found}");
+    assert_eq!(paths.last(), Some(&&json!("1")), "{found}");
+    let screw = items
+        .iter()
+        .find(|item| item["occurrence"] == "4")
+        .ok_or("screw")?;
+    assert_eq!(
+        screw["bomRows"],
+        json!([{"bomRow": 11, "name": "螺钉", "matchState": "needsReview"}])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_chat_bom_plan_draws_in_the_background_and_archives_the_same_figures_as_the_cli() -> Result
 {
     let studio = bom_view_studio()?;
