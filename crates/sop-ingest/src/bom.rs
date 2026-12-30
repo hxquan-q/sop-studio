@@ -154,8 +154,14 @@ fn nonempty(raw: &str) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_owned())
 }
 
+/// 只归并一件对应一个实体的单位；「套」「支」可能是一组零件或一管胶，保持原样。
+const PIECE_UNITS: [&str; 9] = ["PC", "PCS", "EA", "件", "个", "只", "颗", "台", "块"];
+
 fn canonical_unit(unit: &str) -> String {
-    if unit.eq_ignore_ascii_case("PC") || unit == "件" {
+    if PIECE_UNITS
+        .iter()
+        .any(|piece| unit.eq_ignore_ascii_case(piece))
+    {
         "PC".to_owned()
     } else if unit.eq_ignore_ascii_case("m") {
         "m".to_owned()
@@ -555,4 +561,25 @@ fn read_book<RS: Read + Seek>(path: &Path, mut book: Sheets<RS>) -> Result<BomBo
         fields,
         sheets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piece_units_are_counted_and_the_rest_stay_measured() {
+        for unit in ["PC", "pcs", "ea", "件", "个", "只", "颗", "台", "块"] {
+            let quantity = from_numeric(4.0, &canonical_unit(unit));
+            assert_eq!(quantity, Quantity::Count { value: 4 }, "{unit}");
+        }
+        for unit in ["支", "套", "卷", "瓶", "m"] {
+            let quantity = from_numeric(4.0, &canonical_unit(unit));
+            let measured = Quantity::Measured {
+                value: 4.0,
+                unit: unit.to_owned(),
+            };
+            assert_eq!(quantity, measured, "{unit}");
+        }
+    }
 }
