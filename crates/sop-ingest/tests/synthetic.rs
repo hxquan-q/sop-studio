@@ -191,6 +191,9 @@ fn secondary_bom_parent_comes_from_the_explicit_part_not_revision_metadata() -> 
         let secondary = metadata + &header(4) + &material(5, "1", "SCREW-C", "2");
         workbook_sheets(&path, &[("生产物料清单", &main), (name, &secondary)])?;
         let book = read_bom(&path)?;
+        let (snapshot, digest) = sop_ingest::read_bom_snapshot(&path)?;
+        assert_eq!(snapshot, book);
+        assert_eq!(digest, sop_ingest::file_sha256(&path)?);
         assert_eq!(book.lines.len(), 2);
         let [sheet] = &book.sheets[..] else {
             return Err("应保留一张副表".into());

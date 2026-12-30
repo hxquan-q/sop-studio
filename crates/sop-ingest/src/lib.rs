@@ -20,7 +20,7 @@ use sop_model::{Finding, MaterialLine, Project, Source, StepImportCode};
 use ts_rs::TS;
 
 pub use assembly::{Occurrence, read_defined_occurrences, read_occurrences};
-pub use bom::{BomBook, BomField, BomLine, BomSheet, read_bom};
+pub use bom::{BomBook, BomField, BomLine, BomSheet, read_bom, read_bom_snapshot};
 pub use matching::{
     BomMatch, Judgement, MatchBasis, MatchCandidate, MatchReport, apply_reviews,
     confirmed_elsewhere, judge_bom, match_bom, only_unsettled_shown, refresh_matches, same_part,

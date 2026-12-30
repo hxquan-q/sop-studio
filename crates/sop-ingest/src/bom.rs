@@ -3,11 +3,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    io::{Cursor, Read, Seek},
     path::Path,
 };
 
-use calamine::{Data, Range, Reader, SheetType, SheetVisible};
+use calamine::{Data, Range, Reader, SheetType, SheetVisible, Sheets, open_workbook_auto_from_rs};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sop_model::{Quantity, Source, SourceKind};
 use ts_rs::TS;
 
@@ -483,7 +485,32 @@ fn parse_sheet(
 /// 读生产物料清单，再读其余带物料表头的可见工作表（调试物料单、PCBA 等）。
 /// 封面、修订页没有物料表头，不读；其他物料表读不通只记在该表上。
 pub fn read_bom(path: &Path) -> Result<BomBook, IngestError> {
-    let mut book = workbook(path)?;
+    read_book(path, workbook(path)?)
+}
+
+/// 查看器从同一份内存快照解析物料行和计算原件摘要，避免两次打开读到不同版本。
+pub fn read_bom_snapshot(path: &Path) -> Result<(BomBook, String), IngestError> {
+    const LIMIT: u64 = 64 << 20;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|source| IngestError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(IngestError::Invalid("生产物料清单超过 64 MB".into()));
+    }
+    let book = open_workbook_auto_from_rs(Cursor::new(bytes.as_slice()))
+        .map_err(|source| workbook_error(path, source))?;
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((read_book(path, book)?, digest))
+}
+
+fn read_book<RS: Read + Seek>(path: &Path, mut book: Sheets<RS>) -> Result<BomBook, IngestError> {
     let main = book
         .worksheet_range(SHEET)
         .map_err(|source| workbook_error(path, source))?;
