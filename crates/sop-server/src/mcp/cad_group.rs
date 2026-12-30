@@ -563,11 +563,27 @@ fn map_occurrence_bodies(
 pub(crate) fn read_component_occurrences(
     renderer: &mut Renderer,
 ) -> Result<Vec<sop_ingest::Occurrence>, RenderError> {
+    read_verified_occurrences(renderer, None)
+}
+
+pub(crate) fn read_verified_occurrences(
+    renderer: &mut Renderer,
+    expected: Option<&str>,
+) -> Result<Vec<sop_ingest::Occurrence>, RenderError> {
     let components = renderer.tool(
         "call_command",
         json!({"id": "component.list", "params": {}}),
         std::time::Duration::from_secs(60),
     )?;
+    if let Some(expected) = expected
+        && sop_ingest::placement_transforms_sha256(&components)
+            .map_err(|e| RenderError::Protocol(e.to_string()))?
+            != expected
+    {
+        return Err(RenderError::Invalid(
+            "出图内核的安装位置或方向与查看器不一致".into(),
+        ));
+    }
     let bytes =
         serde_json::to_vec(&components).map_err(|e| RenderError::Protocol(e.to_string()))?;
     let occurrences = sop_ingest::read_defined_occurrences(&bytes)

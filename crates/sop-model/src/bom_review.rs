@@ -208,6 +208,7 @@ pub struct ViewerAssembly {
 /// version 为格式版本，title 为局部图标题，engine_revision 为 SolidCraft 的 40 位提交标识。
 /// step_sha256 和 bom_sha256 取自原件，没加载 BOM 时后者为空。
 /// placement_index_sha256 是全部实例路径、组件定义名和名称链的摘要，用于核对不同内核的默认命名。
+/// transform_sha256 绑定每个放置的父组件、组件定义和局部变换，逐层确定全部安装位置。
 /// camera 记录眼位、目标和屏幕上方向，scale 为正交视口高度或透视竖直视场角（度）。
 /// viewport 按宽、高记录像素数，focus 按 BOM 行列出选中的安装位置。
 /// display 保存桌面查看器的显示设置。出图只接收明选的焦点和参照，重新计算可见性和标注。
@@ -223,6 +224,9 @@ pub struct ViewerSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub placement_index_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transform_sha256: Option<String>,
     pub camera: crate::Camera,
     pub viewport: [u32; 2],
     pub focus: Vec<ViewerFocus>,

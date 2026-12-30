@@ -15,6 +15,32 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+#[test]
+fn equal_component_labels_cannot_hide_a_swapped_pair_of_placements() -> TestResult {
+    let placement = |id: u64, x: i32| {
+        json!({
+            "id": id, "component": 2, "name": "销",
+            "transform": [[1,0,0,0],[0,1,0,0],[0,0,1,0],[x,0,0,1]]
+        })
+    };
+    let digest = |children: serde_json::Value| {
+        sop_ingest::placement_transforms_sha256(&json!({
+            "components": [{"id": 1, "children": children}, {"id": 2}]
+        }))
+    };
+    let original = digest(json!([placement(4, -5), placement(5, 5)]))?;
+    assert_eq!(
+        original,
+        digest(json!([placement(5, 5), placement(4, -5)]))?
+    );
+    assert_ne!(
+        original,
+        digest(json!([placement(4, 5), placement(5, -5)]))?
+    );
+    assert!(digest(json!([placement(4, 5), placement(4, -5)])).is_err());
+    Ok(())
+}
+
 fn workbook(path: &Path, sheet: &str, sheet_data: &str) -> TestResult {
     workbook_sheets(path, &[(sheet, sheet_data)])
 }

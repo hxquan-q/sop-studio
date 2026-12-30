@@ -20,6 +20,9 @@ pub struct BomExportSource {
     pub step_sha256: String,
     pub bom_sha256: String,
     pub selection_sha256: String,
+    /// 查看器使用的安装变换。出图时与 SolidCraft 当前装配的完整放置记录核对。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_sha256: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]

@@ -48,6 +48,45 @@ pub fn placement_index_sha256<'a>(
         .collect())
 }
 
+/// 对每个父子放置的原始变换逐位核对。保留父组件和定义编号，整条链一致才会得到相同的世界位置。
+pub fn placement_transforms_sha256(list: &serde_json::Value) -> Result<String, IngestError> {
+    use sha2::{Digest, Sha256};
+    #[derive(Deserialize)]
+    struct Tree {
+        components: Vec<Component>,
+    }
+    #[derive(Deserialize)]
+    struct Component {
+        id: u64,
+        #[serde(default)]
+        children: Vec<Placement>,
+    }
+    #[derive(Deserialize)]
+    struct Placement {
+        id: u64,
+        component: u64,
+        transform: [[f64; 4]; 4],
+    }
+    let tree = Tree::deserialize(list)?;
+    let mut transforms = Vec::new();
+    for parent in tree.components {
+        for child in parent.children {
+            let matrix = child
+                .transform
+                .map(|column| column.map(|v| if v == 0.0 { 0 } else { v.to_bits() }));
+            transforms.push((child.id, parent.id, child.component, matrix));
+        }
+    }
+    transforms.sort_unstable();
+    if transforms.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(IngestError::Invalid("装配放置编号重复".into()));
+    }
+    Ok(Sha256::digest(serde_json::to_vec(&transforms)?)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// 用户在新建项目时填写的身份，不由文件名或表格标题推断。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

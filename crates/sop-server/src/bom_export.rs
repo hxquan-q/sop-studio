@@ -609,7 +609,21 @@ fn bind_view(
     record: &IngestRecord,
     step: &str,
     index: &Placements<'_>,
+    transform_sha256: Option<&str>,
 ) -> Result<BoundView> {
+    if transform_sha256
+        .is_some_and(|digest| digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("安装变换的摘要无效".into());
+    }
+    if transform_sha256.is_none()
+        && index
+            .names
+            .values()
+            .any(|names| names.iter().any(|n| generic_relationship(n)))
+    {
+        return Err("通用关系名缺少安装变换，请在查看器重新保存".into());
+    }
     let [view] = views else {
         return Err("查看器图单只包含一张局部图".into());
     };
@@ -640,7 +654,9 @@ fn bind_view(
         });
     }
     index.check(&placements)?;
-    let selection = if placements.len() == count {
+    let selection = if let Some(transforms) = transform_sha256 {
+        serde_json::to_vec(&(evidence, &placements[count..], transforms))?
+    } else if placements.len() == count {
         serde_json::to_vec(&evidence)?
     } else {
         serde_json::to_vec(&(evidence, &placements[count..]))?
@@ -650,6 +666,7 @@ fn bind_view(
         step_sha256: step.to_owned(),
         bom_sha256: bom.sha256.clone(),
         selection_sha256: sop_store::sha256_hex(&selection),
+        transform_sha256: transform_sha256.map(str::to_owned),
     };
     Ok(BoundView { source, placements })
 }
@@ -766,7 +783,16 @@ fn snapshot_plan(
     }
     let parsed = serde_json::from_value(plan.clone())?;
     let views = prepare_batch(parsed, &report.rows, &index.names.keys().copied().collect())?;
-    plan["source"] = json!(bind_view(&views, record, &report.step_sha256, &index)?.source);
+    plan["source"] = json!(
+        bind_view(
+            &views,
+            record,
+            &report.step_sha256,
+            &index,
+            snapshot.transform_sha256.as_deref()
+        )?
+        .source
+    );
     plan["views"][0]["kind"] = json!("viewer");
     Ok(plan)
 }
@@ -830,7 +856,13 @@ impl Batch {
         let views = prepare_batch(plan, &report.rows, &known)?;
         let bound = if let Some(expected) = source {
             let index = Placements::index(archived_placements(&record))?;
-            let current = bind_view(&views, &record, &report.step_sha256, &index)?;
+            let current = bind_view(
+                &views,
+                &record,
+                &report.step_sha256,
+                &index,
+                expected.transform_sha256.as_deref(),
+            )?;
             if expected != current.source {
                 return Err("图单与项目的原件或选件不一致，请重新转换视图".into());
             }
@@ -863,7 +895,10 @@ impl Batch {
         let Some(bound) = &self.bound else {
             return Ok(());
         };
-        let actual = crate::mcp::read_component_occurrences(renderer)?;
+        let actual = crate::mcp::read_verified_occurrences(
+            renderer,
+            bound.source.transform_sha256.as_deref(),
+        )?;
         Placements::index(
             actual
                 .iter()
@@ -1028,12 +1063,18 @@ mod tests {
             ("2", "座", whole.as_slice()),
             ("2/4", "销", a.as_slice()),
         ])?);
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        snapshot.transform_sha256 = Some("d".repeat(64));
         let plan = snapshot_plan(&snapshot, &record, &report)?;
+        assert_eq!(plan["source"]["transformSha256"], "d".repeat(64));
         assert_eq!(plan["views"][0]["focus"][0]["occurrences"], json!(["2/5"]));
         snapshot.focus[0].occurrences[0].path = a.to_vec();
         assert!(snapshot_plan(&snapshot, &record, &report).is_err());
         snapshot.focus[0].occurrences[0].id = "2/4".into();
         assert!(snapshot_plan(&snapshot, &record, &report).is_ok());
+        record.matches.unmatched_occurrences[0].component_name = "另一种销".into();
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        record.matches.unmatched_occurrences[0].component_name = "销".into();
         record.matches.unmatched_occurrences[0].path = a.to_vec();
         // An explicit label in another slot would otherwise turn a valid name into a wrong pick.
         assert!(snapshot_plan(&snapshot, &record, &report).is_err());
@@ -1050,7 +1091,7 @@ mod tests {
         assert_eq!(Some(expected.bom_sha256.clone()), snapshot.bom_sha256);
         let views = prepare_batch(parsed, &report.rows, &HashSet::new())?;
         let index = Placements::index(archived_placements(&record))?;
-        let binding = bind_view(&views, &record, &report.step_sha256, &index)?;
+        let binding = bind_view(&views, &record, &report.step_sha256, &index, None)?;
         assert_eq!(expected, binding.source);
         let mut reindexed = record.clone();
         reindexed.matches.unmatched_occurrences[0].occurrence_id = "9/4".into();
@@ -1062,7 +1103,7 @@ mod tests {
         let other = prepare_batch(parsed, &different.rows, &HashSet::new())?;
         assert_ne!(
             expected,
-            bind_view(&other, &record, &report.step_sha256, &index)?.source
+            bind_view(&other, &record, &report.step_sha256, &index, None)?.source
         );
         plan.as_object_mut().ok_or("图单应为对象")?.remove("source");
         let stripped: BomExportPlan = serde_json::from_value(plan.clone())?;
