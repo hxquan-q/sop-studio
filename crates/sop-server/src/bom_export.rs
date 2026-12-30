@@ -502,8 +502,11 @@ fn bind_view(
         return Err("查看器图单只包含一张局部图".into());
     };
     let count: usize = view.focus.iter().map(|selected| selected.paths.len()).sum();
-    if view.kind != "assembly" || view.joined.len() != count {
-        return Err("查看器图单只支持选定的装配实例".into());
+    if view.kind != "assembly"
+        || view.joined.len() < count
+        || view.joined.len() > MAX_LOCAL_INSTANCES
+    {
+        return Err("查看器图单只支持限额内的局部装配实例".into());
     }
     let mut evidence = Vec::new();
     let mut placements = Vec::new();
@@ -520,12 +523,27 @@ fn bind_view(
             });
         }
     }
+    for id in &view.joined[count..] {
+        let path = index
+            .names
+            .get(id.as_str())
+            .ok_or_else(|| format!("归档中没有参照实例 {id}"))?;
+        placements.push(ViewerPlacement {
+            id: id.clone(),
+            path: path.to_vec(),
+        });
+    }
     index.check(&placements)?;
+    let selection = if placements.len() == count {
+        serde_json::to_vec(&evidence)?
+    } else {
+        serde_json::to_vec(&(evidence, &placements[count..]))?
+    };
     let bom = record.bom_source.as_ref().ok_or("项目未记录 BOM 原件")?;
     let source = BomExportSource {
         step_sha256: step.to_owned(),
         bom_sha256: bom.sha256.clone(),
-        selection_sha256: sop_store::sha256_hex(&serde_json::to_vec(&evidence)?),
+        selection_sha256: sop_store::sha256_hex(&selection),
     };
     Ok(BoundView { source, placements })
 }
@@ -605,8 +623,30 @@ fn snapshot_plan(
         "framing": {"target": camera.target, "distance": camera.scale / 0.8},
         "size": {"width": width, "height": height},
     }]});
+    if let Some(display) = &snapshot.display {
+        use sop_model::{ViewerOthers, ViewerScope};
+        if display.scope == ViewerScope::Assembly || display.others != ViewerOthers::Hidden {
+            return Err("请切到仅选件或局部关系，并隐藏未选零件后保存视图".into());
+        }
+        if !display.hidden.is_empty() {
+            return Err("请先恢复手动隐藏的遮挡件，按需重新选择参照件".into());
+        }
+        if display.scope == ViewerScope::Detail && !display.references.is_empty() {
+            if display.references.len() > MAX_LOCAL_INSTANCES - used.len() {
+                return Err(
+                    format!("选件和参照件合计不能超过 {MAX_LOCAL_INSTANCES} 个实例").into(),
+                );
+            }
+            let mut context = Vec::new();
+            for place in &display.references {
+                select_path(&mut used, &place.id, "快照参照件")?;
+                context.push(index.unique(&place.path, "快照参照件")?);
+            }
+            plan["views"][0]["context"] = json!(context);
+        }
+    }
     let parsed = serde_json::from_value(plan.clone())?;
-    let views = prepare_batch(parsed, &report.rows, &HashSet::new())?;
+    let views = prepare_batch(parsed, &report.rows, &index.names.keys().copied().collect())?;
     plan["source"] = json!(bind_view(&views, record, &report.step_sha256, &index)?.source);
     Ok(plan)
 }
@@ -873,6 +913,26 @@ mod tests {
                 "size": {"width": 1600, "height": 900}
             }]})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_relocates_references_and_binds_them_to_the_export() -> Result<()> {
+        let (mut snapshot, record, report) = snapshot_fixture()?;
+        let before = snapshot_plan(&snapshot, &record, &report)?;
+        snapshot.display = Some(serde_json::from_value(json!({
+            "scope": "detail", "references": [{"id":"3/4", "path":["左座", "销"]}],
+            "hidden": [], "opacity": 35, "locator": true, "others": "hidden", "style": 0,
+            "autoColors": true, "summaries": false, "rows": [], "notes": []
+        }))?);
+        let plan = snapshot_plan(&snapshot, &record, &report)?;
+        assert_eq!(plan["views"][0]["context"], json!(["2/4"]));
+        assert_ne!(
+            plan["source"]["selectionSha256"],
+            before["source"]["selectionSha256"]
+        );
+        snapshot.display.as_mut().ok_or("缺少参照件")?.references[0].path[0] = "右座".into();
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
         Ok(())
     }
 

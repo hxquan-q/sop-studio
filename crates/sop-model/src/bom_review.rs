@@ -209,6 +209,7 @@ pub struct ViewerAssembly {
 /// step_sha256 和 bom_sha256 取自原件，没加载 BOM 时后者为空。
 /// camera 记录眼位、目标和屏幕上方向，scale 为正交视口高度或透视竖直视场角（度）。
 /// viewport 按宽、高记录像素数，focus 按 BOM 行列出选中的安装位置。
+/// display 保存桌面查看器的显示设置。出图只接收明选的焦点和参照，重新计算可见性和标注。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -221,6 +222,9 @@ pub struct ViewerSnapshot {
     pub camera: crate::Camera,
     pub viewport: [u32; 2],
     pub focus: Vec<ViewerFocus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display: Option<ViewerDisplay>,
 }
 
 impl ViewerSnapshot {
@@ -242,10 +246,79 @@ pub struct ViewerFocus {
 
 /// id 为以 / 分隔的完整数字路径，跨引擎版本可能变化。
 /// path 为从最外层到所选实例的完整名称链，用于在项目中重定位。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ViewerPlacement {
     pub id: String,
     pub path: Vec<String>,
+}
+
+/// Parts 仅显示选件，Assembly 以整机为背景，Detail 带入手选的参照件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ViewerScope {
+    Parts,
+    Assembly,
+    Detail,
+}
+
+/// 隔离选件时，其余实例的显示方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ViewerOthers {
+    Hidden,
+    Transparent,
+    Wireframe,
+}
+
+/// references 是背景件，hidden 是暂时隐藏的遮挡件，opacity 为背景不透明度百分比。
+/// locator 表示整机定位小窗。style 的 0、1、2、3 分别表示带边着色、着色、线框、含隐藏边着色。
+/// auto_colors 和 summaries 是分色和汇总标注的默认开关。rows 记录逐行覆盖，notes 记录单件标注。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerDisplay {
+    pub scope: ViewerScope,
+    pub references: Vec<ViewerPlacement>,
+    pub hidden: Vec<ViewerPlacement>,
+    pub opacity: u8,
+    pub locator: bool,
+    pub others: ViewerOthers,
+    pub style: u8,
+    pub auto_colors: bool,
+    pub summaries: bool,
+    pub rows: Vec<ViewerRowStyle>,
+    pub notes: Vec<ViewerNote>,
+}
+
+/// row 为清单行号，label 为汇总标注开关，title 为空时按物料名称和图号生成。
+/// color 为 RGB。fixed 时空颜色表示保留原色，否则表示等待自动分色。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ViewerRowStyle {
+    pub row: u32,
+    pub label: bool,
+    pub title: Option<String>,
+    pub color: Option<[u8; 3]>,
+    pub fixed: bool,
+}
+
+/// 单件标注关联完整安装位置。无装配层级的单体文件按同版内核中的实体名称定位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub enum ViewerNote {
+    Placement {
+        placement: ViewerPlacement,
+        text: String,
+    },
+    Body {
+        name: String,
+        text: String,
+    },
 }
