@@ -34,6 +34,20 @@ pub use solidcraft::{CancelToken, SolidCraft, SolidCraftStep, file_sha256};
 pub use table::is_workbook;
 pub use workbook_declarations::read_workbook_declarations;
 
+/// 全树安装位索引。BOM 的多行候选可指向同一实例，顺序和重复次数不参与摘要。
+pub fn placement_index_sha256<'a>(
+    placements: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>,
+) -> Result<String, IngestError> {
+    use sha2::{Digest, Sha256};
+    let mut items: Vec<_> = placements.into_iter().collect();
+    items.sort_unstable();
+    items.dedup();
+    Ok(Sha256::digest(serde_json::to_vec(&items)?)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// 用户在新建项目时填写的身份，不由文件名或表格标题推断。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

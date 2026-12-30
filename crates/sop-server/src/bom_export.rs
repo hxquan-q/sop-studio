@@ -1,6 +1,6 @@
 //! 一次核对整批 BOM 选件，只打开一个模型。命令行把图片和清单一起发布，对话里归档成预览图。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::io::ErrorKind;
@@ -434,18 +434,123 @@ fn prepare_batch(
 }
 
 fn archived_placements(record: &IngestRecord) -> impl Iterator<Item = (&str, &[String])> {
+    placement_records(record).map(|(id, _, names)| (id, names))
+}
+
+fn placement_records(record: &IngestRecord) -> impl Iterator<Item = (&str, &str, &[String])> {
     let matches = &record.matches;
     matches
         .lines
         .iter()
         .flat_map(|line| &line.candidates)
-        .map(|c| (c.occurrence_id.as_str(), c.path.as_slice()))
-        .chain(
-            matches
-                .unmatched_occurrences
+        .map(|c| {
+            (
+                c.occurrence_id.as_str(),
+                c.component.as_str(),
+                c.path.as_slice(),
+            )
+        })
+        .chain(matches.unmatched_occurrences.iter().map(|o| {
+            (
+                o.occurrence_id.as_str(),
+                o.component_name.as_str(),
+                o.path.as_slice(),
+            )
+        }))
+}
+
+fn generic_relationship(name: &str) -> bool {
+    const LABEL: &str = "Next assembly relationship";
+    let Some(prefix) = name.get(..LABEL.len()) else {
+        return false;
+    };
+    let suffix = &name[LABEL.len()..];
+    prefix.eq_ignore_ascii_case(LABEL)
+        && (suffix.is_empty()
+            || suffix
+                .strip_prefix(" (")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|n| !n.starts_with('0') && n.parse::<u64>().is_ok_and(|i| i >= 2)))
+}
+
+/// 新版内核忽略通用装配关系名，按组件的实例创建次序命名。同一子装配展开多次，
+/// 其子实例只占一个序号。只有整棵树逐项重建后的摘要吻合，才允许换用这套名称。
+type ProjectedNames<'a> = Vec<(&'a str, Vec<String>)>;
+
+fn viewer_names<'a>(
+    record: &'a IngestRecord,
+    snapshot: &ViewerSnapshot,
+) -> Result<Option<ProjectedNames<'a>>> {
+    let generic = placement_records(record)
+        .any(|(_, _, names)| names.iter().any(|n| generic_relationship(n)));
+    let Some(expected) = &snapshot.placement_index_sha256 else {
+        if generic {
+            return Err("该装配含通用关系名，请用新版查看器重新保存视图".into());
+        }
+        return Ok(None);
+    };
+    if *expected == sop_ingest::placement_index_sha256(placement_records(record))? {
+        return Ok(None);
+    }
+    const CHANGED: &str = "视图的安装位索引与项目不一致，请核对装配版本";
+    if !generic {
+        return Err(CHANGED.into());
+    }
+    let mut definitions = BTreeMap::new();
+    for (id, component, path) in placement_records(record) {
+        let leaf = id.rsplit('/').next().ok_or(CHANGED)?.parse::<u64>()?;
+        let name = path.last().ok_or(CHANGED)?.as_str();
+        if component.is_empty()
+            || definitions
+                .insert(leaf, (component, name))
+                .is_some_and(|pair| pair != (component, name))
+        {
+            return Err(CHANGED.into());
+        }
+    }
+    let mut counts = HashMap::new();
+    let mut labels = HashMap::new();
+    for (id, (component, name)) in definitions {
+        let count = counts.entry(component).or_insert(0_usize);
+        *count += 1;
+        let label = if generic_relationship(name) {
+            format!("{component}:{count}")
+        } else {
+            name.to_owned()
+        };
+        labels.insert(id, label);
+    }
+    let mut projected = Vec::new();
+    for (id, component, names) in placement_records(record) {
+        let path = id
+            .split('/')
+            .map(|part| labels.get(&part.parse::<u64>().ok()?).cloned())
+            .collect::<Option<Vec<_>>>()
+            .ok_or(CHANGED)?;
+        if path.len() != names.len()
+            || names
                 .iter()
-                .map(|o| (o.occurrence_id.as_str(), o.path.as_slice())),
-        )
+                .zip(&path)
+                .any(|(a, b)| a != b && !generic_relationship(a))
+        {
+            return Err(CHANGED.into());
+        }
+        projected.push((id, component, path));
+    }
+    let actual = sop_ingest::placement_index_sha256(
+        projected
+            .iter()
+            .map(|(id, component, path)| (*id, *component, path.as_slice())),
+    )?;
+    if actual != *expected {
+        return Err(CHANGED.into());
+    }
+    Ok(Some(
+        projected
+            .into_iter()
+            .map(|(id, _, path)| (id, path))
+            .collect(),
+    ))
 }
 
 /// 同一个实例可以出现在多行的候选中。不同实例即使只有一个已认定，也不能共用名称链。
@@ -583,6 +688,19 @@ fn snapshot_plan(
         return Err(format!("局部图需选择 1 至 {} 个不同的 BOM 行", bom_views::MAX_ROWS).into());
     }
     let index = Placements::index(archived_placements(record))?;
+    let projected = viewer_names(record, snapshot)?;
+    let modern = projected
+        .as_ref()
+        .map(|items| Placements::index(items.iter().map(|(id, path)| (*id, path.as_slice()))))
+        .transpose()?;
+    let lookup = modern.as_ref().unwrap_or(&index);
+    let resolve = |place: &ViewerPlacement, owner: &str| -> Result<&str> {
+        let id = lookup.unique(&place.path, owner)?;
+        if snapshot.placement_index_sha256.is_some() && id != place.id {
+            return Err(format!("{owner} 的编号与完整名称链不一致").into());
+        }
+        Ok(id)
+    };
     let mut used = Vec::new();
     let mut focus = Vec::new();
     for item in &snapshot.focus {
@@ -597,7 +715,7 @@ fn snapshot_plan(
                 return Err(format!("每张局部图最多选择 {MAX_LOCAL_INSTANCES} 个实例").into());
             }
             select_path(&mut used, &place.id, &owner)?;
-            let id = index.unique(&place.path, &format!("{owner} 实例 {}", place.id))?;
+            let id = resolve(place, &format!("{owner} 实例 {}", place.id))?;
             if !row.occurrences().any(|candidate| candidate == id) {
                 return Err(format!("{owner} 未认定安装位 {id}").into());
             }
@@ -641,7 +759,7 @@ fn snapshot_plan(
             let mut context = Vec::new();
             for place in &display.references {
                 select_path(&mut used, &place.id, "快照参照件")?;
-                context.push(index.unique(&place.path, "快照参照件")?);
+                context.push(resolve(place, "快照参照件")?);
             }
             plan["views"][0]["context"] = json!(context);
         }
@@ -878,6 +996,48 @@ mod tests {
             unassigned: Vec::new(),
         };
         Ok((snapshot, record, report))
+    }
+
+    #[test]
+    fn projection_of_generic_relationships_requires_the_whole_tree_and_the_same_position()
+    -> Result<()> {
+        let (mut snapshot, mut record, mut report) = snapshot_fixture()?;
+        let first = &mut record.matches.lines[0].candidates[0];
+        first.component = "销".into();
+        first.path = vec!["座".into(), "Next assembly relationship".into()];
+        let second = &mut record.matches.unmatched_occurrences[0];
+        second.occurrence_id = "2/5".into();
+        second.path = vec!["座".into(), "Next assembly relationship (2)".into()];
+        record
+            .matches
+            .unmatched_occurrences
+            .push(serde_json::from_value(json!({
+                "occurrenceId":"2", "path":["座"],"componentName":"座","bodies":[]
+            }))?);
+        report.rows[0] = cad_choice::judged(10, BomMatchState::Confirmed, &["2/4", "2/5"]);
+        let whole = ["座".to_owned()];
+        let a = ["座".to_owned(), "销:1".to_owned()];
+        let b = ["座".to_owned(), "销:2".to_owned()];
+        snapshot.focus[0].occurrences[0] = ViewerPlacement {
+            id: "2/5".into(),
+            path: b.to_vec(),
+        };
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        snapshot.placement_index_sha256 = Some(sop_ingest::placement_index_sha256([
+            ("2/5", "销", b.as_slice()),
+            ("2", "座", whole.as_slice()),
+            ("2/4", "销", a.as_slice()),
+        ])?);
+        let plan = snapshot_plan(&snapshot, &record, &report)?;
+        assert_eq!(plan["views"][0]["focus"][0]["occurrences"], json!(["2/5"]));
+        snapshot.focus[0].occurrences[0].path = a.to_vec();
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        snapshot.focus[0].occurrences[0].id = "2/4".into();
+        assert!(snapshot_plan(&snapshot, &record, &report).is_ok());
+        record.matches.unmatched_occurrences[0].path = a.to_vec();
+        // An explicit label in another slot would otherwise turn a valid name into a wrong pick.
+        assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        Ok(())
     }
 
     #[test]

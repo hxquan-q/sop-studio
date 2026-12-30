@@ -7,8 +7,9 @@ import type { ViewerFocus } from "./ViewerFocus";
  * 桌面查看器的装配视图，出图前须在项目中重新核对。
  * version 为格式版本，title 为局部图标题，engine_revision 为 SolidCraft 的 40 位提交标识。
  * step_sha256 和 bom_sha256 取自原件，没加载 BOM 时后者为空。
+ * placement_index_sha256 是全部实例路径、组件定义名和名称链的摘要，用于核对不同内核的默认命名。
  * camera 记录眼位、目标和屏幕上方向，scale 为正交视口高度或透视竖直视场角（度）。
  * viewport 按宽、高记录像素数，focus 按 BOM 行列出选中的安装位置。
  * display 保存桌面查看器的显示设置。出图只接收明选的焦点和参照，重新计算可见性和标注。
  */
-export type ViewerSnapshot = { version: number, title: string, stepSha256: string, bomSha256: string | null, engineRevision: string, camera: Camera, viewport: [number, number], focus: Array<ViewerFocus>, display?: ViewerDisplay, };
+export type ViewerSnapshot = { version: number, title: string, stepSha256: string, bomSha256: string | null, engineRevision: string, placementIndexSha256?: string, camera: Camera, viewport: [number, number], focus: Array<ViewerFocus>, display?: ViewerDisplay, };
