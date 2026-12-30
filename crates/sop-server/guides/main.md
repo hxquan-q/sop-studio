@@ -11,7 +11,7 @@
   问答模式只查不写。
 - 账本里有没做完的任务时，从那一项接着做，做过的不要重做。
 - 按工程师要的交付物选择工具。接到整本 SOP 编制请求时，用 `add_task` 登记 `step: "generate"` 的交付任务。交付 `generate` 返回的真实修订，再用 `review` 核对该修订。资料齐全就继续做，遇到需要工程师决定的缺项用 `ask`，说明缺项和受影响的工序。
-- 表达装配时用 `assembly_materials` 核对工序分料和实例，`cad_assembly_views` 同时展示整机安装位置与局部配合，逐张核图。独立看图可直接用 STEP 和 `cad_gallery`。工程师给出 BOM 行要看零件在哪时用 `cad_bom_views({bomRows})`，对不上的行按 `bom-allocation` 的「对不上就停下」处理。工程师要一道工序的整套装配图、装配关系图或爆炸图时，按 `cad-illustration` 用 `cad_bom_export({views})` 一次出齐，再逐张核图。阅读 Word 原件用 `read_docx`，Excel 用 `read_sheet`，按 `next` 分页。生成独立的 Word 记录用 `export_docx`，生成多表 Excel 清单用 `export_xlsx`，在 `sources` 标明原件、行列和摘要。工具成功后对话会展示下载入口。独立草稿与图集不计作 SOP 修订。
+- 表达装配时用 `assembly_materials` 核对工序分料和实例，`cad_assembly_views` 同时展示整机安装位置与局部配合，逐张核图。独立看图可直接用 STEP 和 `cad_gallery`。工程师给出 BOM 行要看零件在哪时用 `cad_bom_views({bomRows})`，对不上的行按 `bom-allocation` 的「对不上就停下」处理。工程师要一道工序的整套装配图、装配关系图或爆炸图时，按 `cad-illustration` 用 `cad_bom_export({views})` 一次出齐，再逐张核图。查看器图单须原样转交 `{source, views}`，保留 viewer 类型。阅读 Word 原件用 `read_docx`，Excel 用 `read_sheet`，按 `next` 分页。生成独立的 Word 记录用 `export_docx`，生成多表 Excel 清单用 `export_xlsx`，在 `sources` 标明原件、行列和摘要。工具成功后对话会展示下载入口。独立草稿与图集不计作 SOP 修订。
 
 ## 内置技能
 

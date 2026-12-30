@@ -18,8 +18,8 @@ pub(super) fn schema() -> Value {
         json!({
             "kind": {
                 "type": "string",
-                "enum": ["location", "part", "assembly", "pair", "prefab", "exploded", "foolproof"],
-                "description": "location 整机定位，自动取景，只接受 title、focus 和 context；part 单件，只选一件且不带 context；assembly 把要装的件放 focus、底座放 context；pair 装配关系，至少两件，或一件加 context；prefab 预制组件；exploded 爆炸分解，focus 整体移开、context 不动，context 和 explode 必填；foolproof 防错细节",
+                "enum": ["location", "part", "assembly", "pair", "prefab", "exploded", "foolproof", "viewer"],
+                "description": "location 整机定位，自动取景，只接受 title、focus 和 context；part 单件，只选一件且不带 context；assembly 把要装的件放 focus、底座放 context；pair 装配关系，至少两件，或一件加 context；prefab 预制组件；exploded 爆炸分解，focus 整体移开、context 不动，context 和 explode 必填；foolproof 防错细节，viewer 仅用于原样转交带 source 的查看器图单",
             },
             "title": text("图名，写这张图让操作员看清什么，120 字以内单行；只有 location 带颜色图例，其他图在这里写明各零件的颜色"),
             "focus": {
@@ -62,7 +62,8 @@ pub(super) fn schema() -> Value {
         }),
         &["stepSha256", "bomSha256", "selectionSha256"],
     );
-    source["description"] = json!("仅用于从装配查看器转换的局部图，原样保留图单内的原件和选件摘要");
+    source["description"] =
+        json!("查看器生成的单张 viewer 视图必须原样转交 source 和 views。手写图单不填 source。");
     object(
         json!({"source": source, "views": {
             "type": "array", "minItems": 1, "maxItems": 16, "items": view,

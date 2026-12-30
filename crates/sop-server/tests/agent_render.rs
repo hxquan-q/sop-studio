@@ -5276,6 +5276,63 @@ async fn nearby_parts_name_the_bom_rows_at_the_same_place() -> Result {
 }
 
 #[tokio::test]
+async fn viewer_plan_rejects_a_missing_source_and_a_replaced_reference_before_creating_a_job()
+-> Result {
+    let studio = bom_view_studio()?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let ingest = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&ingest)?)?;
+    let bom = sha256_hex(&fs::read(store.project_file(PROJECT, "sources/bom.xlsx")?)?);
+    record["bomSource"] = json!({"path":"bom.xlsx", "sha256":bom, "declarations":{}});
+    for (index, name) in ["Bracket:1", "Bracket:2"].into_iter().enumerate() {
+        record["matches"]["lines"][0]["candidates"][index]["path"] = json!([name]);
+    }
+    fs::write(&ingest, serde_json::to_vec(&record)?)?;
+    let snapshot = serde_json::from_value(json!({
+        "version":1, "title":"底板上的支架", "engineRevision":"c".repeat(40),
+        "stepSha256": store.step_source(PROJECT)?.1.sha256, "bomSha256":bom,
+        "camera":{"eye":[0,-100,0],"target":[0,0,0],"up":[0,0,1],"projection":"orthographic","scale":80},
+        "viewport":[960,640],
+        "focus":[{"row":10,"partNo":"P-10","state":"matched","occurrences":[{"id":"2","path":["Bracket:1"]}]}],
+        "display":{"scope":"detail","references":[{"id":"1","path":["Chassis:1"]}],"hidden":[],
+            "opacity":35,"locator":false,"others":"hidden","style":0,"autoColors":false,
+            "summaries":false,"rows":[],"notes":[]}
+    }))?;
+    let mut plan = sop_server::plan_bom_view(&store, PROJECT, &snapshot)?;
+    assert_eq!(plan["views"][0]["context"], json!(["1"]));
+    let stripped = json!({"views":plan["views"]});
+    plan["views"][0]["context"] = json!(["7"]);
+    let out = studio.dir.path().join("refused");
+    for (invalid, message) in [(stripped, "source"), (plan, "原件或选件不一致")] {
+        let error = sop_server::export_bom_views(
+            &store,
+            &studio.exe,
+            PROJECT,
+            serde_json::from_value(invalid.clone())?,
+            &out,
+            &|_| {},
+        )
+        .err()
+        .ok_or("误用了缺少来源或更换参照件的图单")?;
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(!out.exists());
+        let refused = studio.tool("cad_bom_export", invalid, false).await?;
+        assert!(
+            refused.as_str().is_some_and(|s| s.contains(message)),
+            "{refused}"
+        );
+    }
+    assert!(
+        studio
+            .events()?
+            .iter()
+            .all(|e| !matches!(e.body, EventBody::Job { .. }))
+    );
+    assert_eq!(studio.api("artifacts", None).await?, json!([]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_chat_bom_plan_draws_in_the_background_and_archives_the_same_figures_as_the_cli() -> Result
 {
     let studio = bom_view_studio()?;

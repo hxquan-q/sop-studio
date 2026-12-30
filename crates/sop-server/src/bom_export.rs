@@ -161,7 +161,7 @@ fn prepare(
                 drawing: Drawing::Location(args),
             });
         }
-        Kind::Assembly => ("assembly", ArtifactKind::Assembly),
+        Kind::Viewer | Kind::Assembly => ("assembly", ArtifactKind::Assembly),
         Kind::Pair => ("pair", ArtifactKind::AssemblyPair),
         Kind::Prefab => ("prefab", ArtifactKind::Prefab),
         Kind::Part => ("part", ArtifactKind::Part),
@@ -187,7 +187,7 @@ fn prepare(
     sop_render::group_assembly_targets(&mut targets);
     let joined = if matches!(
         view.kind,
-        Kind::Assembly | Kind::Pair | Kind::Prefab | Kind::Exploded
+        Kind::Viewer | Kind::Assembly | Kind::Pair | Kind::Prefab | Kind::Exploded
     ) {
         let paths = targets.iter().map(|target| &target.occurrence);
         paths.chain(&view.context).cloned().collect()
@@ -413,6 +413,13 @@ fn prepare_batch(
     if !(1..=16).contains(&plan.views.len()) {
         return Err("views 一次指定 1 至 16 张图".into());
     }
+    if plan.views.iter().any(|v| v.kind == Kind::Viewer) {
+        if plan.views.len() != 1 || plan.source.is_none() {
+            return Err("请完整转交查看器图单，包括 source 和单张 viewer 视图".into());
+        }
+    } else if plan.source.is_some() {
+        return Err("带 source 的图单必须保留查看器生成的 viewer 视图".into());
+    }
     let mut prepared = Vec::new();
     let mut location = Vec::new();
     for (number, view) in (1..).zip(plan.views) {
@@ -502,12 +509,6 @@ fn bind_view(
         return Err("查看器图单只包含一张局部图".into());
     };
     let count: usize = view.focus.iter().map(|selected| selected.paths.len()).sum();
-    if view.kind != "assembly"
-        || view.joined.len() < count
-        || view.joined.len() > MAX_LOCAL_INSTANCES
-    {
-        return Err("查看器图单只支持限额内的局部装配实例".into());
-    }
     let mut evidence = Vec::new();
     let mut placements = Vec::new();
     for selected in &view.focus {
@@ -648,6 +649,7 @@ fn snapshot_plan(
     let parsed = serde_json::from_value(plan.clone())?;
     let views = prepare_batch(parsed, &report.rows, &index.names.keys().copied().collect())?;
     plan["source"] = json!(bind_view(&views, record, &report.step_sha256, &index)?.source);
+    plan["views"][0]["kind"] = json!("viewer");
     Ok(plan)
 }
 
@@ -701,12 +703,12 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn load(store: &Store, project: &str, mut plan: BomExportPlan) -> Result<Self> {
+    pub(crate) fn load(store: &Store, project: &str, plan: BomExportPlan) -> Result<Self> {
         let report = store.bom_review_report(project)?;
         let (record, step) = verify_sources(store, project, &report.step_sha256)?;
         // 参照允许未匹配的实例，不能只从已经对上的 BOM 行找。
         let known = archived_placements(&record).map(|(id, _)| id).collect();
-        let source = plan.source.take();
+        let source = plan.source.clone();
         let views = prepare_batch(plan, &report.rows, &known)?;
         let bound = if let Some(expected) = source {
             let index = Placements::index(archived_placements(&record))?;
@@ -882,8 +884,8 @@ mod tests {
     fn snapshot_relocates_only_the_selected_instance_and_keeps_the_camera() -> Result<()> {
         let (snapshot, record, report) = snapshot_fixture()?;
         let mut plan = snapshot_plan(&snapshot, &record, &report)?;
-        let mut parsed: BomExportPlan = serde_json::from_value(plan.clone())?;
-        let expected = parsed.source.take().ok_or("图单缺少原件依据")?;
+        let parsed: BomExportPlan = serde_json::from_value(plan.clone())?;
+        let expected = parsed.source.clone().ok_or("图单缺少原件依据")?;
         assert_eq!(expected.step_sha256, report.step_sha256);
         assert_eq!(Some(expected.bom_sha256.clone()), snapshot.bom_sha256);
         let views = prepare_batch(parsed, &report.rows, &HashSet::new())?;
@@ -903,10 +905,12 @@ mod tests {
             bind_view(&other, &record, &report.step_sha256, &index)?.source
         );
         plan.as_object_mut().ok_or("图单应为对象")?.remove("source");
+        let stripped: BomExportPlan = serde_json::from_value(plan.clone())?;
+        assert!(prepare_batch(stripped, &report.rows, &HashSet::new()).is_err());
         assert_eq!(
             plan,
             json!({"views": [{
-                "kind": "assembly", "title": "右侧销的位置",
+                "kind": "viewer", "title": "右侧销的位置",
                 "focus": [{"row": 10, "occurrences": ["3/4"]}],
                 "viewDirection": [0.6, 0.8, 0.0],
                 "framing": {"target": [1.0, 2.0, 3.0], "distance": 100.0},
@@ -930,6 +934,18 @@ mod tests {
         assert_ne!(
             plan["source"]["selectionSha256"],
             before["source"]["selectionSha256"]
+        );
+        let mut changed = record.clone();
+        let mut alternative = record.matches.unmatched_occurrences[0].clone();
+        alternative.occurrence_id = "8/4".into();
+        alternative.path[0] = "后座".into();
+        changed.matches.unmatched_occurrences.push(alternative);
+        snapshot.display.as_mut().ok_or("缺少参照件")?.references[0].path[0] = "后座".into();
+        let other = snapshot_plan(&snapshot, &changed, &report)?;
+        assert_eq!(other["views"][0]["context"], json!(["8/4"]));
+        assert_ne!(
+            plan["source"]["selectionSha256"],
+            other["source"]["selectionSha256"]
         );
         snapshot.display.as_mut().ok_or("缺少参照件")?.references[0].path[0] = "右座".into();
         assert!(snapshot_plan(&snapshot, &record, &report).is_err());

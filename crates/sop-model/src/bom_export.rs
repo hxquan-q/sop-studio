@@ -14,7 +14,7 @@ pub struct BomExportPlan {
 }
 
 /// STEP、生产 BOM 的原件摘要以及所选行、料号、实例路径和完整名称链的摘要。
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BomExportSource {
     pub step_sha256: String,
@@ -26,6 +26,8 @@ pub struct BomExportSource {
 #[serde(rename_all = "lowercase")]
 pub enum BomExportKind {
     Location,
+    /// 从查看器转换的局部装配图，必须携带同一图单的 source。
+    Viewer,
     Assembly,
     Pair,
     Prefab,

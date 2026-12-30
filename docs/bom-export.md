@@ -29,7 +29,7 @@ $report.rows | Format-Table bomRow, name, state, count
 
 用同一份 STEP 和生产 BOM 打开装配。在清单里勾选这张图要画的实例，切到正交视图，调整角度和缩放，按 `Ctrl+S` 保存 `.view.json`。逐处定位只改变镜头，仍勾选四处就会带入四处。只画一处时，展开该行并只勾选那一处。用 `Ctrl+L` 可以在原装配中恢复选件和镜头。
 
-以下命令把一份视图转成一张 `assembly` 局部图的图单。选好输出文件名，保留已有图单。
+以下命令把一份视图转成单张局部装配图。生成的图单带有 `kind: "viewer"`，必须连同 `source` 一起转交。选好输出文件名，保留已有图单。
 
 ```powershell
 $output = Join-Path $PWD '局部图单.json'
