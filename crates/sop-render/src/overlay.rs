@@ -33,7 +33,6 @@ const RING_GAP: f64 = 9.0;
 /// 标签离圈边超过它就画引线。
 const LEADER_FROM: f64 = 24.0;
 const LABEL_SCALE: usize = 4;
-const LABEL_PAD: usize = 6;
 const WHITE: [u8; 3] = [255; 3];
 
 /// 左上含、右下不含的像素范围。
@@ -314,15 +313,15 @@ impl Ring {
         }
     }
 
-    /// 到框线的距离。
-    fn distance(&self, x: f64, y: f64) -> f64 {
+    /// 到框线的有符号距离，框内为负。
+    fn signed_distance(&self, x: f64, y: f64) -> f64 {
         let [w, h] = self.half;
         let corner = w.min(h).min(RING_CORNER);
         let [u, v] = [
             (x - self.center[0]).abs() - w + corner,
             (y - self.center[1]).abs() - h + corner,
         ];
-        (u.max(0.0).hypot(v.max(0.0)) + u.max(v).min(0.0) - corner).abs()
+        u.max(0.0).hypot(v.max(0.0)) + u.max(v).min(0.0) - corner
     }
 
     fn bounds(&self, [width, height]: [usize; 2]) -> Area {
@@ -353,15 +352,31 @@ fn stroke(
     spared: impl Fn(usize) -> bool,
     distance: impl Fn(f64, f64) -> f64,
 ) {
+    paint_stroke(
+        image,
+        area,
+        color,
+        |at| survey.owner[at].is_some_and(|owner| spared(usize::from(owner))),
+        |x, y| (distance(x, y) - RING_STROKE / 2., RING_RIM),
+    );
+}
+
+fn paint_stroke(
+    image: &mut Image,
+    area: Area,
+    color: [u8; 3],
+    skip: impl Fn(usize) -> bool,
+    profile: impl Fn(f64, f64) -> (f64, f64),
+) {
     let width = image.width as usize;
     for y in area.top..area.bottom {
         for x in area.left..area.right {
-            if survey.owner[y * width + x].is_some_and(|owner| spared(usize::from(owner))) {
+            if skip(y * width + x) {
                 continue;
             }
-            let off = distance(x as f64 + 0.5, y as f64 + 0.5) - RING_STROKE / 2.0;
-            if off < RING_RIM + 0.5 {
-                blend(image, x, y, WHITE, RING_RIM + 0.5 - off);
+            let (off, rim) = profile(x as f64 + 0.5, y as f64 + 0.5);
+            if off < rim + 0.5 {
+                blend(image, x, y, WHITE, rim + 0.5 - off);
                 blend(image, x, y, color, 0.5 - off);
             }
         }
@@ -370,9 +385,10 @@ fn stroke(
 
 fn label_size(number: u32) -> [usize; 2] {
     let digits = number.to_string().len();
+    let pad = 6;
     [
-        (digits * 6 - 1) * LABEL_SCALE + 2 * LABEL_PAD,
-        7 * LABEL_SCALE + 2 * LABEL_PAD,
+        (digits * 6 - 1) * LABEL_SCALE + 2 * pad,
+        7 * LABEL_SCALE + 2 * pad,
     ]
 }
 
@@ -483,9 +499,7 @@ fn connect(
     };
     let spared = |owner: usize| small[owner];
     stroke(image, survey, area, color, spared, |x, y| {
-        let [u, v] = [x - start[0], y - start[1]];
-        let t = ((u * line[0] + v * line[1]) / (length * length)).clamp(0.0, 1.0);
-        (u - t * line[0]).hypot(v - t * line[1])
+        line_distance(start, end, [x, y])
     });
 }
 
@@ -499,20 +513,27 @@ fn draw_label(image: &mut Image, area: Area, number: u32, color: [u8; 3]) {
             blend(image, x, y, if edge < 2 { WHITE } else { color }, 1.0);
         }
     }
+    draw_digits(image, area, number, color, LABEL_SCALE);
+}
+
+fn draw_digits(image: &mut Image, area: Area, number: u32, color: [u8; 3], scale: usize) {
     // 浅底配深字。
+    let digits = number.to_string();
+    let left = area.left + (area.right - area.left - (digits.len() * 6 - 1) * scale) / 2;
+    let top = area.top + (area.bottom - area.top - 7 * scale) / 2;
     let [r, g, b] = color.map(u32::from);
     let ink = if 299 * r + 587 * g + 114 * b > 150_000 {
         [24, 24, 27, 255]
     } else {
         [255; 4]
     };
-    for (index, digit) in number.to_string().bytes().enumerate() {
+    for (index, digit) in digits.bytes().enumerate() {
         draw_glyph(
             &mut image.pixels,
             image.width,
-            area.left + LABEL_PAD + index * 6 * LABEL_SCALE,
-            area.top + LABEL_PAD,
-            LABEL_SCALE,
+            left + index * 6 * scale,
+            top,
+            scale,
             DIGITS[usize::from(digit - b'0')],
             ink,
         );
@@ -546,7 +567,7 @@ pub(crate) fn mark(image: &mut Image, survey: &Survey, markers: &[Marker]) -> Ve
                 ring.bounds(size),
                 marker.color,
                 spared,
-                |x, y| ring.distance(x, y),
+                |x, y| ring.signed_distance(x, y).abs(),
             );
         }
     }
@@ -581,6 +602,257 @@ fn corner([left, top]: [usize; 2], [w, h]: [usize; 2]) -> Area {
 /// 局部图左上角的行号。
 pub(crate) fn mark_corner(image: &mut Image, number: u32, color: [u8; 3]) {
     draw_label(image, corner([14, 14], label_size(number)), number, color);
+}
+
+/// 独立图沿用工作表锚点及排版的首选边，只把长文本换成 BOM 行号。
+#[derive(Clone, Copy)]
+pub(crate) struct Number {
+    pub row: u32,
+    pub color: [u8; 3],
+    pub tip: [f64; 2],
+    pub preferred: [f64; 2],
+}
+
+fn distance([x, y]: [f64; 2], [a, b]: [f64; 2]) -> f64 {
+    (x - a).hypot(y - b)
+}
+
+fn nearest(start: [f64; 2], end: [f64; 2], point: [f64; 2]) -> [f64; 2] {
+    let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
+    let [u, v] = [point[0] - start[0], point[1] - start[1]];
+    let length2 = dx * dx + dy * dy;
+    if length2 == 0.0 {
+        return start;
+    }
+    let t = ((u * dx + v * dy) / length2).clamp(0., 1.);
+    [start[0] + t * dx, start[1] + t * dy]
+}
+
+fn line_distance(start: [f64; 2], end: [f64; 2], point: [f64; 2]) -> f64 {
+    distance(point, nearest(start, end, point))
+}
+
+fn radius(area: Area) -> f64 {
+    ((area.right - area.left) as f64).hypot((area.bottom - area.top) as f64) * 0.5
+}
+
+/// 自身投影内的引线需要从内部伸出。其他焦点连同尚未排到的标注都要避让。
+fn crosses_focus(area: &Area, tip: [f64; 2], center: [f64; 2]) -> bool {
+    let gap = (area.left as f64 - tip[0])
+        .max(tip[0] - area.right as f64)
+        .max(area.top as f64 - tip[1])
+        .max(tip[1] - area.bottom as f64);
+    if gap < 0. {
+        return false;
+    }
+    // 两件靠得很近时缩小余量，避免把起点误算进相邻件内。
+    let pad = 4.0_f64.min(gap * 0.5);
+    let mut enter = 0.0_f64;
+    let mut exit = 1.0_f64;
+    for (i, (min, max)) in [(area.left, area.right), (area.top, area.bottom)]
+        .into_iter()
+        .enumerate()
+    {
+        let lo = min as f64 - pad;
+        let hi = max as f64 + pad;
+        let step = center[i] - tip[i];
+        if step == 0. {
+            if !(lo..=hi).contains(&tip[i]) {
+                return false;
+            }
+        } else {
+            let a = (lo - tip[i]) / step;
+            let b = (hi - tip[i]) / step;
+            enter = enter.max(a.min(b));
+            exit = exit.min(a.max(b));
+        }
+    }
+    exit > 0. && enter <= exit
+}
+
+fn fits(
+    badge: Area,
+    tip: [f64; 2],
+    protected: &[Area],
+    placed: &[(Number, Area)],
+    pending: &[Number],
+) -> bool {
+    let center = badge.center();
+    let clearance = radius(badge) + 6.;
+    if distance(tip, center) < clearance + 8.
+        || protected
+            .iter()
+            .any(|area| area.overlaps(&badge) || crosses_focus(area, tip, center))
+    {
+        return false;
+    }
+    // 即使投影包围盒互相包含，仍为后面的引线留出实际命中点。
+    if pending.iter().any(|other| {
+        distance(tip, other.tip) > 10.
+            && (line_distance(tip, center, other.tip) <= 10.
+                || distance(center, other.tip) <= clearance)
+    }) {
+        return false;
+    }
+    placed.iter().all(|(other, area)| {
+        let p = area.center();
+        !badge.overlaps(area)
+            && line_distance(tip, center, p) > radius(*area) + 4.
+            && line_distance(other.tip, p, center) > clearance
+            && line_distance(tip, center, other.tip) > 10.
+            && line_distance(other.tip, p, tip) > 10.
+            && !crate::plan::crosses(tip.into(), center.into(), other.tip.into(), p.into())
+    })
+}
+
+/// 从排好序的左右两列开始，遇到投影或已有引线就改用其他边上的空位。
+fn place_number(
+    size: [usize; 2],
+    number: Number,
+    scale: usize,
+    protected: &[Area],
+    placed: &[(Number, Area)],
+    pending: &[Number],
+) -> Option<Area> {
+    let h = 9 * scale + 6;
+    let w = h + (number.row.to_string().len() - 1) * 6 * scale;
+    for pad in [h / 2, scale + 1] {
+        if size[0] < w + 2 * pad || size[1] < h + 2 * pad {
+            continue;
+        }
+        let right = size[0] - w - pad;
+        let bottom = size[1] - h - pad;
+        let align = |point: f64, extent: usize, limit: usize| {
+            ((point - extent as f64 / 2.).round() as usize).clamp(pad, limit)
+        };
+        let x = align(number.tip[0], w, right);
+        let y = align(number.tip[1], h, bottom);
+        let mut candidates = vec![[pad, y], [right, y], [x, pad], [x, bottom]];
+        for y in (pad..=bottom).step_by(h / 2).chain([bottom]) {
+            candidates.extend([[pad, y], [right, y]]);
+        }
+        for x in (pad..=right).step_by(h / 2) {
+            candidates.extend([[x, pad], [x, bottom]]);
+        }
+        candidates.sort_by_cached_key(|&p| {
+            let center = corner(p, [w, h]).center();
+            let bend = (center[0] - number.tip[0])
+                .abs()
+                .min((center[1] - number.tip[1]).abs());
+            (distance(center, number.preferred) + 0.65 * distance(center, number.tip) + 0.35 * bend)
+                as usize
+        });
+        if let Some(badge) = candidates
+            .into_iter()
+            .map(|p| corner(p, [w, h]))
+            .find(|&badge| fits(badge, number.tip, protected, placed, pending))
+        {
+            return Some(badge);
+        }
+    }
+    None
+}
+
+fn draw_badge(image: &mut Image, area: Area, number: Number, scale: usize) {
+    let ring = Ring {
+        center: area.center(),
+        half: [
+            (area.right - area.left) as f64 / 2.,
+            (area.bottom - area.top) as f64 / 2.,
+        ],
+    };
+    for y in area.top..area.bottom {
+        for x in area.left..area.right {
+            let d = ring.signed_distance(x as f64 + 0.5, y as f64 + 0.5);
+            if d < 0.5 {
+                blend(image, x, y, WHITE, 0.5 - d);
+                blend(image, x, y, number.color, -1.5 - d);
+            }
+        }
+    }
+    draw_digits(image, area, number.row, number.color, scale);
+}
+
+/// 圆点和描边临近图边时一起收窄，保持真实命中像素，避免平移锚点或裁掉半个圆点。
+fn leader_profile(
+    size: [usize; 2],
+    start: [f64; 2],
+    end: [f64; 2],
+    width: f64,
+    p: [f64; 2],
+) -> (f64, f64) {
+    let disc = |c: [f64; 2], radius: f64| {
+        let room = c[0]
+            .min(c[1])
+            .min(size[0] as f64 - c[0])
+            .min(size[1] as f64 - c[1]);
+        let outer = (radius + 1.5).min(room);
+        let rim = 1.5_f64.min(outer * 0.5);
+        (distance(c, p) - outer, rim)
+    };
+    let line = disc(nearest(start, end, p), width * 0.5);
+    let dot = disc(start, width * 1.5);
+    let (edge, rim) = if line.0 < dot.0 { line } else { dot };
+    (edge + rim, rim)
+}
+
+/// 只在原尺寸上叠加，不改变相机、取景或配方。放不下的行号返回给出图清单。
+pub(crate) fn number_local(
+    png: &mut Vec<u8>,
+    protected: &[Area],
+    numbers: &[Number],
+) -> Result<Vec<u32>, RenderError> {
+    if numbers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut image = crate::sheet::decode(png)?;
+    let size = [image.width as usize, image.height as usize];
+    let scale = (size[0].min(size[1]) / 160).clamp(2, LABEL_SCALE);
+    let mut placed = Vec::new();
+    let mut skipped = Vec::new();
+    for (index, &number) in numbers.iter().enumerate() {
+        if let Some(badge) = place_number(
+            size,
+            number,
+            scale,
+            protected,
+            &placed,
+            &numbers[index + 1..],
+        ) {
+            placed.push((number, badge));
+        } else {
+            skipped.push(number.row);
+        }
+    }
+    if !placed.is_empty() {
+        for &(number, area) in &placed {
+            let start = number.tip.map(|n| n.floor() + 0.5);
+            let end = area.center();
+            let edges = |i: usize| {
+                let lower = (start[i].min(end[i]) - 9.).max(0.) as usize;
+                let upper = (start[i].max(end[i]) + 9.).ceil().min(size[i] as f64) as usize;
+                (lower, upper)
+            };
+            let (left, right) = edges(0);
+            let (top, bottom) = edges(1);
+            let width = (scale as f64 * 0.75).max(2.);
+            paint_stroke(
+                &mut image,
+                Area {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                [23, 47, 67],
+                |_| false,
+                |x, y| leader_profile(size, start, end, width, [x, y]),
+            );
+            draw_badge(&mut image, area, number, scale);
+        }
+        *png = finish(&image)?;
+    }
+    Ok(skipped)
 }
 
 pub(crate) fn finish(image: &Image) -> Result<Vec<u8>, RenderError> {
@@ -625,6 +897,150 @@ mod tests {
 
     fn at(image: &Image, x: usize, y: usize) -> [u8; 3] {
         rgb(image, y * image.width as usize + x)
+    }
+
+    fn number(row: u32, tip: [f64; 2]) -> Number {
+        Number {
+            row,
+            color: BLUE,
+            tip,
+            preferred: [0., 160.],
+        }
+    }
+
+    #[test]
+    fn numbered_png_fills_the_badge_and_keeps_a_visible_leader() -> Result<(), RenderError> {
+        let target = area(110, 100, 211, 220);
+        let mut png = finish(&canvas(320, 320, &[(target, PART)]))?;
+        let tag = number(85, [160., 160.]);
+        let badge = place_number([320, 320], tag, 2, &[target], &[], &[])
+            .ok_or(RenderError::Screenshot("未找到空白边距"))?;
+        assert!(!badge.overlaps(&target));
+        assert_eq!(
+            number_local(&mut png, &[target], &[tag])?,
+            Vec::<u32>::new()
+        );
+        let image = crate::sheet::decode(&png)?;
+        assert_eq!([image.width, image.height], [320, 320]);
+        assert_eq!(at(&image, 160, 160), [23, 47, 67]);
+        assert_eq!(at(&image, 80, 160), [23, 47, 67]);
+        assert_eq!(at(&image, 160, 140), PART);
+        let [x, y] = badge.center().map(|c| c as usize);
+        assert_eq!(at(&image, x, badge.top + 3), BLUE);
+        let width = badge.right - badge.left;
+        let left = x - 11;
+        for (i, digit) in [8, 5].into_iter().enumerate() {
+            for (r, mask) in DIGITS[digit].iter().enumerate() {
+                for c in 0..5 {
+                    let color = if mask & (1 << (4 - c)) != 0 {
+                        WHITE
+                    } else {
+                        BLUE
+                    };
+                    assert_eq!(
+                        at(&image, left + i * 12 + c * 2, y - 7 + r * 2),
+                        color,
+                        "宽{width}，数字{digit}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_badges_clear_all_boxes_and_previously_drawn_leaders() -> Result<(), RenderError> {
+        let protected = [area(92, 96, 214, 224)];
+        let mut placed = Vec::new();
+        for (index, y) in [107., 132., 160., 184., 212.].into_iter().enumerate() {
+            let tag = number([4, 18, 31, 57, 85][index], [157., y]);
+            let area = place_number([320, 320], tag, 2, &protected, &placed, &[])
+                .ok_or(RenderError::Screenshot("未排进画幅"))?;
+            assert!(area.right <= 320 && area.bottom <= 320);
+            assert!(!area.overlaps(&protected[0]));
+            for (other, badge) in &placed {
+                assert!(!badge.overlaps(&area));
+                assert!(line_distance(tag.tip, area.center(), badge.center()) > radius(*badge));
+                assert!(line_distance(other.tip, badge.center(), area.center()) > radius(area));
+                assert!(!crate::plan::crosses(
+                    tag.tip.into(),
+                    area.center().into(),
+                    other.tip.into(),
+                    badge.center().into()
+                ));
+            }
+            placed.push((tag, area));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn earlier_leader_routes_around_later_focus_even_when_aligned() -> Result<(), RenderError> {
+        let areas = [area(130, 74, 151, 95), area(70, 74, 91, 95)];
+        let mut tags = [number(1, [140., 84.]), number(2, [80., 84.])];
+        tags[0].preferred = [0., 84.];
+        tags[1].preferred = [0., 236.];
+        let first = place_number([320, 320], tags[0], 2, &areas, &[], &tags[1..])
+            .ok_or(RenderError::Screenshot("第一处未排进"))?;
+        assert!(!crosses_focus(&areas[1], tags[0].tip, first.center()));
+        assert!(line_distance(tags[0].tip, first.center(), tags[1].tip) > 10.);
+        let mut png = finish(&canvas(320, 320, &[]))?;
+        assert!(number_local(&mut png, &areas, &tags)?.is_empty());
+        // 两件投影重叠时也不能穿过后一件的命中点。
+        assert!(number_local(&mut png, &[area(50, 50, 160, 150)], &tags)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_foci_do_not_lose_a_leader_inside_the_clearance_margin() -> Result<(), RenderError> {
+        let areas = [area(137, 74, 143, 94), area(123, 80, 137, 104)];
+        let mut tags = [number(1, [140., 84.]), number(2, [130., 92.])];
+        tags[0].preferred = [0., 84.];
+        tags[1].preferred = [0., 236.];
+        assert!(crosses_focus(&areas[1], tags[0].tip, [24., 84.]));
+        assert!(!crosses_focus(&areas[1], tags[0].tip, [296., 84.]));
+        for pair in [tags, [tags[1], tags[0]]] {
+            let mut png = finish(&canvas(320, 320, &[]))?;
+            assert!(number_local(&mut png, &areas, &pair)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edge_markers_shrink_inside_the_frame_without_moving_the_tip() -> Result<(), RenderError> {
+        let size = [320, 320];
+        for (tip, beyond) in [
+            ([2.5, 160.5], [-0.5, 160.5]),
+            ([317.5, 160.5], [320.5, 160.5]),
+            ([160.5, 0.5], [160.5, -0.5]),
+            ([160.5, 319.5], [160.5, 320.5]),
+        ] {
+            let mut png = finish(&canvas(320, 320, &[]))?;
+            let tag = number(7, tip);
+            assert!(number_local(&mut png, &[], &[tag])?.is_empty());
+            let image = crate::sheet::decode(&png)?;
+            assert_ne!(at(&image, tip[0] as usize, tip[1] as usize), BACK);
+            let (off, rim) = leader_profile(size, tip, [160., 160.], 2., beyond);
+            assert!(off >= rim + 0.5, "{tip:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_badges_skip_impossible_frames_and_preserve_original_bytes() -> Result<(), RenderError>
+    {
+        for (w, h) in [(1, 1), (320, 320)] {
+            let original = finish(&canvas(w, h, &[]))?;
+            let mut png = original.clone();
+            assert!(number_local(&mut png, &[], &[])?.is_empty());
+            let tags = [number(u32::MAX, [0., 0.])];
+            assert_eq!(
+                number_local(&mut png, &[area(0, 0, w, h)], &tags)?,
+                [u32::MAX]
+            );
+            assert_eq!(png, original);
+        }
+        Ok(())
     }
 
     #[test]

@@ -347,32 +347,14 @@ fn brief(index: u32, meta: &Value) -> Value {
             })
         })
         .collect();
-    // 定位图逐件数过像素。局部图看有没有命中表面、被谁挡住；焦点是子装配时命中的是下级零件。
-    let hit_inside = |root: &str| {
-        items("anchors").any(|anchor| {
-            !anchor["pixel"].is_null()
-                && anchor["occurrence"]
-                    .as_str()
-                    .is_some_and(|path| cad_preview::within(path, root))
-        })
-    };
+    // 预览已经核对命中归属和画幅，不能用其他选件的锚点消除风险。
     let mut unclear: Vec<Value> = items("instances")
         .filter(|part| match part["visible"].as_bool() {
             Some(visible) => !visible,
-            None => {
-                part.get("blockedBy").is_some()
-                    || !part["occurrence"].as_str().is_some_and(hit_inside)
-            }
+            None => part.get("blockedBy").is_some() || part["surfaceHit"]["pixel"].is_null(),
         })
         .map(|part| json!({"occurrence": part["occurrence"], "blockedBy": part["blockedBy"]}))
         .collect();
-    let seen = &meta["composition"];
-    if unclear.is_empty()
-        && seen["visibleFocus"] == seen["focusCount"]
-        && let Some(risks) = view["risks"].as_array_mut()
-    {
-        risks.retain(|risk| risk != "unconfirmed");
-    }
     if !unclear.is_empty() {
         view["unclearCount"] = json!(unclear.len());
         unclear.truncate(MAX_UNCLEAR);
@@ -434,21 +416,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_part_hit_inside_a_subassembly_is_seen() {
-        let meta = |hit: &str| {
-            json!({
-                "risks": ["unconfirmed", "smallFocus"],
-                "composition": {"visibleFocus": 1, "focusCount": 1},
-                "instances": [{"occurrence": "2/6", "surfaceHit": null}],
-                "anchors": [{"occurrence": hit, "point": [0, 0, 0], "pixel": [4, 4]}],
-            })
-        };
-        let inside = brief(1, &meta("2/6/1"));
-        assert_eq!(inside["risks"], json!(["smallFocus"]));
+    fn brief_preserves_upstream_risks_and_uses_the_confirmed_hit() {
+        let mut meta = json!({
+            "risks": ["unconfirmed", "smallFocus"],
+            "composition": {"visibleFocus": 1, "focusCount": 1},
+            "instances": [{"occurrence": "2/6", "surfaceHit": null}],
+            "anchors": [{"occurrence": "2/6/1", "point": [0, 0, 0], "pixel": [4, 4]}],
+        });
+        let missing = brief(1, &meta);
+        assert_eq!(missing["unclear"][0]["occurrence"], "2/6");
+        assert_eq!(missing["risks"], meta["risks"]);
+        meta["instances"][0]["surfaceHit"] = json!({"point":[0,0,0], "pixel":[4,4]});
+        let inside = brief(1, &meta);
         assert!(inside.get("unclear").is_none(), "{inside}");
-        let other = brief(1, &meta("2/61"));
-        assert_eq!(other["risks"], json!(["unconfirmed", "smallFocus"]));
-        assert_eq!(other["unclear"][0]["occurrence"], "2/6");
+        assert_eq!(inside["risks"], meta["risks"]);
+        meta["instances"][0]["blockedBy"] = json!(["2/61"]);
+        assert_eq!(brief(1, &meta)["unclear"][0]["blockedBy"], json!(["2/61"]));
     }
 
     #[test]

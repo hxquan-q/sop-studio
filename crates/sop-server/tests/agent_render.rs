@@ -6559,6 +6559,49 @@ fn studio_with_legacy_bom(exe: &Path, source: &Path) -> Result<Studio> {
     Studio::open(dir, exe.to_owned(), None)
 }
 
+#[tokio::test]
+#[ignore = "需固定版本 SolidCraft 和公开 cylinder_twice STEP"]
+async fn native_subassembly_preview_uses_a_visible_leaf_without_reassigning_it() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let studio = Studio::new(Some((&exe, &step)))?;
+    for purpose in ["localAssembly", "foolproof"] {
+        let preview = studio
+            .tool(
+                "cad_preview",
+                json!({
+                    "intent":"预制件整体定位","purpose":purpose,"focus":[{"occurrence":"2"}],
+                    "direction":"top"
+                }),
+                true,
+            )
+            .await?;
+        assert_eq!(preview["composition"]["confirmedFocus"], 1, "{preview}");
+        assert_eq!(preview["focus"][0]["occurrence"], "2");
+        assert!(matches!(
+            preview["anchors"][0]["occurrence"].as_str(),
+            Some("2/4" | "2/5")
+        ));
+        let pixel = &preview["focus"][0]["surfaceHit"]["pixel"];
+        assert!(pixel.is_array());
+        assert_eq!(pixel, &preview["anchors"][0]["pixel"]);
+        assert!(
+            !preview["risks"]
+                .as_array()
+                .ok_or("risks")?
+                .iter()
+                .any(|risk| risk == "unconfirmed")
+        );
+    }
+    Ok(())
+}
+
 /// 真实装配通过查看器图单出图，核对剖面、独立样式、复位和不同实例的取景。
 #[test]
 #[ignore = "由 scripts/check-cad-workbook.mjs 提供固定版本 SolidCraft 和公开 STEP"]
@@ -6711,12 +6754,30 @@ fn native_viewbook_preserves_sections_styles_and_order() -> Result {
             })
             .count();
         assert!(different > 1000, "空图 {}", view["title"]);
+        // 导出引线的深色端点与真实可见表面的像素一致。
+        let hit = &view["instances"][0]["surfaceHit"]["pixel"];
+        let x = hit[0].as_u64().ok_or("anchor x")? as usize;
+        let y = hit[1].as_u64().ok_or("anchor y")? as usize;
+        let at = 4 * (y * frame.width as usize + x);
+        assert_eq!(&data[at..at + 3], &[23, 47, 67], "{}", view["title"]);
         pixels.push(data);
     }
     assert_eq!(views[0]["style"], "accentModel");
     assert_eq!(views[3]["style"], "whiteModel");
     assert_eq!(views[4]["style"], "whiteModel");
     assert_eq!(views[5]["context"], json!(["2/4"]));
+    assert!(
+        views[5]["risks"]
+            .as_array()
+            .ok_or("risks")?
+            .iter()
+            .any(|r| r == "detached")
+    );
+    let notes = views[5]["warnings"].to_string();
+    assert!(
+        notes.contains("参照件（2/4）与焦点件未相连") && !notes.contains("焦点件分在"),
+        "{notes}"
+    );
     assert_eq!(views[5]["anchors"][0]["occurrence"], "2/5");
     for i in [1, 4] {
         assert_eq!(views[i]["section"]["normal"], json!([0., 0., 1.]));
@@ -6841,6 +6902,14 @@ async fn native_legacy_bom_reaches_its_exact_operation_and_workbook_slot() -> Re
     assert_eq!(generated["gate"], "draft");
     let workbook = studio.download(&generated["revision"]).await?;
     assert_workbook(&workbook, &png, &panels[0]["rect"], true)?;
+    let labels = page["callouts"].as_array().ok_or("callouts")?;
+    assert_eq!(labels.len(), 1);
+    let book = BookView::open(&workbook)?;
+    let sheet = book.sheet(TARGET)?;
+    let shape = sheet
+        .shape(labels[0]["id"].as_str().ok_or("callout id")?)
+        .ok_or("工作表缺少独立标注形状")?;
+    assert!(shape.off.is_some());
     let number = u32::try_from(generated["revision"].as_u64().ok_or("修订号")?)?;
     assert_eq!(
         store.revision(PROJECT, number)?.file.sha256,
