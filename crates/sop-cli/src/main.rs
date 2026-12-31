@@ -13,7 +13,7 @@ mod bom;
 #[cfg(feature = "engineer")]
 use clap::ValueEnum;
 use clap::{Parser, Subcommand};
-use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
+use sop_ingest::{Alias, ProjectMeta, SolidCraftStep, import_project};
 #[cfg(feature = "engineer")]
 use sop_model::SignRole;
 use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, Verdict};
@@ -296,7 +296,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 .as_deref()
                 .or(assembly.as_deref())
                 .ok_or("须给出 --step 或 --assembly")?;
-            let files = [route.as_path(), bom.as_path(), geometry];
+            let mut files = [route.as_path(), bom.as_path(), geometry];
             let names = files
                 .map(file_name)
                 .into_iter()
@@ -306,12 +306,18 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 Some(path) => read_json(&path)?,
                 None => Vec::new(),
             };
-            let assembly_json = match (&step, solidcraft) {
-                (Some(step), Some(exe)) => {
+            // 引擎读取和归档使用同一份内容，项目记录保留原文件名。
+            let snapshot;
+            let assembly_json = match (step.as_deref(), solidcraft) {
+                (Some(source), Some(exe)) => {
+                    snapshot = SolidCraftStep::snapshot(source)?;
+                    files[2] = snapshot.as_path();
                     eprintln!("正在读取 STEP 装配，整机可能需要十几分钟……");
-                    SolidCraft::new(exe).assembly(step, &store.solidcraft_cache())?
+                    sop_server::pinned_solidcraft(exe)?
+                        .assembly(files[2], &store.solidcraft_cache())?
                 }
-                _ => fs::read(geometry)?,
+                (None, _) => fs::read(geometry)?,
+                _ => return Err("读取 STEP 需要指定 --solidcraft".into()),
             };
             let meta = ProjectMeta {
                 id: id.clone(),
@@ -418,6 +424,9 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             chat,
             solidcraft,
         } => {
+            if let Some(exe) = &solidcraft {
+                sop_server::pinned_solidcraft(exe)?.version()?;
+            }
             let store = store.open()?;
             let assets = web.map(|dir| Arc::new(DirAssets(dir)) as Arc<dyn WebAssets>);
             let mut state = AppState::new(store, assets, solidcraft)?;

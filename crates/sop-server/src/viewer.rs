@@ -12,7 +12,6 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use sop_ingest::SolidCraft;
 use sop_model::{CadCandidateBounds, CadCandidatePreview, CadPreviewCandidate};
 use sop_render::{PickHit, RenderError, Renderer};
 use sop_store::StoreError;
@@ -183,8 +182,8 @@ async fn locate(state: &AppState, project_id: &str) -> ApiResult<Model> {
         .solidcraft
         .clone()
         .ok_or_else(|| ApiError::bad_request("本机没有配置 SolidCraft，无法打开三维模型"))?;
-    let probe = exe.clone();
-    let version = tokio::task::spawn_blocking(move || SolidCraft::new(probe).version())
+    let probe = crate::pinned_solidcraft(&exe).map_err(|e| ApiError::internal(e.to_string()))?;
+    let version = tokio::task::spawn_blocking(move || probe.version())
         .await
         .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
@@ -559,7 +558,7 @@ while ($true) {
   $body = '{}'
   if ($m.method -eq 'tools/call') {
     switch ($m.params.name) {
-      'version' { $body = '{"structuredContent":{"version":"0.53.0-test"}}' }
+      'version' { $body = '{"structuredContent":{"result":{"version":"__VERSION__"},"notes":["test"]}}' }
       'export' {
         [IO.File]::WriteAllBytes($m.params.arguments.path, [Text.Encoding]::ASCII.GetBytes('glTF-fake'))
         $body = '{"structuredContent":{"ok":true}}'
@@ -575,12 +574,13 @@ while ($true) {
 
     fn fake_solidcraft(dir: &std::path::Path) -> Result<PathBuf, Box<dyn Error>> {
         let script = dir.join("fake_session.ps1");
-        fs::write(&script, FAKE_SESSION)?;
+        let version = sop_render::solidcraft_pin()?.version;
+        fs::write(&script, FAKE_SESSION.replace("__VERSION__", version))?;
         let cmd = dir.join("fake_solidcraft.cmd");
         fs::write(
             &cmd,
             format!(
-                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft 0.53.0-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
+                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft-cli {version}\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
                 script.display()
             ),
         )?;
@@ -723,7 +723,13 @@ while ($true) {
 
         let (_, after) = json(&app, "GET", "/api/projects/demo/viewer", None).await?;
         let model = after["model"].as_str().ok_or("导出后应有 GLB")?;
-        assert_eq!(model, format!("viewer/0.53.0-test/{step}.glb"));
+        assert_eq!(
+            model,
+            format!(
+                "viewer/{}/{step}.glb",
+                sop_render::solidcraft_pin()?.version
+            )
+        );
         assert_eq!(after["session"], "ready");
         assert_eq!(after["job"]["id"], id.as_str());
         let (status, glb) = call(

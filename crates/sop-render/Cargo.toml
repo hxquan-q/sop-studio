@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 sop-geometry.workspace = true
+sop-ingest.workspace = true
 sop-model.workspace = true
 crc32fast.workspace = true
 png.workspace = true
@@ -18,9 +19,6 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 ts-rs.workspace = true
-
-[dev-dependencies]
-sop-ingest.workspace = true
 
 [lints]
 workspace = true

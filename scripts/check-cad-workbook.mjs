@@ -29,8 +29,9 @@ function main(args) {
     throw new Error(`不能启动固定版本的 SolidCraft CLI（${pinned ?? "见 scripts/sidecars.json"}）。`);
   }
   const result = spawnSync("cargo", [
-    "test", "--locked", "-p", "sop-server", "--test", "agent_render", "--test", "native_source_recovery", "native_",
-    "--", "--ignored", "--test-threads=1",
+    "test", "--locked", "-p", "sop-server", "--bin", "sop-viewer",
+    "--test", "agent_render", "--test", "native_source_recovery",
+    "--", "--ignored", "--test-threads=1", "native_", "preview_current_cad_question_from_existing_viewer_without_writes",
   ], {
     cwd: root,
     env: { ...process.env, SOLIDCRAFT_EXE: exe, SOP_TEST_CYLINDER_TWICE: step },

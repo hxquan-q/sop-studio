@@ -224,11 +224,44 @@ impl SolidCraftStep {
 #[derive(Debug, Clone)]
 pub struct SolidCraft {
     exe: PathBuf,
+    expected_version: Option<String>,
 }
 
 impl SolidCraft {
     pub fn new(exe: impl Into<PathBuf>) -> Self {
-        Self { exe: exe.into() }
+        Self {
+            exe: exe.into(),
+            expected_version: None,
+        }
+    }
+
+    /// 发行版本由宿主提供。独立复用的导入库不依赖宿主打包清单。
+    #[must_use]
+    pub fn requiring_version(mut self, expected: impl Into<String>) -> Self {
+        self.expected_version = Some(expected.into());
+        self
+    }
+
+    /// 命令行和常驻会话必须对同一个发行版本给出相同的版本号。
+    pub fn check_version(actual: &str, expected: &str) -> Result<(), String> {
+        if actual == expected && !expected.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "需要 solidcraft-cli {expected}，当前版本为 {actual}"
+            ))
+        }
+    }
+
+    /// --structured 的 result 旁还可以带 notes。只拆最外层协议包装。
+    pub fn structured_result(mut content: Value) -> Value {
+        if let Value::Object(fields) = &mut content
+            && let Some(result) = fields.remove("result")
+        {
+            result
+        } else {
+            content
+        }
     }
 
     fn command(&self) -> Command {
@@ -242,7 +275,7 @@ impl SolidCraft {
         cmd
     }
 
-    /// `--version` 输出的版本号，例如 `0.53.0`。
+    /// 校验 `solidcraft-cli --version` 并返回可安全用作缓存目录的版本号。
     pub fn version(&self) -> Result<String, IngestError> {
         self.version_cancellable(&CancelToken::new())
     }
@@ -273,14 +306,18 @@ impl SolidCraft {
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let version = text
-            .split_whitespace()
-            .last()
+            .trim()
+            .strip_prefix("solidcraft-cli ")
             .filter(|v| {
                 out.status.success()
-                    && v.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                    && v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && v.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
             })
-            .ok_or_else(|| self.failed(format!("--version 输出无法识别：{}", text.trim())))?;
+            .ok_or_else(|| self.failed("无法识别 solidcraft-cli --version 的输出".into()))?;
+        if let Some(expected) = &self.expected_version {
+            Self::check_version(version, expected).map_err(|message| self.failed(message))?;
+        }
         Ok(version.to_owned())
     }
 
@@ -373,8 +410,7 @@ impl SolidCraft {
         Ok(bytes)
     }
 
-    /// 用 headless MCP 打开 STEP 后取 `component.list`。0.63 的 CLI `run` 结束前还要对整份设计求值，
-    /// 整机实测比打开会话慢一个数量级。没有超时：取消时终止子进程树，读到管道结束即返回。
+    /// 用 headless MCP 打开 STEP 后取 `component.list`。取消时终止子进程树，读到管道结束即返回。
     fn read_tree(&self, step: &Path, cancel: &CancelToken) -> Result<Vec<u8>, IngestError> {
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
@@ -423,7 +459,17 @@ impl SolidCraft {
                     "clientInfo": {"name": "sop-ingest", "version": env!("CARGO_PKG_VERSION")}}),
             )
             .and_then(|_| link.notify("notifications/initialized"))
-            .and_then(|()| link.tool("open", json!({ "path": path })))
+            .and_then(|()| {
+                if let Some(expected) = &self.expected_version {
+                    let version = link.tool("version", json!({}))?;
+                    let actual = version
+                        .as_ref()
+                        .and_then(|v| v["version"].as_str())
+                        .ok_or(Reply::WrongVersion)?;
+                    Self::check_version(actual, expected).map_err(|_| Reply::WrongVersion)?;
+                }
+                link.tool("open", json!({ "path": path }))
+            })
             .and_then(|_| {
                 link.tool(
                     "call_command",
@@ -457,6 +503,9 @@ impl SolidCraft {
                     exit_code: status.code(),
                 });
             }
+            Err(Reply::WrongVersion) => {
+                return Err(assembly_error(StepImportCode::EngineUnavailable));
+            }
             Err(Reply::Rejected) => return Err(assembly_error(StepImportCode::RequestRejected)),
             Err(Reply::Empty) => return Err(assembly_error(StepImportCode::MissingResult)),
         };
@@ -484,6 +533,7 @@ struct Mcp {
 }
 
 enum Reply {
+    WrongVersion,
     /// 引擎结束或关闭了输出。
     Closed,
     /// 响应带 `error` 或 `isError`。
@@ -533,17 +583,16 @@ impl Mcp {
 
     /// 工具结果取 `structuredContent`，外包一层 `{result}` 时取里面一层；没有时为 `None`。
     fn tool(&mut self, name: &str, arguments: Value) -> Result<Option<Value>, Reply> {
-        let result = self.request("tools/call", json!({"name": name, "arguments": arguments}))?;
+        let mut result =
+            self.request("tools/call", json!({"name": name, "arguments": arguments}))?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
             return Err(Reply::Rejected);
         }
-        Ok(match result.get("structuredContent") {
-            Some(Value::Object(map)) if map.len() == 1 && map.contains_key("result") => {
-                Some(map["result"].clone())
-            }
-            Some(content) if !content.is_null() => Some(content.clone()),
-            _ => None,
-        })
+        Ok(result
+            .get_mut("structuredContent")
+            .map(Value::take)
+            .map(SolidCraft::structured_result)
+            .filter(|value| !value.is_null()))
     }
 }
 
@@ -633,7 +682,7 @@ mod tests {
         fs::write(
             &cmd,
             format!(
-                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft 0.53.0-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
+                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft-cli 1.2.3-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
                 ps.display()
             ),
         )?;
@@ -696,7 +745,7 @@ mod tests {
         );
 
         // 缓存目录下不应残留 .tmp 或半成品 .json。
-        if let Ok(entries) = fs::read_dir(cache.join("0.53.0-test")) {
+        if let Ok(entries) = fs::read_dir(cache.join("1.2.3-test")) {
             let leftovers: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
             assert!(leftovers.is_empty(), "leftover cache files: {leftovers:?}");
         }
@@ -721,13 +770,14 @@ mod mcp_reader {
             &path,
             format!(
                 r#"#!/bin/sh
-if [ "$1" = --version ]; then echo 'solidcraft-cli 0.63.0-test'; exit 0; fi
+if [ "$1" = --version ]; then echo 'solidcraft-cli 1.2.3-test'; exit 0; fi
 [ "$1" = mcp ] || exit 9
 reply() {{ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$1"; }}
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   [ -n "$id" ] || continue
   case "$line" in
+    *'"name":"version"'*) reply '{{"structuredContent":{{"version":"1.2.4"}}}}' ;;
     *'"name":"open"'*) {open} ;;
     *'"component.list"'*) {list} ;;
     *) reply '{{}}' ;;
@@ -747,11 +797,32 @@ done
     }
 
     #[test]
+    fn mismatched_session_is_rejected_before_open() -> TestResult {
+        let dir = TempDir::new()?;
+        let cache = dir.path().join("cache");
+        let exe = engine(dir.path(), r#"touch "${0%/*}/opened"; exit 9"#, "exit 9")?;
+        let result = SolidCraft::new(exe)
+            .requiring_version("1.2.3-test")
+            .assembly(&step(dir.path())?, &cache);
+        assert!(matches!(
+            result,
+            Err(IngestError::StepAssembly {
+                code: StepImportCode::EngineUnavailable,
+                ..
+            })
+        ));
+        assert!(!dir.path().join("opened").exists());
+        assert_eq!(fs::read_dir(cache.join("1.2.3-test"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn opens_a_session_and_caches_the_tree() -> TestResult {
         let dir = TempDir::new()?;
         let step = step(dir.path())?;
         let cache = dir.path().join("cache");
-        let list = format!(r#"reply '{{"structuredContent":{{"result":{TREE}}}}}'"#);
+        let list =
+            format!(r#"reply '{{"structuredContent":{{"result":{TREE},"notes":["notice"]}}}}'"#);
         // 打开时先吐一行非 UTF-8 的日志，读取方应跳过它。
         let exe = engine(dir.path(), r"printf '\377 log\n'; reply '{}'", &list)?;
         let bytes = SolidCraft::new(&exe).assembly(&step, &cache)?;
@@ -759,9 +830,13 @@ done
         assert_eq!(occurrences.len(), 1);
         assert_eq!(occurrences[0].occurrence_id, "2");
         let cached = cache
-            .join("0.63.0-test")
+            .join("1.2.3-test")
             .join(format!("{}.json", file_sha256(&step)?));
         assert_eq!(fs::read(cached)?, bytes);
+        // 缓存中的树也不能使版本不符的引擎通过检查。
+        let wrong = SolidCraft::new(&exe).requiring_version("1.2.3");
+        assert!(wrong.version().is_err());
+        assert!(wrong.assembly(&step, &cache).is_err());
         // 缓存命中时不再打开会话。
         let exe = engine(dir.path(), "exit 7", "exit 7")?;
         assert_eq!(SolidCraft::new(&exe).assembly(&step, &cache)?, bytes);
@@ -802,7 +877,7 @@ done
                 }
                 other => return Err(format!("{open} / {list}: {other:?}").into()),
             }
-            let left: Vec<_> = fs::read_dir(cache.join("0.63.0-test"))?.flatten().collect();
+            let left: Vec<_> = fs::read_dir(cache.join("1.2.3-test"))?.flatten().collect();
             assert!(left.is_empty(), "失败不留缓存或临时文件");
         }
         Ok(())

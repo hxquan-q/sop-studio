@@ -176,6 +176,12 @@ fn measure_reply(selections: Vec<Selection>, mut result: Value) -> Result<Value,
         for key in ["max", "max_from", "max_to", "max_delta"] {
             fields.remove(key);
         }
+        if let Some(local) = fields
+            .get_mut("part_offsets")
+            .and_then(Value::as_object_mut)
+        {
+            local.remove("max_delta");
+        }
     }
     if result.get("items").and_then(Value::as_array).map(Vec::len) != Some(selections.len()) {
         return Err(RenderError::Protocol("测量结果与选择数量不符".into()));
@@ -185,7 +191,7 @@ fn measure_reply(selections: Vec<Selection>, mut result: Value) -> Result<Value,
     )
 }
 
-/// v0.63.0 的 `inspect.measure` 在精确求解失败、改用显示网格时给出 `closest_exact: false`，
+/// `inspect.measure` 在精确求解失败、改用显示网格时给出 `closest_exact: false`，
 /// 并带 `closest_note` 说明原因。这种距离只是网格近似，不能作为 B-Rep 证据交给模型。
 fn reject_approximate(result: &Value) -> Result<(), RenderError> {
     let approximate = result.get("closest_exact") == Some(&Value::Bool(false))
@@ -407,8 +413,14 @@ mod tests {
             .ok_or("a short answer was accepted")?;
         assert!(matches!(error, RenderError::Protocol(_)));
 
-        let exact = json!({"items":[{"type":"face"},{"type":"face"}],"distance_mm":2.0});
+        let exact = json!({"items":[{"type":"face"},{"type":"face"}],"distance_mm":2.0, "max":7,
+        "part_offsets":{"path":[2],"delta":[2,0,0],"max_delta":[7,0,0]}});
         let reply = measure_reply(selections, exact)?;
+        assert!(reply["measurement"].get("max").is_none());
+        assert_eq!(
+            reply["measurement"]["part_offsets"],
+            json!({"path":[2],"delta":[2,0,0]})
+        );
         assert_eq!(reply["units"], "mm");
         assert_eq!(reply["coordinateFrame"], "world");
         assert_eq!(reply["measurement"]["distance_mm"], 2.0);

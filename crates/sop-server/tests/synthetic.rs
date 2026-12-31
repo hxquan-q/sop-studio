@@ -163,7 +163,7 @@ fn stage_public_cylinders(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Erro
 }
 
 #[tokio::test]
-#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+#[ignore = "需要公开 cylinder_twice STEP 和固定版 SolidCraft CLI：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render() -> TestResult {
     let (dir, store) = seeded()?;
     let root = store.root().to_owned();
@@ -195,6 +195,10 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
         .join("previous-installation")
         .join("solidcraft-cli.exe");
     let unavailable = router(Store::open(&root)?, None, Some(old_exe.clone()))?;
+    assert_eq!(
+        send(&unavailable, get("/api/render")?).await?.json()?["available"],
+        false
+    );
     let failed = wait_for_render(&unavailable, &uri, &order).await?;
     assert_eq!(failed["state"]["kind"], "failed", "{failed}");
     let reason = failed["state"]["reason"]
@@ -232,6 +236,10 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
 
     // 修正为已安装版本，显式发起同一请求，无需重导公开工程。
     let recovered = router(Store::open(&root)?, None, Some(solidcraft))?;
+    assert_eq!(
+        send(&recovered, get("/api/render")?).await?.json()?["available"],
+        true
+    );
     let job = wait_for_render(&recovered, &uri, &order).await?;
     assert_eq!(job["state"]["kind"], "done", "{job}");
     let pan = observer.page(&pid, &page_id)?.panels;
@@ -243,7 +251,7 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
 }
 
 #[tokio::test]
-#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+#[ignore = "需要公开 cylinder_twice STEP 和固定版 SolidCraft CLI：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn cancelling_a_two_sided_render_keeps_old_picture_and_retry_uses_exact_slots() -> TestResult
 {
     let (dir, store) = seeded()?;
@@ -415,7 +423,7 @@ async fn cancelling_a_two_sided_render_keeps_old_picture_and_retry_uses_exact_sl
 }
 
 #[tokio::test]
-#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+#[ignore = "需要公开 cylinder_twice STEP 和固定版 SolidCraft CLI：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn export_rejects_a_wrong_restored_cad_picture_without_changing_old_revision() -> TestResult {
     let (dir, store) = seeded()?;
     let observer = Store::open(store.root())?;
@@ -524,7 +532,7 @@ async fn export_rejects_a_wrong_restored_cad_picture_without_changing_old_revisi
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "需要 Node、公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+#[ignore = "需要 Node、公开 cylinder_twice STEP 和固定版 SolidCraft CLI：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn partial_native_screenshot_keeps_published_picture_until_explicit_retry() -> TestResult {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -659,7 +667,7 @@ async fn partial_native_screenshot_keeps_published_picture_until_explicit_retry(
 }
 
 #[tokio::test]
-#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+#[ignore = "需要公开 cylinder_twice STEP 和固定版 SolidCraft CLI：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn two_operations_keep_distinct_saved_cad_choices_after_reopening() -> TestResult {
     let (dir, store) = seeded()?;
     let root = store.root().to_owned();
@@ -1923,7 +1931,8 @@ async fn folder_auto_import_retries_restored_step_with_preserved_mtime() -> Test
             r#"#!/bin/sh
 set -eu
 root=${{0%/*}}
-if [ "$1" = "--version" ]; then printf '0.53.0-fixture\n'; exit; fi
+version='{version}'
+if [ "$1" = "--version" ]; then printf 'solidcraft-cli %s\n' "$version"; exit; fi
 on_open() {{
   printf 'attempt\n' >> "$root/attempts"
   if /bin/grep -q 'BADDATA' "$step"; then
@@ -1931,7 +1940,8 @@ on_open() {{
     exit 2
   fi
 }}
-{MCP_FAKE}"#
+{MCP_FAKE}"#,
+            version = sop_render::solidcraft_pin()?.version
         ),
     )?;
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
@@ -1995,6 +2005,21 @@ async fn folder_import_does_not_publish_after_reassigning() -> TestResult {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn render_status_rejects_a_different_engine_version() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, store) = seeded()?;
+    let exe = dir.path().join("different-engine");
+    fs::write(&exe, "#!/bin/sh\necho solidcraft-cli 0.0.1\n")?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    let app = router(store, None, Some(exe))?;
+    let result = send(&app, get("/api/render")?).await?;
+    assert_eq!(result.status, StatusCode::OK);
+    assert_eq!(result.json()?["available"], false);
+    Ok(())
+}
+
+#[cfg(unix)]
 fn held_step_fixture(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
     let engine = dir.join("solidcraft-staged-fixture");
@@ -2005,7 +2030,8 @@ fn held_step_fixture(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
             r#"#!/bin/sh
 set -eu
 root=${{0%/*}}
-if [ "$1" = "--version" ]; then printf '0.53.0-fixture\n'; exit; fi
+version='{version}'
+if [ "$1" = "--version" ]; then printf 'solidcraft-cli %s\n' "$version"; exit; fi
 on_open() {{
   : > "$root/started"
   tries=0
@@ -2015,7 +2041,8 @@ on_open() {{
     /bin/sleep 0.02
   done
 }}
-{MCP_FAKE}"#
+{MCP_FAKE}"#,
+            version = sop_render::solidcraft_pin()?.version
         ),
     )?;
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
@@ -2030,6 +2057,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | /bin/sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   [ -n "$id" ] || continue
   case "$line" in
+    *'"name":"version"'*) reply "{\"structuredContent\":{\"version\":\"$version\"}}" ;;
     *'"name":"open"'*)
       step=$(printf '%s' "$line" | /bin/sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
       on_open
@@ -3146,7 +3174,9 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
             "  $message = $line | ConvertFrom-Json\n",
             "  if ($null -eq $message.id) {{ continue }}\n",
             "  $result = '{{}}'\n",
-            "  if ($message.params.name -eq 'open') {{\n",
+            "  if ($message.params.name -eq 'version') {{\n",
+            "    $result = '{{\"structuredContent\":{{\"version\":\"{}\"}}}}'\n",
+            "  }} elseif ($message.params.name -eq 'open') {{\n",
             "    if ((Get-Content -Raw $message.params.arguments.path) -match 'SLOW') {{\n",
             "      Set-Content -Path '{}' -Value \"$PID\"\n",
             "      Start-Sleep -Seconds 60\n",
@@ -3160,6 +3190,7 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
             "  [Console]::Out.Flush()\n",
             "}}\n"
         ),
+        sop_render::solidcraft_pin()?.version,
         marker.display(),
         assembly_file.display()
     );
@@ -3168,8 +3199,9 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
     fs::write(
         &cmd,
         format!(
-            "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft 0.53.0-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
-            ps.display()
+            "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft-cli {version}\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
+            ps.display(),
+            version = sop_render::solidcraft_pin()?.version
         ),
     )?;
     let app = router(store, None, Some(cmd))?;

@@ -230,20 +230,6 @@ impl Cut {
     fn faces(&self, orbit: Orbit) -> bool {
         dot(orbit.forward(), self.normal) <= 0.0
     }
-
-    /// 起点在被剖掉的一侧、朝保留一侧走的射线，从剖切面起算：横跨剖切面的零件，
-    /// 剖面也能挡住后面的焦点件。
-    fn clip(&self, origin: Vec3, dir: Vec3) -> Vec3 {
-        let along = dot(dir, self.normal);
-        if along < 0.0 && self.removes(origin) {
-            add(
-                origin,
-                scale(dir, dot(sub(self.origin, origin), self.normal) / along),
-            )
-        } else {
-            origin
-        }
-    }
 }
 
 struct Paths {
@@ -283,6 +269,8 @@ impl Renderer {
             .and_then(Value::as_str)
             .ok_or_else(|| RenderError::Protocol("version 没有返回版本号".to_owned()))?
             .to_owned();
+        sop_ingest::SolidCraft::check_version(&version, crate::solidcraft_pin()?.version)
+            .map_err(RenderError::Protocol)?;
         session.tool_with_cancel(
             "open",
             json!({ "path": step_text }),
@@ -831,21 +819,30 @@ impl Renderer {
 
     /// 实体每个面上的一点。面名在不同实体间会重复，一条命令里混用几个实体的面只能按点指定。
     fn face_spots(&mut self, body: &str) -> Result<Vec<Value>, RenderError> {
-        self.session
-            .command("model.faces", json!({ "body": body }), STEP_TIMEOUT)?["faces"]
+        let result = self
+            .session
+            .command("model.faces", json!({"body":body}), STEP_TIMEOUT)?;
+        let faces = result["faces"]
             .as_array()
-            .and_then(|faces| {
-                faces
-                    .iter()
-                    .map(|face| {
-                        let point = face["point"].as_array()?;
-                        Some(json!({ "body": body, "point": point }))
-                    })
-                    .collect()
-            })
-            .ok_or_else(|| {
-                RenderError::Protocol(format!("model.faces 没有列出实体 {body} 各面上的点"))
-            })
+            .ok_or_else(|| RenderError::Protocol("model.faces 缺少面列表".into()))?;
+        let mut spots = Vec::with_capacity(faces.len());
+        for face in faces {
+            match face.get("point") {
+                // 此面没有可拾取点，保留已设置的组件颜色。形心可能在孔中。
+                Some(Value::Null) => continue,
+                Some(Value::Array(point))
+                    if point.len() == 3 && point.iter().all(Value::is_number) =>
+                {
+                    spots.push(json!({"body":body,"point":point}));
+                }
+                _ => {
+                    return Err(RenderError::Protocol(format!(
+                        "model.faces 返回的实体 {body} 面坐标无效"
+                    )));
+                }
+            }
+        }
+        Ok(spots)
     }
 
     /// 存检查点，解开刚性组，再把焦点件沿世界坐标平移，返回移开后重查的焦点件。导入的装配由
@@ -915,16 +912,16 @@ impl Renderer {
 
     /// 设计里的刚性组，每个导入一行。
     fn rigid_groups(&mut self) -> Result<Value, RenderError> {
-        self.session
-            .command(
-                "joint.list",
-                json!({ "exclude_rigid_groups": true }),
-                STEP_TIMEOUT,
-            )?
-            .get("rigid_groups")
-            .filter(|groups| groups.is_array())
-            .cloned()
-            .ok_or_else(|| RenderError::Protocol("joint.list 没有返回 rigid_groups".to_owned()))
+        let mut reply = self.session.command(
+            "joint.list",
+            json!({"exclude_rigid_groups":true}),
+            STEP_TIMEOUT,
+        )?;
+        match reply.get("rigid_groups") {
+            Some(Value::Array(_)) => Ok(reply["rigid_groups"].take()),
+            None if reply["joints"].is_array() => Ok(json!([])),
+            _ => Err(RenderError::Protocol("joint.list 的刚性组数据无效".into())),
+        }
     }
 
     /// 还原爆炸图前的检查点，核对焦点件回到原位、刚性组与解锁前相同。
@@ -1048,26 +1045,23 @@ impl Renderer {
                 }
             }
             rays.extend(targets.into_iter().map(|target| {
+                // 引擎只在射线穿过剖切面时返回封口，起点不能截在剖切面上。
                 let origin = sub(target, scale(forward, reach));
-                let origin = cut.map_or(origin, |cut| cut.clip(origin, forward));
                 json!({ "origin": origin, "dir": forward })
             }));
         }
         let mut entries = Vec::with_capacity(rays.len());
         for batch in rays.chunks(FOCUS_PER_PICK * RAYS_PER_FOCUS) {
-            let mut value = self.session.command(
+            let value = self.session.command(
                 "view.pick",
                 json!({ "rays": batch, "all": true }),
                 STEP_TIMEOUT,
             )?;
-            match value.get_mut("hits").map(Value::take) {
-                Some(Value::Array(hits)) if hits.len() == batch.len() => entries.extend(hits),
-                _ => {
-                    return Err(RenderError::Protocol(
-                        "view.pick 返回的命中数与射线数不符".to_owned(),
-                    ));
-                }
-            }
+            entries.extend(viewer::verified_hits(
+                self.session.as_mut(),
+                value,
+                batch.len(),
+            )?);
         }
 
         let mut sights = Vec::with_capacity(focus.len());
@@ -2350,11 +2344,11 @@ fn visible_hits(
                 _ => None,
             })
             .ok_or_else(|| RenderError::Protocol("view.pick 的命中缺少坐标".to_owned()))?;
-        let path: Vec<u64> = item
-            .get("occurrence")
-            .and_then(Value::as_array)
-            .map(|steps| steps.iter().filter_map(Value::as_u64).collect())
-            .unwrap_or_default();
+        let path = match item.get("occurrence") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value::<Vec<u64>>(value.clone())
+                .map_err(|_| RenderError::Protocol("view.pick 的实例路径不完整".into()))?,
+        };
         let is_hidden = hidden.iter().any(|prefix| path.starts_with(prefix));
         let outside =
             shown.is_some_and(|shown| !shown.iter().any(|prefix| path.starts_with(prefix)));
@@ -2877,12 +2871,11 @@ mod tests {
                         json!({ "checkpoint": 7, "restored": true })
                     }
                     "joint.list" => {
-                        let groups = if world.locked {
-                            json!([{ "id": 9, "name": "装配", "component": 4, "members": 3 }])
+                        if world.locked {
+                            json!({ "joints": [], "rigid_groups":[{ "id": 9, "name": "装配", "component": 4, "members": 3 }] })
                         } else {
-                            json!([])
-                        };
-                        json!({ "joints": [], "rigid_groups": groups })
+                            json!({ "joints": [] })
+                        }
                     }
                     "component.unlock" => {
                         world.locked = false;
@@ -3706,12 +3699,12 @@ mod tests {
                     .count(),
                 2
             );
-            // 射线起点挪到剖切面上，不在被剖掉的一侧。
+            // 保留剖切面之前的射线起点。
             assert!(
                 world
                     .rays
                     .iter()
-                    .all(|ray| vec3_of(&ray["origin"])[2] <= 5.0 + 1e-6)
+                    .all(|ray| vec3_of(&ray["origin"])[2] > 5.0)
             );
         }
         let anchor = view.view.anchors.first().ok_or("焦点件应有锚点")?;
@@ -3749,7 +3742,7 @@ mod tests {
             see(&world)
                 .rays
                 .iter()
-                .all(|ray| vec3_of(&ray["origin"])[2] >= 5.0 - 1e-6)
+                .all(|ray| vec3_of(&ray["origin"])[2] < 5.0)
         );
         Ok(())
     }

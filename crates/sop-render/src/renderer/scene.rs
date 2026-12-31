@@ -12,7 +12,7 @@ use sop_geometry::{
 use super::{Renderer, STEP_TIMEOUT};
 use crate::RenderError;
 use crate::camera::Bounds;
-use crate::session::Link;
+use crate::session::{BodyPaths, Link};
 
 type WorldBodyBounds = BTreeMap<String, ([f64; 3], [f64; 3])>;
 
@@ -73,14 +73,44 @@ fn measured_bounds(value: &Value, within: Bounds) -> Result<WorldBodyBounds, Ren
 }
 
 #[derive(Deserialize)]
-struct World {
-    bodies: Vec<Body>,
+struct Body {
+    path_ids: Vec<String>,
+    definition_name: String,
+    world_name: String,
 }
 
-#[derive(Deserialize)]
-struct Body {
-    name: String,
-    definition: String,
+fn manifest_bodies(value: Value) -> Result<(Vec<Body>, BodyPaths), RenderError> {
+    let world: crate::NativeManifest<Body> =
+        serde_json::from_value(value).map_err(|e| RenderError::Protocol(e.to_string()))?;
+    let leaves = world.checked_leaves()?;
+    let mut owners = HashMap::with_capacity(leaves.len());
+    for leaf in &leaves {
+        if leaf.world_name.is_empty()
+            || owners
+                .insert(leaf.world_name.clone(), leaf.path_ids.join("/"))
+                .is_some()
+        {
+            return Err(RenderError::Protocol("场景实体名为空或重复".into()));
+        }
+        if leaf
+            .path_ids
+            .iter()
+            .any(|s| !s.parse::<u64>().is_ok_and(|id| id.to_string() == *s))
+        {
+            return Err(RenderError::Protocol("装配实例路径无效".into()));
+        }
+    }
+    Ok((leaves, owners.into()))
+}
+
+/// 剖面封口和大型装配的拾取可能只带世界实体名，用同一会话的清单补全放置路径。
+pub(super) fn placed_paths(mcp: &mut dyn Link) -> Result<BodyPaths, RenderError> {
+    if let Some(paths) = mcp.body_paths() {
+        return Ok(paths);
+    }
+    let (_, paths) = manifest_bodies(mcp.command("sop.manifest", json!({}), STEP_TIMEOUT)?)?;
+    mcp.remember_paths(paths.clone());
+    Ok(paths)
 }
 
 /// 一次检查的索引。正查包括子树，反查只返回实体直属的完整实例路径。
@@ -88,7 +118,7 @@ struct Body {
 pub struct SceneBodies {
     instances: Vec<Instance>,
     subtrees: HashMap<String, Vec<String>>,
-    owners: HashMap<String, String>,
+    owners: BodyPaths,
 }
 
 /// 候选实例直属实体上的一段外凸圆柱，坐标与场景实体名均属于实际放置。
@@ -238,10 +268,12 @@ impl Renderer {
         let components =
             self.session
                 .command("component.list", json!({"compact":false}), STEP_TIMEOUT)?;
-        let world =
-            self.session
-                .command("inspect.measure", json!({"names_only":true}), STEP_TIMEOUT)?;
-        SceneBodies::from_scene(components, world)
+        let world = self
+            .session
+            .command("sop.manifest", json!({}), STEP_TIMEOUT)?;
+        let scene = SceneBodies::from_scene(components, world)?;
+        self.session.remember_paths(scene.owners.clone());
+        Ok(scene)
     }
 
     /// 查找与指定世界包围盒相交的场景实体，返回各实体完整的世界包围盒。
@@ -351,73 +383,44 @@ impl SceneBodies {
     fn from_scene(components: Value, world: Value) -> Result<Self, RenderError> {
         let instances = sop_geometry::instances_from(components)
             .map_err(|e| RenderError::Invalid(e.to_string()))?;
-        let world: World =
-            serde_json::from_value(world).map_err(|e| RenderError::Protocol(e.to_string()))?;
-        let mut measured = HashMap::new();
-        let mut definitions = HashSet::new();
-        for body in &world.bodies {
-            if measured
-                .insert(body.name.as_str(), body.definition.as_str())
+        let (world, owners) = manifest_bodies(world)?;
+        // 名称仅在路径确定后用于对齐定义实体的顺序，不参与实例路径编码。
+        let mut placed = HashMap::new();
+        for leaf in world {
+            // 根定义自身的实体没有装配位置。
+            if leaf.path_ids.is_empty() {
+                continue;
+            }
+            let path = leaf.path_ids.join("/");
+            if placed
+                .insert((path, leaf.definition_name), leaf.world_name)
                 .is_some()
             {
-                return Err(RenderError::Invalid(format!(
-                    "场景实体名重复：{}",
-                    body.name
-                )));
-            }
-            definitions.insert(body.definition.as_str());
-        }
-
-        // v0.63.0 WorldNames：保留标识影响整机；同名路径只在同一组件内有歧义。
-        let reserved = definitions.iter().any(|name| name.contains("@occ["))
-            || instances.iter().any(|i| {
-                i.path
-                    .iter()
-                    .any(|name| name.contains('/') || name.contains("@occ["))
-            });
-        let mut labels = HashMap::new();
-        for instance in &instances {
-            for source in &instance.bodies {
-                *labels.entry((source, &instance.path)).or_insert(0usize) += 1;
+                return Err(RenderError::Protocol(
+                    "装配实例路径无效或直属实体重复".into(),
+                ));
             }
         }
 
-        let mut index = Self::default();
+        let mut index = Self {
+            owners,
+            ..Self::default()
+        };
         for instance in &instances {
             let path = instance.occurrence_id.as_str();
             for source in &instance.bodies {
-                let first = instance.first_placement.as_deref().ok_or_else(|| {
-                    RenderError::Invalid(format!("无法确定实例 {path} 的实体 {source} 的首个放置"))
-                })?;
-                let name = if path == first {
-                    source.clone()
-                } else {
-                    let candidate = format!("{source} ({})", instance.path.join("/"));
-                    if reserved
-                        || labels[&(source, &instance.path)] > 1
-                        || definitions.contains(candidate.as_str())
-                    {
-                        let encoded = serde_json::to_string(source)
-                            .map_err(|e| RenderError::Protocol(e.to_string()))?;
-                        let mut key = format!("{encoded}@occ[{path}]");
-                        while definitions.contains(key.as_str()) {
-                            key.push('#');
-                        }
-                        key
-                    } else {
-                        candidate
-                    }
-                };
-                if measured.get(name.as_str()).copied() != Some(source.as_str()) {
+                if instance.first_placement.is_none() {
                     return Err(RenderError::Invalid(format!(
-                        "实例 {path} 缺少与定义 {source} 匹配的场景实体 {name}"
+                        "无法确定实例 {path} 的实体 {source} 的首个放置"
                     )));
                 }
-                if let Some(other) = index.owners.insert(name.clone(), path.to_owned()) {
-                    return Err(RenderError::Invalid(format!(
-                        "场景实体 {name} 的实例路径有歧义：{other}、{path}"
-                    )));
-                }
+                let name = placed
+                    .remove(&(path.to_owned(), source.clone()))
+                    .ok_or_else(|| {
+                        RenderError::Invalid(format!(
+                            "实例 {path} 缺少与定义 {source} 匹配的场景实体"
+                        ))
+                    })?;
                 let mut ancestor = Some(path);
                 while let Some(id) = ancestor {
                     index
@@ -429,14 +432,10 @@ impl SceneBodies {
                 }
             }
         }
-        for body in &world.bodies {
-            if index.owners.contains_key(&body.definition) && !index.owners.contains_key(&body.name)
-            {
-                return Err(RenderError::Invalid(format!(
-                    "定义 {} 有无法定位的场景实体 {}",
-                    body.definition, body.name
-                )));
-            }
+        if !placed.is_empty() {
+            return Err(RenderError::Invalid(
+                "实体清单中有无法对应装配树的放置".into(),
+            ));
         }
         index.instances = instances;
         Ok(index)
@@ -470,6 +469,7 @@ impl SceneBodies {
     pub fn occurrence(&self, body: &str) -> Result<&str, RenderError> {
         self.owners
             .get(body)
+            .filter(|path| !path.is_empty())
             .map(String::as_str)
             .ok_or_else(|| RenderError::Invalid(format!("场景实体 {body} 没有对应的完整实例路径")))
     }
@@ -491,15 +491,34 @@ mod tests {
         ]})
     }
 
+    fn manifest(parts: &[(&str, &str, &str)]) -> Value {
+        let leaves = parts
+            .iter()
+            .map(|(path, definition, name)| {
+                let ids = if path.is_empty() {
+                    vec![]
+                } else {
+                    path.split('/').collect()
+                };
+                json!({"world_name":name,"definition_name":definition,"path_ids":ids})
+            })
+            .collect::<Vec<_>>();
+        json!({"version":"sc/v1","units":"mm","leaves":leaves,"warnings":[]})
+    }
+
+    fn plates() -> Value {
+        manifest(&[("10", "Plate", "Plate (B)"), ("1", "Plate", "Plate")])
+    }
+
     #[test]
-    fn repeated_or_reserved_labels_use_escaped_ids() -> Result<(), RenderError> {
+    fn repeated_or_reserved_labels_use_the_manifest_paths() -> Result<(), RenderError> {
         for label in ["A", "B/C", "B@occ["] {
             let scene = SceneBodies::from_scene(
                 pair(label),
-                json!({"bodies":[
-                    {"name":"\"Plate\"@occ[10]","definition":"Plate"},
-                    {"name":"Plate","definition":"Plate"}
-                ]}),
+                manifest(&[
+                    ("10", "Plate", "\"Plate\"@occ[10]"),
+                    ("1", "Plate", "Plate"),
+                ]),
             )?;
             assert_eq!(scene.bodies("1")?, ["Plate"]);
             assert_eq!(scene.occurrence("\"Plate\"@occ[10]")?, "10");
@@ -508,11 +527,11 @@ mod tests {
         tree["components"][0]["bodies"] = json!(["\"Plate\"@occ[10]"]);
         let scene = SceneBodies::from_scene(
             tree,
-            json!({"bodies":[
-                {"name":"Plate","definition":"Plate"},
-                {"name":"\"Plate\"@occ[10]","definition":"\"Plate\"@occ[10]"},
-                {"name":"\"Plate\"@occ[10]#","definition":"Plate"}
-            ]}),
+            manifest(&[
+                ("1", "Plate", "Plate"),
+                ("", "\"Plate\"@occ[10]", "\"Plate\"@occ[10]"),
+                ("10", "Plate", "\"Plate\"@occ[10]#"),
+            ]),
         )?;
         assert_eq!(scene.occurrence("\"Plate\"@occ[10]#")?, "10");
         assert!(scene.occurrence("\"Plate\"@occ[10]").is_err());
@@ -625,10 +644,12 @@ mod tests {
         ]);
         let scene = SceneBodies::from_scene(
             tree,
-            json!({"bodies":[
-                {"name":"Plate","definition":"Plate"}, {"name":"Plate (B)","definition":"Plate"},
-                {"name":"Washer","definition":"Washer"}, {"name":"Washer (B/C)","definition":"Washer"}
-            ]}),
+            manifest(&[
+                ("1", "Plate", "Plate"),
+                ("10", "Plate", "Plate (B)"),
+                ("1/2", "Washer", "Washer"),
+                ("10/2", "Washer", "Washer (B/C)"),
+            ]),
         )?;
         assert_eq!(
             scene.components().collect::<Vec<_>>(),
@@ -676,12 +697,7 @@ mod tests {
 
     #[test]
     fn wrong_body_and_cancelled_classification_are_not_empty_matches() -> Result<(), RenderError> {
-        let scene = SceneBodies::from_scene(
-            pair("B"),
-            json!({"bodies":[
-                {"name":"Plate","definition":"Plate"}, {"name":"Plate (B)","definition":"Plate"}
-            ]}),
-        )?;
+        let scene = SceneBodies::from_scene(pair("B"), plates())?;
         let selected = HashSet::from(["10".into()]);
         for i in 0..3 {
             let mut replies = topology();
@@ -702,18 +718,23 @@ mod tests {
 
     #[test]
     fn incomplete_or_ambiguous_world_never_falls_back_to_first_placement() {
-        let first = json!({"name":"Plate","definition":"Plate"});
-        let copy = json!({"name":"Plate (B)","definition":"Plate"});
-        for bodies in [
-            json!([first]),
-            json!([first, copy, copy]),
-            json!([first,{"name":"Plate (B)","definition":"Other"}]),
+        let first = ("1", "Plate", "Plate");
+        let copy = ("10", "Plate", "Plate (B)");
+        for world in [
+            manifest(&[first]),
+            manifest(&[first, copy, copy]),
+            manifest(&[first, ("10", "Other", "Plate (B)")]),
+            manifest(&[first, ("10", "Plate", "Plate")]),
+            manifest(&[first, copy, ("11", "Plate", "Spare")]),
         ] {
-            assert!(SceneBodies::from_scene(pair("B"), json!({"bodies":bodies})).is_err());
+            assert!(SceneBodies::from_scene(pair("B"), world).is_err());
         }
         let mut tree = pair("B");
         tree["components"][1]["occurrences"] = json!([]);
-        assert!(SceneBodies::from_scene(tree, json!({"bodies":[first,copy]})).is_err());
+        assert!(SceneBodies::from_scene(tree, plates()).is_err());
+        let mut incomplete = plates();
+        incomplete["warnings"] = json!(["missing geometry"]);
+        assert!(SceneBodies::from_scene(pair("B"), incomplete).is_err());
     }
 
     fn identity() -> Value {
@@ -736,13 +757,7 @@ mod tests {
     fn detect(transform: Value, cylinders: Value) -> Result<Vec<Tube>, RenderError> {
         let mut tree = pair("B");
         tree["components"][0]["children"][1]["transform"] = transform;
-        let scene = SceneBodies::from_scene(
-            tree,
-            json!({"bodies":[
-                {"name":"Plate","definition":"Plate"},
-                {"name":"Plate (B)","definition":"Plate"}
-            ]}),
-        )?;
+        let scene = SceneBodies::from_scene(tree, plates())?;
         let selected = HashSet::from(["10".to_owned()]);
         renderer(vec![json!({"body":"Plate","cylinders":cylinders})]).tubes(&scene, &selected)
     }

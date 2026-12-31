@@ -414,12 +414,12 @@ async fn invalid_recipe_preserves_saved_review_and_check_reports_the_cell() -> T
 }
 
 #[tokio::test]
-#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+#[ignore = "需要公开 cylinder_twice STEP 和 固定版 SolidCraft CLI：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> TestResult {
     let solidcraft =
         PathBuf::from(std::env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?);
     let step = fs::read(std::env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
-    // https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step
+    // SolidCraft 上游公开样本 tests/step-conformance/cylinder_twice.step
     assert_eq!(
         sha256_hex(&step),
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
