@@ -47,7 +47,7 @@ pub(crate) struct Prepared {
     pub(crate) title: String,
     selection_sha256: Option<String>,
     focus: Vec<Selected>,
-    /// 焦点和参照应当挨在一起的图，列出全部实例。
+    /// 局部装配的焦点实例在前，参照在后。只按装配原位判断是否分散。
     joined: Vec<String>,
     drawing: Drawing,
 }
@@ -196,7 +196,12 @@ fn prepare(
     }
     let joined = if matches!(
         view.kind,
-        Kind::Viewer | Kind::Assembly | Kind::Pair | Kind::Prefab | Kind::Exploded
+        Kind::Viewer
+            | Kind::Assembly
+            | Kind::Pair
+            | Kind::Prefab
+            | Kind::Exploded
+            | Kind::Foolproof
     ) {
         let paths = targets.iter().map(|target| &target.occurrence);
         paths.chain(&view.context).cloned().collect()
@@ -230,15 +235,30 @@ fn prepare(
     })
 }
 
-/// 不挨着的几处各取一个实例。装好的零件至少隔着别的件连在一起，分成几处多半是选件不在同一安装位。
-fn separate_places(paths: &[String], bounds: &[CadCandidateBounds]) -> Vec<String> {
+#[derive(Default)]
+struct Places<'a> {
+    focus: Vec<&'a str>,
+    detached_context: Vec<&'a str>,
+}
+
+/// 包围盒只用于提示距离。保留通过底板等参照间接相连的焦点，每处取一个代表实例。
+fn separate_places<'a>(
+    paths: &'a [String],
+    bounds: &[CadCandidateBounds],
+    focus_count: usize,
+) -> Places<'a> {
     let near = |a: &CadCandidateBounds, b: &CadCandidateBounds| {
         (0..3).all(|i| a.min[i] <= b.max[i] + APART_MM && b.min[i] <= a.max[i] + APART_MM)
     };
     let mut left: Vec<usize> = (0..bounds.len()).collect();
-    let mut places = Vec::new();
+    let mut places = Places::default();
     while let Some(first) = left.first().copied() {
-        places.push(paths[first].clone());
+        // left 保留顺序，焦点先于任何参照。首件是参照即整处都不含焦点。
+        if first < focus_count {
+            places.focus.push(&paths[first]);
+        } else {
+            places.detached_context.push(&paths[first]);
+        }
         let mut reached = vec![first];
         while let Some(at) = reached.pop() {
             left.retain(|&i| {
@@ -253,19 +273,34 @@ fn separate_places(paths: &[String], bounds: &[CadCandidateBounds]) -> Vec<Strin
     places
 }
 
-fn apart_note(places: &[String]) -> Option<String> {
-    const LISTED: usize = 4;
-    if places.len() < 2 {
-        return None;
+fn apart_note(places: &Places<'_>) -> Option<String> {
+    let listed = |paths: &[&str]| {
+        let mut list = paths[..paths.len().min(4)].join("、");
+        if paths.len() > 4 {
+            list.push_str(" 等");
+        }
+        list
+    };
+    let mut notes = Vec::new();
+    if places.focus.len() > 1 {
+        notes.push(format!(
+            "焦点件分在 {} 处互不挨着（{}），请核对是否选了同一安装位",
+            places.focus.len(),
+            listed(&places.focus)
+        ));
     }
-    let mut listed = places[..places.len().min(LISTED)].join("、");
-    if places.len() > LISTED {
-        listed.push_str(" 等");
+    if !places.detached_context.is_empty() {
+        notes.push(format!(
+            "参照件（{}）与焦点件未相连，请核对参照件的安装位置",
+            listed(&places.detached_context)
+        ));
     }
-    Some(format!(
-        "图中零件分在 {} 处互不挨着（{listed}），请核对选的是不是同一安装位",
-        places.len()
-    ))
+    (!notes.is_empty()).then(|| notes.join("。"))
+}
+
+fn representative_note(row: u32, count: usize) -> Option<String> {
+    (count > sop_render::RINGED_PARTS)
+        .then(|| format!("第{row}行本图选中{count}件，仅圈标1处，其余同色零件为同一物料"))
 }
 
 impl Prepared {
@@ -277,7 +312,8 @@ impl Prepared {
         let bounds = (self.joined.iter())
             .map(|path| renderer.occurrence_bounds(path))
             .collect::<std::result::Result<Vec<_>, RenderError>>()?;
-        let apart = apart_note(&separate_places(&self.joined, &bounds));
+        let expected: usize = self.focus.iter().map(|f| f.paths.len()).sum();
+        let apart = apart_note(&separate_places(&self.joined, &bounds, expected));
         let (mut meta, mut artifact, png) = match self.drawing {
             Drawing::Location(args) => {
                 // 定位器只看这次点选的实例；复核与参照警告仍用原表。
@@ -302,6 +338,11 @@ impl Prepared {
                 let (mut summary, mut images) =
                     bom_views::draw(renderer, args, report, origin.project, origin.claims, 0)?;
                 let (mut artifact, png) = images.pop().ok_or("没有生成定位图")?;
+                artifact.warnings.extend(
+                    self.focus
+                        .iter()
+                        .filter_map(|f| representative_note(f.row.bom_row, f.paths.len())),
+                );
                 let mut meta = summary["views"][0].take();
                 meta["context"] = summary["context"]["occurrences"].take();
                 meta["instances"] = summary["rows"]
@@ -323,8 +364,15 @@ impl Prepared {
                 (meta, artifact, png)
             }
             Drawing::Local { subject, keep_side } => {
+                let rows = self
+                    .focus
+                    .iter()
+                    .flat_map(|selected| {
+                        std::iter::repeat_n(selected.row.bom_row, selected.paths.len())
+                    })
+                    .collect::<Vec<_>>();
                 let (mut meta, mut artifact, png) =
-                    subject.render_export(renderer, origin, keep_side)?;
+                    subject.render_export(renderer, origin, keep_side, &rows)?;
                 meta["instances"] = meta["focus"].take();
                 meta["context"] = meta["reuse"]["context"].clone();
                 for key in ["explode", "style", "section"] {
@@ -353,7 +401,6 @@ impl Prepared {
             .into());
         }
         let composition = &meta["composition"];
-        let expected: usize = self.focus.iter().map(|f| f.paths.len()).sum();
         if composition["focusCount"] != expected {
             return Err(format!("实际出图目标数与指定的 {expected} 个实例不符").into());
         }
@@ -1837,9 +1884,56 @@ mod tests {
         // 两颗螺钉隔着底板连在一起；去掉底板就是两处。
         let screws = [at(0.0, 5.0), at(90.0, 5.0)];
         let joined = [screws[0], screws[1], at(-10.0, 120.0)];
-        assert_eq!(separate_places(&paths, &joined), ["2/1"]);
-        assert_eq!(separate_places(&paths[..2], &screws), ["2/1", "2/2"]);
-        assert!(separate_places(&[], &[]).is_empty());
+        assert!(apart_note(&separate_places(&paths, &joined, 2)).is_none());
+        assert_eq!(
+            separate_places(&paths[..2], &screws, 2).focus,
+            ["2/1", "2/2"]
+        );
+        assert!(apart_note(&separate_places(&[], &[], 0)).is_none());
+    }
+
+    #[test]
+    fn detached_focus_and_detached_references_have_separate_reasons() -> Result<()> {
+        let paths = ["2/10", "2/11", "2/12", "2/13"].map(str::to_owned);
+        let bounds = [0., 4., 20., 24.].map(|x| CadCandidateBounds {
+            min: [x, 0., 0.],
+            max: [x + 3., 3., 3.],
+        });
+        let note = |n| apart_note(&separate_places(&paths, &bounds, n)).ok_or("需要分散提示");
+        let context = note(2)?;
+        assert!(
+            context.contains("参照件（2/12）与焦点件未相连"),
+            "{context}"
+        );
+        assert!(!context.contains("焦点件分在"));
+        let focus = note(3)?;
+        assert!(
+            focus.contains("焦点件分在 2 处互不挨着（2/10、2/12）"),
+            "{focus}"
+        );
+        assert!(!focus.contains("参照件"));
+        let mut split = bounds;
+        split[3].min[0] += 20.;
+        split[3].max[0] += 20.;
+        let both = apart_note(&separate_places(&paths, &split, 3)).ok_or("两种原因")?;
+        assert!(
+            both.contains("焦点件分在") && both.contains("参照件（2/13）"),
+            "{both}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn location_explains_one_ring_only_above_the_renderers_limit() {
+        let limit = sop_render::RINGED_PARTS;
+        assert!(representative_note(18, limit).is_none());
+        assert_eq!(
+            representative_note(18, limit + 1),
+            Some(format!(
+                "第18行本图选中{}件，仅圈标1处，其余同色零件为同一物料",
+                limit + 1
+            ))
+        );
     }
 
     #[test]

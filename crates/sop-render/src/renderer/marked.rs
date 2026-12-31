@@ -64,7 +64,7 @@ const ENOUGH_AREA: f64 = 0.15;
 const AREA_WEIGHT: f64 = 0.3;
 const CLEARLY_BETTER: f64 = 0.02;
 /// 件数不多于它时逐件画圈，否则只圈一处代表件。
-const RINGED_PARTS: usize = 8;
+pub const RINGED_PARTS: usize = 8;
 /// 相机移到这么远（毫米），拍到的只有背景。
 const FAR_AWAY: f64 = 1e5;
 
@@ -180,11 +180,15 @@ impl Eye {
 
     /// 包围盒投影到成图上的范围和是否伸到画外，全在画外为空。
     fn area(&self, bounds: Bounds) -> Option<(Area, bool)> {
+        self.projected_area(bounds, self.turned())
+    }
+
+    fn projected_area(&self, bounds: Bounds, turned: bool) -> Option<(Area, bool)> {
         let [width, height] = self.size.map(f64::from);
         let [mut x, mut y] = self
             .orbit
             .project(bounds.center(), self.size[0], self.size[1]);
-        if self.turned() {
+        if turned {
             [x, y] = [width - x, height - y];
         }
         let (half_x, half_y) = half_extent(bounds, self.orbit.right(), self.orbit.up());
@@ -207,6 +211,13 @@ impl Eye {
         };
         Some((area, cut(x, half_x, width) || cut(y, half_y, height)))
     }
+}
+
+/// 局部截图沿用原相机方向，不做定位图的上下翻转。
+pub(super) fn local_area(orbit: Orbit, size: [u32; 2], bounds: Bounds) -> Option<Area> {
+    Eye { orbit, size }
+        .projected_area(bounds, false)
+        .map(|(area, _)| area)
 }
 
 struct Look {
@@ -316,7 +327,7 @@ fn names(bodies: &[String]) -> Vec<&str> {
     bodies.iter().map(String::as_str).collect()
 }
 
-fn parse_color(hex: &str) -> [u8; 3] {
+pub(super) fn parse_color(hex: &str) -> [u8; 3] {
     let value = u32::from_str_radix(&hex[1..], 16).unwrap_or_default();
     [16, 8, 0].map(|shift| (value >> shift) as u8)
 }

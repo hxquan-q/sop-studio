@@ -535,12 +535,9 @@ impl Subject {
         renderer: &mut Renderer,
         origin: Origin<'_>,
         keep_side: bool,
+        rows: &[u32],
     ) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
-        let view = if keep_side {
-            renderer.render_on_requested_side(&self.request)?
-        } else {
-            renderer.render(&self.request)?
-        };
+        let view = renderer.render_numbered(&self.request, keep_side, rows)?;
         if self.request.explode.is_some() {
             let ViewSource::Cad { recipe } = &view.view.source else {
                 return Err(RenderError::Protocol("爆炸图缺少 CAD 配方".into()));
@@ -999,32 +996,54 @@ fn metadata_with(
     let pixel = |point| sop_render::projected_pixel(camera, size, point);
     let anchors = &rendered.view.anchors;
 
-    // 只认路径与焦点件完全相同且唯一的锚点；命中子件或没命中都只算未证实，不推断为不可见。
     let mut confirmed = 0;
     let mut crop_risk = false;
-    let mut paths = Vec::with_capacity(request.focus.len());
+    let paths = request
+        .focus
+        .iter()
+        .map(|target| canonical_occurrence_path(&target.occurrence))
+        .collect::<Result<Vec<_>, _>>()?;
     let focus = request
         .focus
         .iter()
         .enumerate()
         .map(|(index, target)| -> Result<Value, RenderError> {
-            let path = canonical_occurrence_path(&target.occurrence)?;
-            let mut exact = anchors
+            let path = paths[index].as_str();
+            // 父子都选中时可命中同一叶件，只能认领各自那条射线的锚点。
+            let nested = paths
                 .iter()
-                .filter(|anchor| anchor.occurrence_path.as_deref() == Some(path.as_str()));
-            let hit = match (exact.next(), exact.next()) {
-                (Some(anchor), None) => {
-                    let projected = pixel(anchor.point);
-                    if projected.is_some() {
-                        confirmed += 1;
-                    } else {
-                        crop_risk = true;
-                    }
-                    json!({"point": anchor.point, "pixel": projected})
-                }
-                _ => Value::Null,
+                .any(|other| other != path && (within(path, other) || within(other, path)));
+            let owner = nested.then(|| request.focus_anchor_id(path)).transpose()?;
+            let owned = || {
+                anchors
+                    .iter()
+                    .filter(|a| owner.as_ref().is_none_or(|id| a.id == *id))
             };
-            let mut entry = json!({"occurrence": path, "surfaceHit": hit});
+            let mut exact = owned().filter(|a| a.occurrence_path.as_deref() == Some(path));
+            let selected = match (exact.next(), exact.next()) {
+                (Some(anchor), None) => Some(anchor),
+                // 没有直属实体命中时，按拾取顺序取第一处画内的下级表面。
+                (None, _) if rendered.metrics.visible_focus > 0 => owned().find(|a| {
+                    if !a
+                        .occurrence_path
+                        .as_deref()
+                        .is_some_and(|leaf| within(leaf, path))
+                    {
+                        return false;
+                    }
+                    let inside = pixel(a.point).is_some();
+                    crop_risk |= !inside;
+                    inside
+                }),
+                _ => None,
+            };
+            let hit = selected.map(|anchor| {
+                let projected = pixel(anchor.point);
+                confirmed += usize::from(projected.is_some());
+                crop_risk |= projected.is_none();
+                json!({"point":anchor.point,"pixel":projected})
+            });
+            let mut entry = json!({"occurrence":path,"surfaceHit":hit});
             if let Some(label) = &target.label {
                 entry["label"] = json!(label);
             }
@@ -1036,7 +1055,6 @@ fn metadata_with(
                 entry["boundsOutsideFrame"] = json!(outside);
                 crop_risk |= outside;
             }
-            paths.push(path);
             Ok(entry)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1447,7 +1465,7 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_path_anchors_confirm_a_focus_part() -> TestResult {
+    fn no_visible_focus_does_not_infer_visibility_from_a_child() -> TestResult {
         let request = request(with(json!({
             "focus": [{"occurrence": "2"}, {"occurrence": " 3 / 1 "}],
             "context": [],
@@ -1629,8 +1647,8 @@ mod tests {
         let prepared = request(with(json!({"directions": ["top", "front"]})))?;
         let input = &prepared.views[0].1;
         let mut view = visible(0.9);
-        view.view.anchors = vec![anchor("2/6/1", [0.0; 3])];
-        let (meta, child) = metadata(input, &view, &[])?;
+        view.view.anchors = vec![anchor("2/66/1", [0.0; 3])];
+        let (meta, sibling) = metadata(input, &view, &[])?;
         assert_eq!(meta["risks"], json!(["unconfirmed"]));
         let retry = request(meta["retake"].clone())?;
         assert!(retry.views[0].1.direction.is_none());
@@ -1641,7 +1659,7 @@ mod tests {
         blank.findings = rendered(Vec::new(), None).findings;
         blank.findings[0].id = "render:preview:blank".into();
         let (_, empty) = metadata(input, &blank, &[])?;
-        let missing = [("A", child), ("B", outside), ("C", empty)];
+        let missing = [("A", sibling), ("B", outside), ("C", empty)];
         assert_eq!(best_view(missing.into_iter()), None);
         let (_, clear) = metadata(input, &visible(0.1), &[])?;
         let mut blocked = visible(0.7);
@@ -1675,6 +1693,82 @@ mod tests {
         let overview = request(with(json!({"purpose":"overview"})))?;
         let (meta, _) = metadata(&overview.views[0].1, &visible(0.0), &[])?;
         assert_eq!(meta["risks"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn subassembly_uses_first_visible_leaf_but_prefers_an_exact_hit() -> TestResult {
+        for purpose in ["localAssembly", "foolproof"] {
+            let prepared = request(with(json!({"purpose":purpose})))?;
+            let input = &prepared.views[0].1;
+            let mut view = visible(0.4);
+            view.view.anchors = vec![
+                anchor("2/66", [1., 0., 0.]),
+                anchor("2/6/8", [2., 0., 0.]),
+                anchor("2/6/9/1", [3., 0., 0.]),
+            ];
+            let (meta, rank) = metadata(input, &view, &[])?;
+            assert!(rank.is_some(), "{meta}");
+            assert_eq!(meta["composition"]["confirmedFocus"], 1);
+            assert_eq!(meta["focus"][0]["occurrence"], "2/6");
+            assert_eq!(meta["focus"][0]["surfaceHit"]["point"], json!([2., 0., 0.]));
+            assert_eq!(meta["anchors"][1]["occurrence"], "2/6/8");
+            view.view.anchors.push(anchor("2/6", [0.; 3]));
+            let (exact, _) = metadata(input, &view, &[])?;
+            assert_eq!(exact["focus"][0]["surfaceHit"]["pixel"], json!([512, 384]));
+            view.view.anchors.push(anchor("2/6", [1.; 3]));
+            let (ambiguous, _) = metadata(input, &view, &[])?;
+            assert!(ambiguous["focus"][0]["surfaceHit"].is_null());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cropped_or_blocked_descendants_keep_their_risks() -> TestResult {
+        let prepared = request(args())?;
+        let input = &prepared.views[0].1;
+        let mut view = visible(0.4);
+        view.view.anchors = vec![anchor("2/6/4", [100.; 3])];
+        view.occlusions.push(FocusOcclusion {
+            focus: "2/6".into(),
+            blockers: vec!["2/66".into()],
+        });
+        let (outside, rank) = metadata(input, &view, &[])?;
+        assert!(rank.is_none());
+        assert!(outside["focus"][0]["surfaceHit"].is_null());
+        assert_eq!(
+            outside["risks"],
+            json!(["occluded", "unconfirmed", "possibleCrop"])
+        );
+        view.view.anchors.push(anchor("2/6/9", [0.; 3]));
+        let (part, _) = metadata(input, &view, &[])?;
+        assert_eq!(part["composition"]["confirmedFocus"], 1);
+        assert_eq!(part["focus"][0]["blockedBy"], json!(["2/66"]));
+        assert_eq!(part["risks"], json!(["occluded", "possibleCrop"]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_parent_cannot_borrow_a_childs_anchor_when_both_are_selected() -> TestResult {
+        let prepared = request(with(
+            json!({"focus":[{"occurrence":"2/6"},{"occurrence":"2/6/1"}]}),
+        ))?;
+        let input = &prepared.views[0].1;
+        let mut view = visible(0.4);
+        view.metrics.focus_count = 2;
+        let mut leaf = anchor("2/6/1", [0.; 3]);
+        leaf.id = input.focus_anchor_id("2/6/1")?;
+        view.view.anchors = vec![leaf.clone()];
+        let (one, _) = metadata(input, &view, &[])?;
+        assert!(one["focus"][0]["surfaceHit"].is_null());
+        assert_eq!(one["composition"]["confirmedFocus"], 1);
+        assert_eq!(one["risks"], json!(["unconfirmed"]));
+        leaf.id = input.focus_anchor_id("2/6")?;
+        view.view.anchors.push(leaf);
+        view.metrics.visible_focus = 2;
+        let (both, _) = metadata(input, &view, &[])?;
+        assert_eq!(both["composition"]["confirmedFocus"], 2);
+        assert_eq!(both["risks"], json!([]));
         Ok(())
     }
 

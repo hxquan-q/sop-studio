@@ -335,7 +335,7 @@ impl Renderer {
 
     /// 按要求出一张图。模型和显示状态在返回前恢复并核对；恢复失败时会话标记为中断。
     pub fn render(&mut self, request: &ViewRequest) -> Result<RenderedView, RenderError> {
-        self.render_with_direction(request, false)
+        self.render_with_direction(request, false, None)
     }
 
     /// 正反双图的每个图位仍可调整取景，但必须保留其请求的观察侧。
@@ -343,13 +343,29 @@ impl Renderer {
         &mut self,
         request: &ViewRequest,
     ) -> Result<RenderedView, RenderError> {
-        self.render_with_direction(request, true)
+        self.render_with_direction(request, true, None)
+    }
+
+    /// 仅用于独立 BOM 图。行号与 focus 逐项对应，工作簿仍用 render 的底图和可编辑标注。
+    pub fn render_numbered(
+        &mut self,
+        request: &ViewRequest,
+        requested_side_only: bool,
+        rows: &[u32],
+    ) -> Result<RenderedView, RenderError> {
+        if rows.len() != request.focus.len() || rows.contains(&0) {
+            return Err(RenderError::Invalid(
+                "每个焦点须对应一个有效的 BOM 行号".into(),
+            ));
+        }
+        self.render_with_direction(request, requested_side_only, Some(rows))
     }
 
     fn render_with_direction(
         &mut self,
         request: &ViewRequest,
         requested_side_only: bool,
+        rows: Option<&[u32]>,
     ) -> Result<RenderedView, RenderError> {
         if self.session.is_broken() {
             return Err(RenderError::Broken);
@@ -376,7 +392,7 @@ impl Renderer {
             requested_side_only,
         );
         let shot = self.settle(staged, &changes)?;
-        Ok(self.assemble(request, &paths, shot))
+        self.assemble(request, &paths, shot, rows)
     }
 
     /// 无论出图成败都恢复显示；恢复失败时会话标记为中断。
@@ -1096,7 +1112,14 @@ impl Renderer {
                 }
                 if first.path.starts_with(&part.path) {
                     sight.seen += 1;
-                    sight.hit.get_or_insert_with(|| first.clone());
+                    // 优先保留直属实体的可见命中，其次是按射线顺序遇到的第一处下级表面。
+                    if sight
+                        .hit
+                        .as_ref()
+                        .is_none_or(|kept| kept.path != part.path && first.path == part.path)
+                    {
+                        sight.hit = Some(first.clone());
+                    }
                 } else if hits
                     .iter()
                     .skip(1)
@@ -1184,7 +1207,13 @@ impl Renderer {
             .map(drop)
     }
 
-    fn assemble(&self, request: &ViewRequest, paths: &Paths, shot: Shot) -> RenderedView {
+    fn assemble(
+        &self,
+        request: &ViewRequest,
+        paths: &Paths,
+        mut shot: Shot,
+        rows: Option<&[u32]>,
+    ) -> Result<RenderedView, RenderError> {
         let size = shot.size;
         let mut anchors = Vec::new();
         let mut verified = Vec::new();
@@ -1322,7 +1351,9 @@ impl Renderer {
             layout = plan::layout(request.rect, size, &request.view_id, &marks);
         }
         findings.extend(missed);
-        findings.extend(layout.findings);
+        if rows.is_none() {
+            findings.extend(layout.findings);
+        }
         findings.extend(self_check(request, &shot, size));
 
         let selectors = [
@@ -1369,7 +1400,58 @@ impl Renderer {
             visible_focus,
             focus_count: shot.focus.len(),
         };
-        RenderedView {
+        // 空图、占比和可见性都按未标记的帧判定，不能让编号替代零件通过自检。
+        if let Some(rows) = rows {
+            let protected = shot
+                .focus
+                .iter()
+                .filter_map(|part| marked::local_area(shot.orbit, size, part.bounds))
+                .collect::<Vec<_>>();
+            let rect = request.rect;
+            let numbers = layout
+                .callouts
+                .iter()
+                .filter_map(|callout| {
+                    // 同定义、同标签的多处零件可能已合并。按锚点 ID 找回实际选中的代表件。
+                    let id = callout.anchor_id.as_ref()?;
+                    let i = instances.iter().position(|item| &item.mark.id == id)?;
+                    let tip = instances[i].mark.tip;
+                    let area = callout.rect;
+                    let preferred = [
+                        f64::from(area.x - rect.x + area.cx / 2) / f64::from(rect.cx)
+                            * f64::from(size[0]),
+                        f64::from(area.y - rect.y + area.cy / 2) / f64::from(rect.cy)
+                            * f64::from(size[1]),
+                    ];
+                    let color = label_group_color(request.focus.get(i))
+                        .map_or([23, 47, 67], marked::parse_color);
+                    Some(crate::overlay::Number {
+                        row: rows[i],
+                        color,
+                        tip,
+                        preferred,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut skipped = crate::overlay::number_local(&mut shot.png, &protected, &numbers)?;
+            if !skipped.is_empty() {
+                skipped.sort_unstable();
+                skipped.dedup();
+                let listed = skipped
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                findings.push(panel_finding(
+                    &request.view_id,
+                    "label-space",
+                    &format!(
+                        "图中没有足够的标注空间，第{listed}行有引线未画，请缩小视图或分图出图"
+                    ),
+                ));
+            }
+        }
+        Ok(RenderedView {
             view: View {
                 id: request.view_id.clone(),
                 purpose: request.purpose,
@@ -1384,7 +1466,7 @@ impl Renderer {
             findings,
             metrics,
             occlusions,
-        }
+        })
     }
 }
 
@@ -1821,6 +1903,11 @@ fn plan_accent(
 }
 
 impl ViewRequest {
+    /// 选件与下级同时作为焦点时，锚点的归属由选件路径决定，命中路径仍是实际可见表面。
+    pub fn focus_anchor_id(&self, occurrence: &str) -> Result<String, RenderError> {
+        Ok(callout_id(&self.callout_prefix, &parse_path(occurrence)?))
+    }
+
     /// 不打开模型先检查出图要求，便于在排队前拒绝。
     pub fn check(&self) -> Result<(), RenderError> {
         validate(self).map(|_| ())
@@ -3100,6 +3187,91 @@ mod tests {
         let view = renderer.render(request)?;
         let world = see(&world);
         Ok((view, world.calls.clone(), world.rays.clone()))
+    }
+
+    #[test]
+    fn numbered_export_does_not_change_workbook_frames_or_evidence() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let clean = png(true)?;
+        let mut renderer = Fake::new(&world, clean.clone(), focus_first).renderer(dir.path());
+        let mut req = request(None, None);
+        req.style = Some(RenderStyle::AccentModel);
+        req.focus[0].label = Some("1:第85行 螺钉".into());
+        req.view_direction = Some(LOOK);
+        req.framing = Some(sop_model::Framing {
+            target: [0., 0., 5.],
+            distance: 50.,
+        });
+        assert!(renderer.render_numbered(&req, false, &[]).is_err());
+        assert!(renderer.render_numbered(&req, false, &[0]).is_err());
+        let numbered = renderer.render_numbered(&req, false, &[85])?;
+        let workbook = renderer.render(&req)?;
+        assert!(numbered.png != clean);
+        assert!(workbook.png == clean);
+        assert_eq!(numbered.view.anchors, workbook.view.anchors);
+        assert_eq!(numbered.callouts, workbook.callouts);
+        assert_eq!(numbered.callouts[0].text, "第85行 螺钉");
+        assert_eq!(
+            numbered.metrics.content_share,
+            workbook.metrics.content_share
+        );
+        assert_eq!(numbered.metrics.focus_share, workbook.metrics.focus_share);
+        assert!(renderer.render_on_requested_side(&req)?.png == clean);
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_export_skips_unverified_tips_and_cannot_hide_a_blank_frame() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut req = request(None, None);
+        req.view_direction = Some(LOOK);
+        let original = png(true)?;
+        let world = World::locked();
+        let mut renderer =
+            Fake::new(&world, original.clone(), context_in_front).renderer(dir.path());
+        let blocked = renderer.render_numbered(&req, true, &[19])?;
+        assert_eq!(blocked.metrics.visible_focus, 0);
+        assert!(blocked.view.anchors.is_empty());
+        assert!(blocked.png == original);
+        assert!(blocked.callouts[0].anchor_id.is_none());
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(false)?, focus_first).renderer(dir.path());
+        let blank = renderer.render_numbered(&req, true, &[19])?;
+        assert!(blank.findings.iter().any(|f| f.id.ends_with(":blank")));
+        assert_eq!(blank.metrics.content_share, 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn later_exact_surface_precedes_a_child_hit_in_the_same_view() -> TestResult {
+        fn child_at_center(ray: &Value) -> Value {
+            let origin = &ray["origin"];
+            if (0..2).all(|axis| {
+                origin[axis]
+                    .as_f64()
+                    .is_some_and(|value| value.abs() < 1e-7)
+            }) {
+                child_first(ray)
+            } else {
+                focus_first(ray)
+            }
+        }
+        let mut req = request(None, None);
+        req.direction = Some(sop_model::ViewDirection::Top);
+        req.context.clear();
+        let (view, _, rays) = render_with(child_at_center, &req)?;
+        assert_eq!(
+            child_at_center(rays.first().ok_or("缺少中心射线")?)[0]["occurrence"],
+            json!(CHILD)
+        );
+        assert_eq!(view.view.anchors[0].occurrence_path.as_deref(), Some("1/2"));
+        let (only_child, _, _) = render_with(child_first, &req)?;
+        assert_eq!(
+            only_child.view.anchors[0].occurrence_path.as_deref(),
+            Some("1/2/5")
+        );
+        Ok(())
     }
 
     #[test]
