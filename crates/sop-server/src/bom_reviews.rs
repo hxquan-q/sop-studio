@@ -2,7 +2,10 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use sop_model::{Actor, BomReviewReport, BomReviewRequest};
+use sop_model::{
+    Actor, BomReviewReport, BomReviewRequest, ViewerBlockBook, ViewerBlocksView, ViewerImport,
+    ViewerReviewFile, ViewerReviewImportReport,
+};
 
 use crate::routes::{ApiResult, AppState, with_store};
 
@@ -26,6 +29,45 @@ pub(crate) async fn decide(
         name: Some(body.by.clone()),
     };
     with_store(&state, move |s| s.review_bom_line(&id, row, &by, &body))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn import_viewer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ViewerImport<ViewerReviewFile>>,
+) -> ApiResult<Json<ViewerReviewImportReport>> {
+    let actor = Actor::Engineer {
+        name: Some(body.by),
+    };
+    with_store(&state, move |s| {
+        s.import_viewer_reviews(&id, &actor, &body.file)
+    })
+    .await
+    .map(Json)
+}
+
+pub(crate) async fn import_blocks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ViewerImport<ViewerBlockBook>>,
+) -> ApiResult<Json<ViewerBlocksView>> {
+    let actor = Actor::Engineer {
+        name: Some(body.by),
+    };
+    with_store(&state, move |s| {
+        s.import_viewer_blocks(&id, &actor, &body.file)
+    })
+    .await
+    .map(Json)
+}
+
+pub(crate) async fn blocks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ViewerBlocksView>> {
+    with_store(&state, move |s| s.viewer_blocks(&id))
         .await
         .map(Json)
 }

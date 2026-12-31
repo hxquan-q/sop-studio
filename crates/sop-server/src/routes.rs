@@ -169,6 +169,20 @@ impl AppState {
             .route("/projects/{id}/ingest", get(imports::ingest_record))
             .route("/projects/{id}/bom-reviews", get(bom_reviews::list))
             .route(
+                "/projects/{id}/bom-reviews/import-viewer",
+                post(bom_reviews::import_viewer).layer(DefaultBodyLimit::max(
+                    sop_model::VIEWER_IMPORT_MAX_BYTES + 1024,
+                )),
+            )
+            .route(
+                "/projects/{id}/viewer-blocks",
+                get(bom_reviews::blocks)
+                    .post(bom_reviews::import_blocks)
+                    .layer(DefaultBodyLimit::max(
+                        sop_model::VIEWER_IMPORT_MAX_BYTES + 1024,
+                    )),
+            )
+            .route(
                 "/projects/{id}/bom-reviews/{row}",
                 post(bom_reviews::decide),
             )

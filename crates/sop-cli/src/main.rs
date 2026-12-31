@@ -9,6 +9,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 mod bom;
+#[cfg(feature = "engineer")]
+mod viewer_import;
 
 #[cfg(feature = "engineer")]
 use clap::ValueEnum;
@@ -104,6 +106,12 @@ enum Command {
     Bom {
         #[command(subcommand)]
         command: bom::BomCommand,
+    },
+    /// 工程师从独立查看器导入核对记录或模块顺序
+    #[cfg(feature = "engineer")]
+    Viewer {
+        #[command(subcommand)]
+        command: viewer_import::ViewerCommand,
     },
     /// 按当前配方生成工作簿修订并复审
     Generate {
@@ -361,6 +369,8 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             }
         }
         Command::Bom { command } => return bom::run(command),
+        #[cfg(feature = "engineer")]
+        Command::Viewer { command } => viewer_import::run(command)?,
         Command::Generate { store, project } => {
             let mut store = store.open()?;
             let revision = store.generate(&project)?;

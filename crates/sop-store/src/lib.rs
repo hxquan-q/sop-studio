@@ -23,6 +23,7 @@ mod review;
 mod scan;
 mod schema;
 mod store;
+mod viewer_import;
 mod views;
 
 pub use author::{RecipeMaterial, RecipeUpdate};
@@ -44,4 +45,5 @@ pub use scan::{
     require_listed, scan_folder, standalone_step,
 };
 pub use store::{Store, sha256_hex};
+pub use viewer_import::ViewerBlockReader;
 pub use views::{RenderDraft, RenderedPanel};

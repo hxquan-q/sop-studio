@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{Result, StoreError};
 
-const VERSION: &str = "7";
+const VERSION: &str = "8";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -223,6 +223,19 @@ UPDATE folder_roles SET bound_folder = (
 );
 ";
 
+// 导入按提交顺序留存。重新裁定或替换模块时，原始备注、署名和当时选定的实例仍可追溯。
+const VIEWER_IMPORTS: &str = "
+CREATE TABLE IF NOT EXISTS viewer_imports (
+    id INTEGER PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('review', 'blocks')),
+    imported_by TEXT NOT NULL,
+    imported_at TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS viewer_imports_project ON viewer_imports(project_id, kind, id);
+";
+
 /// 建表并核对库版本。
 pub(crate) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
@@ -239,7 +252,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
         None | Some("1") => (true, true, true),
         Some("2") | Some("3") => (false, true, true),
         Some("4") | Some("5") => (false, false, true),
-        Some("6") => (false, false, false),
+        Some("6" | "7") => (false, false, false),
         Some(VERSION) => return Ok(()),
         Some(other) => {
             return Err(StoreError::Invalid(format!(
@@ -259,8 +272,11 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     if needs_project_folder {
         tx.execute_batch(PROJECT_FOLDER)?;
     }
-    tx.execute_batch(ROLE_EVIDENCE)?;
-    tx.execute_batch("DROP TABLE IF EXISTS agent_turns;")?;
+    if found.as_deref() != Some("7") {
+        tx.execute_batch(ROLE_EVIDENCE)?;
+        tx.execute_batch("DROP TABLE IF EXISTS agent_turns;")?;
+    }
+    tx.execute_batch(VIEWER_IMPORTS)?;
     set_version(&tx)?;
     tx.commit()?;
     Ok(())
