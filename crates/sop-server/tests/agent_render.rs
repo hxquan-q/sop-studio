@@ -5287,10 +5287,18 @@ async fn viewer_plan_rejects_a_missing_source_and_a_replaced_reference_before_cr
     for (index, name) in ["Bracket:1", "Bracket:2"].into_iter().enumerate() {
         record["matches"]["lines"][0]["candidates"][index]["path"] = json!([name]);
     }
+    record["matches"]["lines"][1]["candidates"][0]["path"] = json!(["Screw:1"]);
+    record["matches"]["lines"][3]["candidates"][0]["path"] = json!(["Cover:1"]);
+    let scene_path = studio.dir.path().join("rpc.scene");
+    let mut scene: Value = serde_json::from_slice(&fs::read(&scene_path)?)?;
+    scene["components"]["components"][0]["children"][1]["transform"][3][0] = json!(10.);
+    scene["components"]["components"][0]["children"][3]["transform"][3][0] = json!(300.);
+    let transforms = sop_ingest::placement_transforms_sha256(&scene["components"])?;
     fs::write(&ingest, serde_json::to_vec(&record)?)?;
     let snapshot = serde_json::from_value(json!({
         "version":1, "title":"底板上的支架", "engineRevision":"c".repeat(40),
         "stepSha256": store.step_source(PROJECT)?.1.sha256, "bomSha256":bom,
+        "transformSha256": transforms,
         "camera":{"eye":[0,-100,0],"target":[0,0,0],"up":[0,0,1],"projection":"orthographic","scale":80},
         "viewport":[960,640],
         "focus":[{"row":10,"partNo":"P-10","state":"matched","occurrences":[{"id":"2","path":["Bracket:1"]}]}],
@@ -5300,10 +5308,62 @@ async fn viewer_plan_rejects_a_missing_source_and_a_replaced_reference_before_cr
     }))?;
     let mut plan = sop_server::plan_bom_view(&store, PROJECT, &snapshot)?;
     assert_eq!(plan["views"][0]["context"], json!(["1"]));
-    let stripped = json!({"views":plan["views"]});
-    plan["views"][0]["context"] = json!(["7"]);
+    let (status, body) = studio
+        .request(
+            Method::POST,
+            &format!("/mcp/{}/main", studio.conversation),
+            Some(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})),
+            true,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let listing: Value = serde_json::from_slice(&body)?;
+    let schema = &listing["result"]["tools"]
+        .as_array()
+        .ok_or("tool list")?
+        .iter()
+        .find(|tool| tool["name"] == "cad_bom_export")
+        .ok_or("export tool")?["inputSchema"];
+    let source = &schema["properties"]["source"];
+    assert_eq!(source["additionalProperties"], false);
+    assert_eq!(plan["source"]["transformSha256"], transforms);
+    for field in plan["source"].as_object().ok_or("source")?.keys() {
+        assert_eq!(source["properties"][field]["type"], "string", "{field}");
+    }
+    let mut moved = scene.clone();
+    moved["components"]["components"][0]["children"][1]["transform"][3][0] = json!(300.);
+    moved["components"]["components"][0]["children"][3]["transform"][3][0] = json!(10.);
+    let mut renamed = scene.clone();
+    renamed["components"]["components"][4]["name"] = json!("Changed");
     let out = studio.dir.path().join("refused");
-    for (invalid, message) in [(stripped, "source"), (plan, "原件或选件不一致")] {
+    for (model, reason) in [(moved, "安装位置或方向"), (renamed, "组件和实例名称")] {
+        fs::write(&scene_path, serde_json::to_vec(&model)?)?;
+        let error = sop_server::export_bom_views(
+            &store,
+            &studio.exe,
+            PROJECT,
+            serde_json::from_value(plan.clone())?,
+            &out,
+            &|_| {},
+        )
+        .err()
+        .ok_or("未阻止装配变化")?;
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(!out.exists());
+    }
+    fs::write(&scene_path, serde_json::to_vec(&scene)?)?;
+    let stripped = json!({"views":plan["views"]});
+    let mut no_transforms = plan.clone();
+    no_transforms["source"]
+        .as_object_mut()
+        .ok_or("source")?
+        .remove("transformSha256");
+    plan["views"][0]["context"] = json!(["7"]);
+    for (invalid, message) in [
+        (stripped, "source"),
+        (no_transforms, "原件或选件不一致"),
+        (plan, "原件或选件不一致"),
+    ] {
         let error = sop_server::export_bom_views(
             &store,
             &studio.exe,

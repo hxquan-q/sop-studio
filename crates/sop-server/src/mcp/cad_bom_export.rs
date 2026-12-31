@@ -59,6 +59,7 @@ pub(super) fn schema() -> Value {
     let mut source = object(
         json!({
             "stepSha256": digest, "bomSha256": digest, "selectionSha256": digest,
+            "transformSha256": digest,
         }),
         &["stepSha256", "bomSha256", "selectionSha256"],
     );

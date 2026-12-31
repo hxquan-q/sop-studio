@@ -602,6 +602,7 @@ impl<'a> Placements<'a> {
 struct BoundView {
     source: BomExportSource,
     placements: Vec<ViewerPlacement>,
+    archived_names: Option<String>,
 }
 
 fn bind_view(
@@ -654,8 +655,11 @@ fn bind_view(
         });
     }
     index.check(&placements)?;
+    let archived_names = transform_sha256
+        .map(|_| sop_ingest::placement_index_sha256(placement_records(record)))
+        .transpose()?;
     let selection = if let Some(transforms) = transform_sha256 {
-        serde_json::to_vec(&(evidence, &placements[count..], transforms))?
+        serde_json::to_vec(&(evidence, &placements[count..], transforms, &archived_names))?
     } else if placements.len() == count {
         serde_json::to_vec(&evidence)?
     } else {
@@ -668,7 +672,11 @@ fn bind_view(
         selection_sha256: sop_store::sha256_hex(&selection),
         transform_sha256: transform_sha256.map(str::to_owned),
     };
-    Ok(BoundView { source, placements })
+    Ok(BoundView {
+        source,
+        placements,
+        archived_names,
+    })
 }
 
 /// 只核对原件、选件和相机，返回可直接交给 BOM 导出的局部图图单。
@@ -899,6 +907,21 @@ impl Batch {
             renderer,
             bound.source.transform_sha256.as_deref(),
         )?;
+        if let Some(expected) = &bound.archived_names {
+            let names = sop_ingest::placement_index_sha256(actual.iter().map(|o| {
+                (
+                    o.occurrence_id.as_str(),
+                    o.component_name.as_str(),
+                    o.path.as_slice(),
+                )
+            }))
+            .map_err(|e| RenderError::Protocol(e.to_string()))?;
+            if names != *expected {
+                return Err(RenderError::Invalid(
+                    "出图内核的组件和实例名称与项目归档不一致".into(),
+                ));
+            }
+        }
         Placements::index(
             actual
                 .iter()
@@ -923,6 +946,13 @@ impl Batch {
                 .is_none_or(|bom| bom.sha256 != bound.source.bom_sha256)
             {
                 return Err(RenderFailureCode::SourceChanged);
+            }
+            if let Some(expected) = &bound.archived_names
+                && sop_ingest::placement_index_sha256(placement_records(&record))
+                    .map_err(|_| RenderFailureCode::SelectionChanged)?
+                    != *expected
+            {
+                return Err(RenderFailureCode::SelectionChanged);
             }
             Placements::index(archived_placements(&record))
                 .and_then(|index| index.check(&bound.placements))
