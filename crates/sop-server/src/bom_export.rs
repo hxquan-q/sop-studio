@@ -775,6 +775,21 @@ fn snapshot_plan(
         if !display.hidden.is_empty() {
             return Err("请先恢复手动隐藏的遮挡件，按需重新选择参照件".into());
         }
+        if !display.sections.is_empty() {
+            return Err("图单暂不支持查看器剖切平面，请先取消剖切后保存视图".into());
+        }
+        if !display.extra_selection.is_empty() {
+            return Err("图单暂不支持清单外零件，请移除清单外选件后保存视图".into());
+        }
+        if display
+            .explode_factor
+            .is_some_and(|factor| !factor.is_finite() || factor != 0.0)
+        {
+            return Err("图单暂不支持查看器拆解状态，请先归零拆解后保存视图".into());
+        }
+        if display.white_model {
+            return Err("图单暂不支持查看器白模开关，请关闭白模后保存视图".into());
+        }
         if display.scope == ViewerScope::Detail && !display.references.is_empty() {
             if display.references.len() > MAX_LOCAL_INSTANCES - used.len() {
                 return Err(
@@ -1180,6 +1195,49 @@ mod tests {
         );
         snapshot.display.as_mut().ok_or("缺少参照件")?.references[0].path[0] = "右座".into();
         assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rejects_unsupported_viewer_geometry_display_fields() -> Result<()> {
+        let (base, record, report) = snapshot_fixture()?;
+        let display = json!({
+            "scope": "parts", "references": [], "hidden": [], "opacity": 35,
+            "locator": true, "others": "hidden", "style": 0,
+            "autoColors": true, "summaries": false, "rows": [], "notes": []
+        });
+        let mut ok_default = base.clone();
+        ok_default.display = Some(serde_json::from_value(json!({
+            "scope": "parts", "references": [], "hidden": [], "opacity": 35,
+            "locator": true, "others": "hidden", "style": 0,
+            "autoColors": true, "summaries": false, "rows": [], "notes": [],
+            "explodeFactor": 0.0,
+            "whiteModel": false,
+            "labelOffsets": [{"kind": "row", "row": 10, "offset": [4.0, -2.0]}],
+            "insetOffset": [8.0, 12.0]
+        }))?);
+        snapshot_plan(&ok_default, &record, &report)?;
+        for (field, value) in [
+            (
+                "sections",
+                json!([{"origin": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0]}]),
+            ),
+            (
+                "extraSelection",
+                json!([{"id": "2/4", "path": ["左座", "销"]}]),
+            ),
+            ("explodeFactor", json!(0.5)),
+            ("whiteModel", json!(true)),
+        ] {
+            let mut raw = display.clone();
+            raw[field] = value;
+            let mut snapshot = base.clone();
+            snapshot.display = Some(serde_json::from_value(raw)?);
+            assert!(
+                snapshot_plan(&snapshot, &record, &report).is_err(),
+                "{field}"
+            );
+        }
         Ok(())
     }
 
