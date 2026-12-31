@@ -7,9 +7,9 @@ import { useViewerImport } from "./useViewerImport";
 const submit = vi.fn(async (_project: string, _input: ViewerImport<ViewerBlockBook>) => true);
 const imported = vi.fn();
 
-function Controls({ disabled = false }: { disabled?: boolean }) {
+function Controls({ projectId = "local", disabled = false }: { projectId?: string; disabled?: boolean }) {
   const upload = useViewerImport({
-    projectId: "local", action: "导入模块", fileLabel: "模块文件", signerLabel: "导入人", disabled,
+    projectId, action: "导入模块", fileLabel: "模块文件", signerLabel: "导入人", disabled,
     submit, imported,
   });
   return <>{upload.controls}{upload.alert}</>;
@@ -79,4 +79,24 @@ it("clears the chosen filename before reading and rechecks the project lock befo
   await act(async () => resolve("{}"));
   expect(submit).not.toHaveBeenCalled();
   expect(screen.getByRole("alert")).toHaveTextContent("项目正在更新");
+});
+
+it("resets busy state and accepts new uploads when projectId changes mid-upload without remounting", async () => {
+  localStorage.setItem("sop-studio.engineer", "工程师甲");
+  let resolveFirst!: (result: boolean) => void;
+  submit.mockImplementationOnce(() => new Promise((done) => { resolveFirst = done; }));
+  const { rerender } = render(<Controls projectId="p1" />);
+  select(async () => "{}");
+  await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+  expect(screen.getByRole("button", { name: "导入模块" })).toBeDisabled();
+
+  rerender(<Controls projectId="p2" />);
+  expect(screen.getByRole("button", { name: "导入模块" })).toBeEnabled();
+  await act(async () => resolveFirst(true));
+  expect(imported).not.toHaveBeenCalled();
+
+  select(async () => "{}");
+  await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+  expect(submit).toHaveBeenLastCalledWith("p2", expect.objectContaining({ by: "工程师甲" }));
+  expect(imported).toHaveBeenCalledTimes(1);
 });

@@ -74,7 +74,13 @@ export function useViewerImport<FileData, Receipt>({
   const disabledNow = useRef(disabled);
   const locked = disabled || busy;
 
-  useLayoutEffect(() => () => current.current?.abort(), [projectId]);
+  useLayoutEffect(() => () => {
+    if (!current.current) return;
+    current.current.abort();
+    current.current = null;
+    setBusy(false);
+    setError("");
+  }, [projectId]);
   useLayoutEffect(() => { disabledNow.current = disabled; }, [disabled]);
   useEffect(() => onWrites(() => {
     if (!edited.current && !current.current) setBy(engineerName());
@@ -120,7 +126,7 @@ export function useViewerImport<FileData, Receipt>({
     } catch (reason) {
       if (!task.signal.aborted) setError(errorText(reason));
     } finally {
-      if (!task.signal.aborted) {
+      if (current.current === task) {
         setBusy(false);
         current.current = null;
       }

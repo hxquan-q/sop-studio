@@ -34,7 +34,7 @@ BrandingText "${PRODUCT}"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\sop-studio-desktop.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "启动 SOP Studio"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FINISH_RUN)"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
@@ -65,6 +65,8 @@ LangString DESC_STARTMENU ${LANG_SIMPCHINESE} "在开始菜单创建 SOP Studio 
 LangString DESC_STARTMENU ${LANG_ENGLISH} "Create a SOP Studio shortcut in the Start menu."
 LangString DESC_DESKTOP ${LANG_SIMPCHINESE} "在桌面创建 SOP Studio 快捷方式。"
 LangString DESC_DESKTOP ${LANG_ENGLISH} "Create a SOP Studio shortcut on the Desktop."
+LangString FINISH_RUN ${LANG_SIMPCHINESE} "启动 SOP Studio"
+LangString FINISH_RUN ${LANG_ENGLISH} "Launch SOP Studio"
 
 Function .onInit
     ${IfNot} ${Silent}
@@ -103,6 +105,7 @@ Section "$(SEC_PROGRAM)" SEC_PROGRAM
     File /r "${STAGE}\licenses\*.*"
     SetOutPath "$INSTDIR\skills"
     File /r "${STAGE}\skills\*.*"
+    SetOutPath "$INSTDIR"
 
     WriteUninstaller "$INSTDIR\Uninstall.exe"
 
