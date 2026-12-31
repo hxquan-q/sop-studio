@@ -3693,6 +3693,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
+ "webview2-loader",
 ]
 
 [[package]]
@@ -4941,6 +4942,10 @@ dependencies = [
  "windows",
  "windows-core",
 ]
+
+[[package]]
+name = "webview2-loader"
+version = "0.1.0"
 
 [[package]]
 name = "winapi"

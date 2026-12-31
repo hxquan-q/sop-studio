@@ -174,6 +174,8 @@ fn persist_window_state(window: &WebviewWindow, tracker: &Mutex<WindowState>, pa
 
 /// 启动桌面应用。
 pub fn run() -> Result<(), Box<dyn Error>> {
+    #[cfg(all(target_os = "windows", target_env = "gnu"))]
+    webview2_loader::provide(include_bytes!(env!("WEBVIEW2_LOADER_DLL")));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| start(app.handle()))

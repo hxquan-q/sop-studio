@@ -19,6 +19,7 @@ tauri-plugin-dialog = "2"
 sop-server = { path = "../../../crates/sop-server" }
 sop-store = { path = "../../../crates/sop-store" }
 tokio = { version = "1.54.1", features = ["net"] }
+webview2-loader = { path = "crates/webview2-loader" }
 
 [lints.rust]
 unsafe_code = "forbid"

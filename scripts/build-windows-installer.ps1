@@ -104,9 +104,6 @@ try {
     $stage = Join-Path $scratch "stage"
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $stage "sop-studio-desktop.exe")
-    $loader = Join-Path (Split-Path -Parent $desktopExe) "WebView2Loader.dll"
-    if (-not (Test-Path -LiteralPath $loader)) { throw "缺少 WebView2Loader.dll：应位于 $loader" }
-    Copy-Item -LiteralPath $loader -Destination (Join-Path $stage "WebView2Loader.dll")
     Copy-Item -LiteralPath $cliExe -Destination (Join-Path $stage "sop.exe")
     Copy-Item -LiteralPath $engines["rebon"].Exe -Destination (Join-Path $stage "rebon.exe")
     Copy-Item -LiteralPath $engines["solidcraft-cli"].Exe -Destination (Join-Path $stage "solidcraft-cli.exe")

@@ -133,7 +133,6 @@ test -f "$DESKTOP"
 echo "== 剥离并整理产物"
 cp "$CLI" "$OUT/sop.exe"
 cp "$DESKTOP" "$OUT/sop-studio-desktop.exe"
-cp "apps/desktop-tauri/src-tauri/target/$TARGET/release/WebView2Loader.dll" "$OUT/WebView2Loader.dll"
 x86_64-w64-mingw32-strip --strip-all "$OUT/sop.exe" "$OUT/sop-studio-desktop.exe"
 rm -rf "$OUT/licenses" "$OUT/skills"
 cp -r apps/desktop-tauri/src-tauri/binaries/licenses "$OUT/licenses"
@@ -141,6 +140,6 @@ cp -r skills "$OUT/skills"
 printf '%s\n' "$COMMIT" > "$OUT/BUILD-COMMIT.txt"
 
 cd "$OUT"
-sha256sum sop.exe sop-studio-desktop.exe WebView2Loader.dll > SHA256SUMS.txt
-ls -l sop.exe sop-studio-desktop.exe WebView2Loader.dll
+sha256sum sop.exe sop-studio-desktop.exe > SHA256SUMS.txt
+ls -l sop.exe sop-studio-desktop.exe
 cat SHA256SUMS.txt

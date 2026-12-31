@@ -1,0 +1,11 @@
+[package]
+name = "webview2-loader"
+version = "0.1.0"
+description = "MinGW 目标把 WebView2Loader.dll 的加载期导入改为运行期加载"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"

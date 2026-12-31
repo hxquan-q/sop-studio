@@ -95,7 +95,6 @@ Section "$(SEC_PROGRAM)" SEC_PROGRAM
     SectionIn RO
     SetOutPath "$INSTDIR"
     File "/oname=sop-studio-desktop.exe" "${STAGE}\sop-studio-desktop.exe"
-    File "/oname=WebView2Loader.dll" "${STAGE}\WebView2Loader.dll"
     File "/oname=sop.exe" "${STAGE}\sop.exe"
     File "/oname=rebon.exe" "${STAGE}\rebon.exe"
     File "/oname=solidcraft-cli.exe" "${STAGE}\solidcraft-cli.exe"
