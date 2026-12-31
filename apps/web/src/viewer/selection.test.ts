@@ -6,6 +6,7 @@ import { Mesh } from "three";
 
 test("同一 BOM 行同时列出父装配和下级候选时，取消一个子件会解除覆盖它的父选项", () => {
   const row: ViewerMaterial = {
+    sequence: "1", parentSequence: null,
     bomRow: 2, partNo: "P", drawingNo: "ABC1234-A", name: "盖板", specification: null,
     qtyProduct: { kind: "count", value: 2 }, state: "needsReview", differences: [],
     candidates: [

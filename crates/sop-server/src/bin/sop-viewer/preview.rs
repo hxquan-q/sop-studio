@@ -172,6 +172,8 @@ impl Engine {
             .zip(lines)
             .map(|(judge, line)| ViewerMaterial {
                 bom_row: line.row,
+                sequence: line.sequence,
+                parent_sequence: line.parent_sequence,
                 part_no: line.part_no,
                 drawing_no: line.drawing_no,
                 name: line.name,

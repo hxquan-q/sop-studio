@@ -156,6 +156,7 @@ fn prepare(
                 drawing: Drawing::Location(args),
             });
         }
+        Kind::Viewer => return Err("当前出图入口尚不支持查看器图单（viewer）".into()),
         Kind::Assembly => ("assembly", ArtifactKind::Assembly),
         Kind::Pair => ("pair", ArtifactKind::AssemblyPair),
         Kind::Prefab => ("prefab", ArtifactKind::Prefab),
@@ -409,6 +410,9 @@ fn prepare_batch(
     rows: &[BomLineReview],
     known: &HashSet<&str>,
 ) -> Result<Vec<Prepared>> {
+    if plan.source.is_some() {
+        return Err("当前出图入口无法核对查看器图单的来源（source）".into());
+    }
     if !(1..=16).contains(&plan.views.len()) {
         return Err("views 一次指定 1 至 16 张图".into());
     }
@@ -542,6 +546,28 @@ pub fn export_bom_views(
 mod tests {
     use super::*;
     use sop_model::{BomDifference, BomDifferenceField, BomMatchState};
+
+    #[test]
+    fn viewer_plans_cannot_bypass_source_verification_as_ordinary_drawings() -> Result<()> {
+        let rows = [cad_choice::judged(10, BomMatchState::Confirmed, &["2/4"])];
+        let mut plan = json!({"views": [{"kind":"viewer","title":"定位","focus":[{"row":10}]}]});
+        let reject = |plan: Value, field: &str| -> Result<()> {
+            let error = prepare_batch(serde_json::from_value(plan)?, &rows, &HashSet::new())
+                .err()
+                .ok_or("误放行未经来源核对的图单")?;
+            assert!(error.to_string().contains(field), "{error}");
+            Ok(())
+        };
+        reject(plan.clone(), "viewer")?;
+        plan["source"] = Value::Null;
+        assert!(serde_json::from_value::<BomExportPlan>(plan.clone()).is_err());
+        plan["source"] = json!({
+            "stepSha256": "a".repeat(64), "bomSha256": "b".repeat(64), "selectionSha256": "c".repeat(64)
+        });
+        reject(plan.clone(), "source")?;
+        plan["views"][0]["kind"] = json!("assembly");
+        reject(plan, "source")
+    }
 
     #[test]
     fn mixed_batch_reports_the_view_and_unsettled_row() -> Result<()> {

@@ -15,6 +15,47 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+#[test]
+fn placement_index_binds_the_name_chain_but_not_the_candidate_order() -> TestResult {
+    let left = ["左座".to_owned(), "销".to_owned()];
+    let right = ["右座".to_owned(), "销".to_owned()];
+    let a = ("1/2", "销", left.as_slice());
+    let b = ("3/4", "销", right.as_slice());
+    let hash = sop_ingest::placement_index_sha256([a, b])?;
+    assert_eq!(hash, sop_ingest::placement_index_sha256([b, a, b])?);
+    assert_ne!(
+        hash,
+        sop_ingest::placement_index_sha256([(a.0, a.1, b.2), b])?
+    );
+    Ok(())
+}
+
+#[test]
+fn equal_component_labels_cannot_hide_a_swapped_pair_of_placements() -> TestResult {
+    let placement = |id: u64, x: i32| {
+        json!({
+            "id": id, "component": 2, "name": "销",
+            "transform": [[1,0,0,0],[0,1,0,0],[0,0,1,0],[x,0,0,1]]
+        })
+    };
+    let digest = |children: serde_json::Value| {
+        sop_ingest::placement_transforms_sha256(&json!({
+            "components": [{"id": 1, "children": children}, {"id": 2}]
+        }))
+    };
+    let original = digest(json!([placement(4, -5), placement(5, 5)]))?;
+    assert_eq!(
+        original,
+        digest(json!([placement(5, 5), placement(4, -5)]))?
+    );
+    assert_ne!(
+        original,
+        digest(json!([placement(4, 5), placement(5, -5)]))?
+    );
+    assert!(digest(json!([placement(4, 5), placement(4, -5)])).is_err());
+    Ok(())
+}
+
 fn workbook(path: &Path, sheet: &str, sheet_data: &str) -> TestResult {
     workbook_sheets(path, &[(sheet, sheet_data)])
 }
@@ -80,6 +121,85 @@ fn number(cell: &str, value: &str) -> String {
 
 fn row(n: u32, values: &[String]) -> String {
     format!("<row r=\"{n}\">{}</row>", values.concat())
+}
+
+#[test]
+fn chinese_header_aliases_and_piece_units_survive_snapshot_reads() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bom.xlsx");
+    let cells = |n, values: [&str; 10]| {
+        let fields = ('A'..='J')
+            .zip(values)
+            .map(|(col, value)| text(&format!("{col}{n}"), value))
+            .collect::<Vec<_>>();
+        row(n, &fields)
+    };
+    for (part, name, spec, drawing, unit) in [
+        (
+            "SAP 新物料编码",
+            "物料描述（名称＋规格）",
+            "规格",
+            "图号",
+            "件",
+        ),
+        ("SAP物料编码", "物料描述", "规格型号", "图纸编号", "pcs"),
+        ("物料编码", "名称规格", "物料规格", "图号", "EA"),
+        ("物料编号", "物料名称", "规格", "图纸编号", "台"),
+        ("料号", "物料描述", "规格", "图号", "个"),
+    ] {
+        let header = [
+            "\u{feff}层级序号",
+            part,
+            name,
+            spec,
+            drawing,
+            "数量",
+            "单位",
+            "位号",
+            "关键物料",
+            "备注",
+        ];
+        let parent = ["1", "A", "底座", "", "", "2", "块", "", "", ""];
+        let child = [
+            "1.1", "B", "压板", "薄", "图甲", "3", unit, "左", "是", "配对",
+        ];
+        let sheet = [cells(1, header), cells(2, parent), cells(3, child)].concat();
+        workbook(&path, "生产物料清单", &sheet)?;
+        let (book, digest) = sop_ingest::read_bom_snapshot(&path)?;
+        assert_eq!(book, read_bom(&path)?);
+        assert_eq!(digest, sop_ingest::file_sha256(&path)?);
+        let [parent, line] = &book.lines[..] else {
+            return Err("应读出两行物料".into());
+        };
+        assert_eq!(parent.sequence, "1");
+        assert_eq!(line.sequence, "1.1");
+        assert_eq!(line.parent_sequence.as_deref(), Some("1"));
+        assert_eq!(line.part_no, "B");
+        assert_eq!(line.name, "压板");
+        assert_eq!(line.specification.as_deref(), Some("薄"));
+        assert_eq!(line.drawing_no.as_deref(), Some("图甲"));
+        assert_eq!(line.qty_product, Some(Quantity::Count { value: 6 }));
+        assert_eq!(line.position.as_deref(), Some("左"));
+        assert!(line.key_material);
+        assert_eq!(line.remark.as_deref(), Some("配对"));
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_reads_legacy_xls_and_bounds_the_file_before_parsing() -> TestResult {
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/fixtures/legacy-production-bom.xls");
+    let (book, digest) = sop_ingest::read_bom_snapshot(&legacy)?;
+    assert_eq!(book, read_bom(&legacy)?);
+    assert_eq!(digest, sop_ingest::file_sha256(&legacy)?);
+
+    let dir = tempfile::tempdir()?;
+    let oversized = dir.path().join("oversized.xlsx");
+    fs::File::create(&oversized)?.set_len((64 << 20) + 1)?;
+    assert!(matches!(sop_ingest::read_bom_snapshot(&oversized),
+        Err(sop_ingest::IngestError::Invalid(message)) if message.contains("64 MB")));
+    Ok(())
 }
 
 #[test]
@@ -191,6 +311,9 @@ fn secondary_bom_parent_comes_from_the_explicit_part_not_revision_metadata() -> 
         let secondary = metadata + &header(4) + &material(5, "1", "SCREW-C", "2");
         workbook_sheets(&path, &[("生产物料清单", &main), (name, &secondary)])?;
         let book = read_bom(&path)?;
+        let (snapshot, digest) = sop_ingest::read_bom_snapshot(&path)?;
+        assert_eq!(snapshot, book);
+        assert_eq!(digest, sop_ingest::file_sha256(&path)?);
         assert_eq!(book.lines.len(), 2);
         let [sheet] = &book.sheets[..] else {
             return Err("应保留一张副表".into());
