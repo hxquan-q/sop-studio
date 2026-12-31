@@ -39,6 +39,7 @@ pub use renders::{RenderFailureCode, RenderJob, RenderJobState, RenderStatus, Vi
 pub use routes::{AppState, router};
 pub use runtime::ChatConfig;
 pub use sop_agent::{ProviderDraft, RebonLauncher};
+pub use sop_render::pinned_solidcraft;
 
 /// 在已绑定的地址上提供服务，直到进程退出。
 pub async fn serve(listener: tokio::net::TcpListener, app: axum::Router) -> std::io::Result<()> {

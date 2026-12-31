@@ -141,13 +141,13 @@ fn public_fixture_in_inches(source: &str, assembly_only: bool) -> Result<String,
 }
 
 #[test]
-#[ignore = "需要 SolidCraft 0.53.0 与公开 cylinder_twice STEP"]
+#[ignore = "需要固定版 SolidCraft CLI 与公开 cylinder_twice STEP"]
 fn metric_inch_and_mixed_contexts_render_the_same_world_placement() -> TestResult {
     let exe = fixture_path("SOP_SOLIDCRAFT")?;
     let metric = fixture_path("SOP_PUBLIC_STEP")?;
     let scratch = tempfile::tempdir()?;
     let mut native = Renderer::open(&exe, &metric, scratch.path())?;
-    assert_eq!(native.version(), "0.53.0");
+    assert_eq!(native.version(), sop_render::solidcraft_pin()?.version);
     let selected = order(0, "2/5");
     let baseline = native.render(&selected)?;
     let base = occurrence_recipe(&baseline, &selected)?;
@@ -193,7 +193,7 @@ fn rotated_nested_fixture(exe: &Path, step: &Path) -> TestResult {
 }
 
 #[test]
-#[ignore = "需要 SolidCraft 0.53.0"]
+#[ignore = "需要固定版 SolidCraft CLI"]
 fn rotated_reused_leaf_tracks_the_full_parent_path_after_reopening() -> TestResult {
     let exe = fixture_path("SOP_SOLIDCRAFT")?;
     let scratch = tempfile::tempdir()?;

@@ -19,6 +19,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// stderr 只留末尾这么多字节，用于报错。
 const STDERR_TAIL: usize = 4096;
 
+pub(crate) type BodyPaths = Arc<std::collections::HashMap<String, String>>;
+
 /// 出图用到的会话操作；单元测试用脚本化的假会话代替 SolidCraft 子进程。
 pub(crate) trait Link: Send {
     /// 调用一个 MCP 工具，返回解包后的结构化结果。
@@ -32,6 +34,12 @@ pub(crate) trait Link: Send {
     fn is_broken(&self) -> bool;
 
     fn mark_broken(&mut self);
+
+    fn body_paths(&self) -> Option<BodyPaths> {
+        None
+    }
+
+    fn remember_paths(&mut self, _paths: BodyPaths) {}
 
     fn set_cancel(&mut self, _check: Option<Box<dyn Fn() -> bool + Send>>) {}
 
@@ -63,6 +71,7 @@ pub(crate) struct Session {
     lines: Receiver<Vec<u8>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     next_id: u64,
+    body_paths: Option<BodyPaths>,
     broken: bool,
     cancel: Option<Box<dyn Fn() -> bool + Send>>,
 }
@@ -132,6 +141,7 @@ impl Session {
             lines,
             stderr,
             next_id: 0,
+            body_paths: None,
             broken: false,
             cancel: None,
         })
@@ -154,6 +164,14 @@ impl Session {
 }
 
 impl Link for Session {
+    fn body_paths(&self) -> Option<BodyPaths> {
+        self.body_paths.clone()
+    }
+
+    fn remember_paths(&mut self, paths: BodyPaths) {
+        self.body_paths = Some(paths);
+    }
+
     fn set_cancel(&mut self, check: Option<Box<dyn Fn() -> bool + Send>>) {
         self.cancel = check;
     }
@@ -184,14 +202,24 @@ impl Session {
         timeout: Duration,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Value, RenderError> {
-        let result = self.request(
+        // 只在连续读取同一文档时复用索引。换图和未知命令在调用前就失效。
+        let reading = matches!(name, "version" | "measure" | "faces")
+            || (name == "call_command"
+                && matches!(
+                    arguments["id"].as_str(),
+                    Some("view.pick" | "inspect.measure" | "model.faces" | "component.list")
+                ));
+        if !reading {
+            self.body_paths = None;
+        }
+        let mut result = self.request(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
             timeout,
             cancelled,
         )?;
-        let content = match result.get("structuredContent") {
-            Some(v) if !v.is_null() => v.clone(),
+        let content = match result.get_mut("structuredContent") {
+            Some(v) if !v.is_null() => sop_ingest::SolidCraft::structured_result(v.take()),
             _ => {
                 let text: String = result
                     .get("content")
@@ -211,12 +239,7 @@ impl Session {
                 message: brief(&content),
             });
         }
-        match content {
-            Value::Object(mut map) if map.len() == 1 && map.contains_key("result") => {
-                Ok(map.remove("result").unwrap_or(Value::Null))
-            }
-            other => Ok(other),
-        }
+        Ok(content)
     }
 
     fn request(
@@ -356,6 +379,68 @@ fn brief(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn placements_only_survive_queries_on_the_same_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("engine");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+id=0
+while IFS= read -r line; do
+    id=$((id + 1))
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"structuredContent":{"result":{}}}}\n' "$id"
+done
+"#,
+        )?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+        let mut session = Session::spawn(&exe, &[])?;
+        let timeout = Duration::from_secs(3);
+        let paths = BodyPaths::default();
+        session.remember_paths(paths.clone());
+        session.command("view.pick", json!({}), timeout)?;
+        assert!(
+            session
+                .body_paths()
+                .is_some_and(|cached| Arc::ptr_eq(&paths, &cached))
+        );
+        session.tool("open", json!({}), timeout)?;
+        assert!(session.body_paths().is_none());
+        session.remember_paths(paths);
+        session.command("edit.restore_checkpoint", json!({}), timeout)?;
+        assert!(session.body_paths().is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unpinned_mcp_engine_cannot_open_the_drawing() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("wrong-engine");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+    *'"name":"version"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"result":{"version":"0.0.1"},"notes":["test"]}}}' ;;
+    *'"name":"open"'*) touch "${0%/*}/opened"; exit 1 ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+        let outcome = crate::Renderer::open(&exe, &dir.path().join("part.step"), dir.path());
+        assert!(matches!(outcome,Err(RenderError::Protocol(reason)) if reason.contains("0.0.1")));
+        assert!(!dir.path().join("opened").exists());
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

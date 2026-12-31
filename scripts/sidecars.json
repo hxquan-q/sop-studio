@@ -2,20 +2,20 @@
   "x86_64-pc-windows-msvc": [
     {
       "name": "solidcraft-cli",
-      "version": "0.63.0",
+      "version": "0.77.0",
       "archive": {
-        "url": "https://github.com/tangency-labs/solidcraft/releases/download/v0.63.0/solidcraft-cli-0.63.0-windows-x64.zip",
-        "sha256": "0ecad9565a2a3657ffd69e42bbd298e16d33ccc1e83e64a04c0f049279d99f3e"
+        "url": "https://github.com/hxquan-q/sop/releases/download/v0.77.0-sidecar/solidcraft-cli-0.77.0-windows-x64.zip",
+        "sha256": "b1d8c4702068c57a6c60c370d3a269de169c0994b963bd34aeb7340af7c6a87b"
       },
       "exe": {
-        "path": "solidcraft-cli-0.63.0-windows-x64/solidcraft-cli.exe",
-        "sha256": "b9786718070fda24c22312097d7d602f0fd846f8b18ae36e34cde2c31c352940"
+        "path": "solidcraft-cli-0.77.0-windows-x64/solidcraft-cli.exe",
+        "sha256": "4d90db1f591217ecbecc3d748d6223268506b281dacfb2c4eaeb664a2c669e58"
       },
       "licenses": [
-        "solidcraft-cli-0.63.0-windows-x64/LICENSE-MIT",
-        "solidcraft-cli-0.63.0-windows-x64/LICENSE-APACHE",
-        "solidcraft-cli-0.63.0-windows-x64/NOTICE",
-        "solidcraft-cli-0.63.0-windows-x64/THIRD-PARTY-LICENSES.txt"
+        "solidcraft-cli-0.77.0-windows-x64/LICENSE-MIT",
+        "solidcraft-cli-0.77.0-windows-x64/LICENSE-APACHE",
+        "solidcraft-cli-0.77.0-windows-x64/NOTICE",
+        "solidcraft-cli-0.77.0-windows-x64/THIRD-PARTY-LICENSES.txt"
       ]
     },
     {

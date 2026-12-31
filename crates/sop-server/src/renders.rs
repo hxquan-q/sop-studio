@@ -521,18 +521,23 @@ pub(crate) async fn status(
     State(state): State<AppState>,
     Query(query): Query<ProjectQuery>,
 ) -> ApiResult<Json<RenderStatus>> {
-    let available = match (state.solidcraft.is_some(), query.project_id) {
-        (false, _) => false,
-        (true, None) => true,
-        (true, Some(id)) => {
-            with_store(&state, move |store| match store.step_source(&id) {
-                Ok(_) => Ok(true),
-                Err(StoreError::NotFound(_)) => Ok(false),
-                Err(e) => Err(e),
-            })
-            .await?
-        }
+    let Some(exe) = &state.solidcraft else {
+        return Ok(Json(RenderStatus { available: false }));
     };
+    if let Some(id) = query.project_id
+        && !with_store(&state, move |store| match store.step_source(&id) {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        })
+        .await?
+    {
+        return Ok(Json(RenderStatus { available: false }));
+    }
+    let probe = crate::pinned_solidcraft(exe).map_err(|e| ApiError::internal(e.to_string()))?;
+    let available = tokio::task::spawn_blocking(move || probe.version().is_ok())
+        .await
+        .map_err(|e| ApiError::internal(format!("引擎检查中断：{e}")))?;
     Ok(Json(RenderStatus { available }))
 }
 

@@ -134,17 +134,14 @@ impl Renderer {
         let result = self
             .session
             .command("view.pick", params, super::INSPECTION_TIMEOUT)?;
-        let entries = result["hits"]
-            .as_array()
-            .filter(|v| v.len() == probes.len())
-            .ok_or_else(|| RenderError::Protocol("检查线与返回项数不符".into()))?;
         let warnings = match result.get("warnings") {
             None | Some(Value::Null) => 0,
             Some(Value::Array(rows)) => rows.len(),
             _ => return Err(RenderError::Protocol("射线警告格式无效".into())),
         };
+        let entries = hits_with_paths(self.session.as_mut(), result, probes.len())?;
         let mut batches = Vec::with_capacity(entries.len());
-        for (&(origin, direction), entry) in probes.iter().zip(entries) {
+        for (&(origin, direction), entry) in probes.iter().zip(&entries) {
             let mut batch = Vec::new();
             for item in hits(entry)? {
                 let occurrence = if item["occurrence"].is_null()
@@ -253,12 +250,8 @@ fn aim(
         json!({ "rays": request, "all": true }),
         STEP_TIMEOUT,
     )?;
-    let entries = value
-        .get("hits")
-        .and_then(Value::as_array)
-        .filter(|entries| entries.len() == rays.len())
-        .ok_or_else(|| RenderError::Protocol("view.pick 返回的命中数与射线数不符".to_owned()))?;
-    for ((origin, direction), entry) in rays.into_iter().zip(entries) {
+    let entries = verified_hits(mcp, value, rays.len())?;
+    for ((origin, direction), entry) in rays.into_iter().zip(&entries) {
         if let (Some(hit), blocked_by) = through(entry, occurrence)? {
             return Ok(Some(Aimed {
                 origin,
@@ -341,14 +334,71 @@ fn ray_hits(mcp: &mut dyn Link, origin: Vec3, direction: Vec3) -> Result<Value, 
         json!({ "rays": [{ "origin": origin, "dir": dir }], "all": true }),
         STEP_TIMEOUT,
     )?;
-    value
-        .get("hits")
-        .and_then(Value::as_array)
-        .and_then(|entries| match entries.as_slice() {
-            [entry] => Some(entry.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| RenderError::Protocol("view.pick 返回的命中数与射线数不符".to_owned()))
+    verified_hits(mcp, value, 1)?
+        .pop()
+        .ok_or_else(|| RenderError::Protocol("view.pick 缺少射线结果".into()))
+}
+
+/// 精确求交失败时引擎会跳过实体并返回警告，不能据此断言前方无遮挡。
+pub(super) fn verified_hits(
+    mcp: &mut dyn Link,
+    value: Value,
+    count: usize,
+) -> Result<Vec<Value>, RenderError> {
+    match value.get("warnings") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(rows)) if rows.is_empty() => {}
+        Some(Value::Array(rows)) => {
+            return Err(RenderError::Invalid(format!(
+                "{} 项射线求交失败，无法核实可见性",
+                rows.len()
+            )));
+        }
+        _ => return Err(RenderError::Protocol("射线警告格式无效".into())),
+    }
+    hits_with_paths(mcp, value, count)
+}
+
+fn hits_with_paths(
+    mcp: &mut dyn Link,
+    mut value: Value,
+    count: usize,
+) -> Result<Vec<Value>, RenderError> {
+    let Some(Value::Array(mut entries)) = value.get_mut("hits").map(Value::take) else {
+        return Err(RenderError::Protocol("view.pick 缺少射线结果".into()));
+    };
+    if entries.len() != count {
+        return Err(RenderError::Protocol(
+            "view.pick 返回的命中数与射线数不符".into(),
+        ));
+    }
+    let mut paths = None;
+    for entry in &mut entries {
+        if let Value::Array(items) = entry {
+            for item in items {
+                if item["occurrence"].is_null()
+                    && (item["section_cap"] == true || item["body"].is_string())
+                {
+                    let body = item["body"]
+                        .as_str()
+                        .ok_or_else(|| RenderError::Protocol("命中结果缺少实体名".into()))?;
+                    let by_name = match &paths {
+                        Some(index) => index,
+                        None => paths.insert(super::scene::placed_paths(mcp)?),
+                    };
+                    let path = by_name
+                        .get(body)
+                        .ok_or_else(|| RenderError::Protocol("命中结果缺少实体清单记录".into()))?;
+                    item["occurrence"] = if path.is_empty() {
+                        json!([])
+                    } else {
+                        json!(super::parse_path(path)?)
+                    };
+                }
+            }
+        }
+    }
+    Ok(entries)
 }
 
 /// `all: true` 时一条射线的命中按远近排列；未命中是 `null` 或空数组。
@@ -470,6 +520,55 @@ mod tests {
         let result = export(&mut session, &temp, &out);
         assert!(matches!(result, Err(RenderError::Io(_))), "没写出文件");
         assert!(!out.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_picks_never_certify_visibility_and_caps_use_the_world_name() -> TestResult {
+        let mut session = FakeSession::new(json!({"version":"sc/v1","units":"mm","warnings":[],
+            "leaves":[{"world_name":"placed","definition_name":"Base","path_ids":["7","2"]}]}));
+        assert!(
+            verified_hits(
+                &mut session,
+                json!({"warnings":["unknown body"],"hits":[[]]}),
+                1
+            )
+            .is_err()
+        );
+        assert!(session.calls.is_empty());
+        let cap = json!({"body":"placed","section_cap":true,"point":[0,0,0]});
+        let hit = json!({"body":"placed","point":[1,1,0]});
+        let hits = verified_hits(&mut session, json!({"hits":[[cap],[hit]]}), 2)?;
+        assert_eq!(hits[0][0]["occurrence"], json!([7, 2]));
+        assert_eq!(hits[1][0]["occurrence"], json!([7, 2]));
+        assert_eq!(session.calls.len(), 1);
+        assert_eq!(session.calls[0].0, "sop.manifest");
+        Ok(())
+    }
+
+    #[test]
+    fn access_checks_recover_unindexed_placements_but_keep_root_bodies_unmapped() -> TestResult {
+        let reply = json!({
+            "hits": [[
+                {"body":"placed","point":[0,0,1]},
+                {"body":"root","point":[0,0,2]}
+            ]],
+            "version":"sc/v1", "units":"mm", "warnings":[],
+            "leaves":[
+                {"world_name":"placed","definition_name":"Pin","path_ids":["7","10001"]},
+                {"world_name":"root","definition_name":"Plate","path_ids":[]}
+            ]
+        });
+        let mut renderer = Renderer {
+            session: Box::new(FakeSession::new(reply)),
+            version: String::new(),
+            work_dir: Default::default(),
+            shots: 0,
+        };
+        let (batches, warnings) = renderer.access_rays(&[[0.; 3]], [0., 0., 1.])?;
+        assert_eq!(warnings, 0);
+        assert_eq!(batches[0][0].occurrence.as_deref(), Some("7/10001"));
+        assert_eq!(batches[0][1].occurrence, None);
         Ok(())
     }
 

@@ -33,6 +33,143 @@ pub use renderer::{
     LABEL_GROUP_COLORS, Renderer, canonical_occurrence_path, group_assembly_targets,
 };
 pub use sheet::{compose_grid, crop_png, mark_axes_png, mark_axis_png, number_axes_png};
+pub use sop_geometry::Xf3;
+
+/// 所有桌面入口共用发行清单中的 SolidCraft 版本。哈希对应 Windows 发行件。
+pub struct SolidCraftPin {
+    pub version: &'static str,
+    pub sha256: &'static str,
+}
+
+pub fn solidcraft_pin() -> Result<SolidCraftPin, RenderError> {
+    use serde_json::Value;
+    use std::sync::OnceLock;
+
+    static SIDECARS: OnceLock<Result<Value, serde_json::Error>> = OnceLock::new();
+    let entries = SIDECARS
+        .get_or_init(|| serde_json::from_str(include_str!("../../../scripts/sidecars.json")))
+        .as_ref()
+        .map_err(|e| RenderError::Protocol(format!("无法读取引擎清单，{e}")))?;
+    let pin = entries["x86_64-pc-windows-msvc"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry["name"] == "solidcraft-cli")
+        })
+        .ok_or_else(|| RenderError::Protocol("引擎清单中缺少 solidcraft-cli".into()))?;
+    let version = pin["version"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RenderError::Protocol("引擎清单缺少版本号".into()))?;
+    let sha256 = pin["exe"]["sha256"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| RenderError::Protocol("引擎清单中的可执行文件摘要无效".into()))?;
+    Ok(SolidCraftPin { version, sha256 })
+}
+
+/// 从指定路径启动时也使用与内置引擎相同的版本约束。
+pub fn pinned_solidcraft(
+    exe: impl Into<std::path::PathBuf>,
+) -> Result<sop_ingest::SolidCraft, RenderError> {
+    Ok(sop_ingest::SolidCraft::new(exe).requiring_version(solidcraft_pin()?.version))
+}
+
+/// CLI 和预览 GLB 共享的实体清单。调用方只读取所需的叶节点字段。
+#[derive(Deserialize)]
+pub struct NativeManifest<T> {
+    version: String,
+    units: String,
+    warnings: Vec<String>,
+    leaves: Vec<T>,
+}
+
+impl<T> NativeManifest<T> {
+    pub fn checked_leaves(self) -> Result<Vec<T>, RenderError> {
+        if self.version != "sc/v1" || self.units != "mm" {
+            return Err(RenderError::Protocol("不支持的实体清单版本或单位".into()));
+        }
+        for note in self.warnings {
+            // sc/v1 的 warnings 没有分类。已补缝是成功修复，其他诊断不能掩盖缺件。
+            if !seam_repair(&note) {
+                return Err(RenderError::Invalid(format!("实体清单需要复核，{note}")));
+            }
+            eprintln!("SolidCraft 已补齐曲面缝边，{note}");
+        }
+        Ok(self.leaves)
+    }
+}
+
+fn seam_repair(note: &str) -> bool {
+    let Some((feature, details)) = note
+        .strip_prefix("feature ")
+        .and_then(|s| s.split_once(": "))
+    else {
+        return false;
+    };
+    feature.parse::<u64>().is_ok() && details.split("; ").all(repaired_body)
+}
+
+fn repaired_body(detail: &str) -> bool {
+    // 相同的 STEP 诊断可能合成一条并带次数。
+    let detail = match detail.strip_suffix(')').and_then(|s| s.rsplit_once(" (×")) {
+        Some((text, repeat))
+            if repeat
+                .parse::<usize>()
+                .is_ok_and(|n| n > 1 && n.to_string() == repeat) =>
+        {
+            text
+        }
+        _ => detail,
+    };
+    let Some(body) = detail.strip_prefix("solid ") else {
+        return false;
+    };
+    let Some((label, count)) = body
+        .strip_suffix(" seam edges added to faces that wind around their surface")
+        .and_then(|s| s.rsplit_once(": "))
+    else {
+        return false;
+    };
+    let numbered = label
+        .strip_prefix('#')
+        .is_some_and(|id| id.parse::<u64>().is_ok());
+    let named = label
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .is_some_and(|s| !s.contains(['\n', '\r', '\'']));
+    (numbered || named) && count.parse::<usize>().is_ok_and(|n| n > 0)
+}
+
+#[test]
+fn only_completed_seam_repairs_are_informational() {
+    assert!(seam_repair(
+        "feature 6: solid #73: 1 seam edges added to faces that wind around their surface"
+    ));
+    assert!(seam_repair(
+        "feature 7: solid 'Pin': 2 seam edges added to faces that wind around their surface"
+    ));
+    assert!(!seam_repair(
+        "feature 6: solid #73: missing face: 1 seam edges added to faces that wind around their surface"
+    ));
+    assert!(!seam_repair("feature 7: solid #28: face missing"));
+    let seam = "1 seam edges added to faces that wind around their surface";
+    assert!(seam_repair(&format!(
+        "feature 7: solid 'Pin': {seam} (×2); solid #28: {seam} (×13)"
+    )));
+    assert!(!seam_repair(&format!("feature 7: solid #28: {seam} (×0)")));
+    assert!(!seam_repair("feature 7: solid 'Pin': face missing (×2)"));
+    assert!(seam_repair(&format!(
+        "feature 7: solid 'Pin': {seam}; solid #28: {seam}"
+    )));
+    assert!(!seam_repair(&format!(
+        "feature 7: solid 'Pin': {seam}; solid #28: missing face"
+    )));
+    assert!(!seam_repair(&format!(
+        "feature 7: solid #28: missing face; solid 'Pin': {seam}"
+    )));
+}
 
 /// 需要突出显示并加标注的装配实例。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

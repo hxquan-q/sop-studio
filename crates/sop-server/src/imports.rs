@@ -381,7 +381,10 @@ pub(crate) async fn start(
             let exe = state.solidcraft.clone().ok_or_else(|| {
                 ApiError::bad_request("本机没有配置 SolidCraft，无法读取 STEP；可改传实例清单")
             })?;
-            Geometry::Step(step, SolidCraft::new(exe))
+            Geometry::Step(
+                step,
+                crate::pinned_solidcraft(exe).map_err(|e| ApiError::internal(e.to_string()))?,
+            )
         }
         (None, Some(file)) => Geometry::Assembly(file),
         _ => return Err(ApiError::bad_request("STEP 和实例清单须提供其中一个")),

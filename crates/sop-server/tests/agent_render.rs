@@ -374,6 +374,13 @@ async fn native_agent_rejects_short_annotated_slot_without_changing_previous_fig
     Ok(())
 }
 
+fn peer_manifest(parts: &[(&str, &str)]) -> Value {
+    let leaves=parts.iter().map(|(path,name)|json!({
+        "world_name":name, "definition_name":name.split(" (").next(), "path_ids":path.split('/').collect::<Vec<_>>()
+    })).collect::<Vec<_>>();
+    json!({"version":"sc/v1","units":"mm","warnings":[],"leaves":leaves})
+}
+
 /// 复用 Rust 测试二进制收发 JSON，不要求安装 SolidCraft、GPU、Node 或 Python。
 fn peer_launcher(dir: &Path) -> Result<PathBuf> {
     let test = std::env::current_exe()?;
@@ -424,7 +431,9 @@ fn solidcraft_stdio_peer() -> Result {
         let args = &msg["params"]["arguments"];
         let content = match (msg["method"].as_str(), msg["params"]["name"].as_str()) {
             (Some("initialize"), _) => json!({}),
-            (Some("tools/call"), Some("version")) => json!({"version":"test-protocol-peer"}),
+            (Some("tools/call"), Some("version")) => {
+                json!({"version":sop_render::solidcraft_pin()?.version})
+            }
             (Some("tools/call"), Some("open")) => {
                 assert!(Path::new(args["path"].as_str().ok_or("open path")?).is_file());
                 json!({})
@@ -510,9 +519,21 @@ fn solidcraft_stdio_peer() -> Result {
                         let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
                         scene["components"].clone()
                     }
+                    Some("sop.manifest") if trace_path.with_extension("scene").is_file() => {
+                        let scene: Value =
+                            serde_json::from_slice(&fs::read(trace_path.with_extension("scene"))?)?;
+                        let mut leaves = Vec::new();
+                        for (path, part) in scene["properties"].as_object().ok_or("scene")? {
+                            for body in part["bodies"].as_array().ok_or("bodies")? {
+                                let name = body["name"].as_str().ok_or("name")?;
+                                leaves.push(json!({"world_name":name,"definition_name":name.split(" (").next(),"path_ids":path.split('/').collect::<Vec<_>>() }));
+                            }
+                        }
+                        json!({"version":"sc/v1","units":"mm","warnings":[],"leaves":leaves})
+                    }
                     Some("inspect.measure")
                         if trace_path.with_extension("scene").is_file()
-                            && (params["names_only"] == true || params["within"].is_object()) =>
+                            && params["within"].is_object() =>
                     {
                         let scene_file = trace_path.with_extension("scene");
                         let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
@@ -646,11 +667,17 @@ fn solidcraft_stdio_peer() -> Result {
                             {"name":"Ring","closed":true,"bbox":{"min":[-2,-1,-4],"max":[54,5,-1]}}
                         ]})
                     }
-                    Some("inspect.measure") if trace_path.with_extension("pattern").exists() => {
-                        json!({"bodies":[
-                        {"name":"Bracket","definition":"Bracket"},{"name":"Bracket (Right)","definition":"Bracket"},
-                        {"name":"Rod","definition":"Rod"},{"name":"Rod (Screw:2)","definition":"Rod"},{"name":"Rod (Screw:3)","definition":"Rod"},
-                        {"name":"Ring","definition":"Ring"},{"name":"Ring (Ring:2)","definition":"Ring"},{"name":"Ring (Ring:3)","definition":"Ring"}]})
+                    Some("sop.manifest") if trace_path.with_extension("pattern").exists() => {
+                        peer_manifest(&[
+                            ("2", "Bracket"),
+                            ("3", "Bracket (Right)"),
+                            ("5", "Rod"),
+                            ("7", "Rod (Screw:2)"),
+                            ("8", "Rod (Screw:3)"),
+                            ("9", "Ring"),
+                            ("10", "Ring (Ring:2)"),
+                            ("11", "Ring (Ring:3)"),
+                        ])
                     }
                     Some("component.list") => {
                         assert_ne!(params["compact"], true);
@@ -671,18 +698,18 @@ fn solidcraft_stdio_peer() -> Result {
                             {"id":92,"name":"组合螺钉","bodies":["Rod","Ring"],"occurrences":[{"id":5,"parent":0},{"id":7,"parent":0}]}
                         ]})
                     }
-                    Some("inspect.measure") => {
-                        assert_eq!(params, &json!({"names_only":true}));
-                        json!({"bodies":[
-                            {"name":"Pad","definition":"Pad"},
-                            {"name":"Bracket","definition":"Bracket"},
-                            {"name":"Bracket (Right/Part)","definition":"Bracket"},
-                            {"name":"Base","definition":"Base"},
-                            {"name":"Ring","definition":"Ring"},
-                            {"name":"Ring (Screw:2)","definition":"Ring"},
-                            {"name":"Rod","definition":"Rod"},
-                            {"name":"Rod (Screw:2)","definition":"Rod"}
-                        ]})
+                    Some("sop.manifest") => {
+                        assert_eq!(params, &json!({}));
+                        peer_manifest(&[
+                            ("4", "Pad"),
+                            ("2/6", "Bracket"),
+                            ("3/6", "Bracket (Right/Part)"),
+                            ("4", "Base"),
+                            ("5", "Ring"),
+                            ("7", "Ring (Screw:2)"),
+                            ("5", "Rod"),
+                            ("7", "Rod (Screw:2)"),
+                        ])
                     }
                     Some("inspect.classify_points")
                         if trace_path.with_extension("motion").exists() =>
@@ -2815,7 +2842,8 @@ async fn cad_inspection_keeps_repeated_instances_and_cross_body_layers_distinct(
     let calls = fs::read_to_string(trace)?;
     assert_eq!(calls.matches("inspect.hole_stacks").count(), 2);
     assert_eq!(calls.matches("component.list").count(), 5);
-    assert_eq!(calls.matches("inspect.measure").count(), 5);
+    assert_eq!(calls.matches("sop.manifest").count(), 5);
+    assert!(!calls.contains("names_only"));
     Ok(())
 }
 
@@ -6207,7 +6235,7 @@ enum DraftEnd {
     ConfirmAfterRestart,
 }
 
-/// v0.53.0 上游 tests/step-conformance/cylinder_twice.step；不读取任意生产模型。
+/// 上游 tests/step-conformance/cylinder_twice.step；不读取任意生产模型。
 #[tokio::test]
 #[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
 async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {

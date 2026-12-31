@@ -223,6 +223,7 @@ async fn step_failure_has_the_same_sanitized_diagnostic_in_rest_folder_and_mcp()
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   [ -n "$id" ] || continue
   case "$line" in
+    *'"name":"version"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"structuredContent":{"version":"%s"}}}\n' "$id" "$version" ;;
     *'"name":"open"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"fixture-stderr-private-token"}]}}\n' "$id" ;;
     *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
   esac
@@ -232,7 +233,8 @@ done"#,
     ] {
         let dir = TempDir::new()?;
         let script = format!(
-            "#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then printf 'solidcraft 0.53.0-fixture\\n'; exit 0; fi\n{suffix}\n"
+            "#!/bin/sh\nset -eu\nversion='{}'\nif [ \"$1\" = --version ]; then printf 'solidcraft-cli %s\\n' \"$version\"; exit 0; fi\n{suffix}\n",
+            sop_render::solidcraft_pin()?.version
         );
         let rig = Rig::open(&dir, &script, STUB_STEP).await?;
         let first = rig.folder().await?;
@@ -420,9 +422,9 @@ async fn waiting_step_reports_only_observed_stage_and_elapsed_time() -> Result {
     let dir = TempDir::new()?;
     let rig = Rig::open(
         &dir,
-        r#"#!/bin/sh
+        &r#"#!/bin/sh
 set -eu
-if [ "$1" = --version ]; then printf 'solidcraft 0.53.0-fixture\n'; exit 0; fi
+if [ "$1" = --version ]; then printf 'solidcraft-cli __VERSION__\n'; exit 0; fi
 here=${0%/*}
 printf '%s\n' "$1" >> "$here/invocations"
 touch "$here/engine-reading"
@@ -432,7 +434,8 @@ while [ ! -f "$here/engine-release" ] && [ "$count" -lt 120 ]; do
   count=$((count+1))
 done
 exit 0
-"#,
+"#
+        .replace("__VERSION__", sop_render::solidcraft_pin()?.version),
         STUB_STEP,
     )
     .await?;
