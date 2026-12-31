@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Subcommand, ValueEnum};
+use serde::Deserialize;
+use serde::de::{DeserializeSeed, Visitor};
 use serde_json::{Value, json};
 use sop_model::{BomExportPlan, BomLineReview, BomMatchState, ViewerSnapshot};
 use sop_server::{
-    BomFigures, MAX_FIGURE_ROWS, NearTarget, bom_difference_text, draw_bom_rows, export_bom_views,
-    list_bom_neighbours, plan_bom_view,
+    BomFigures, MAX_FIGURE_ROWS, NearTarget, bom_difference_text, bom_plan_error, draw_bom_rows,
+    export_bom_views, list_bom_neighbours, plan_bom_view, plan_bom_viewbook,
 };
 
 use crate::StoreArg;
@@ -57,15 +59,22 @@ pub enum BomCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 核对桌面查看器快照，输出一张局部图的 JSON 图单
+    /// 核对桌面查看器快照或整本工位视图册，按顺序输出 JSON 图单
     Plan {
         #[command(flatten)]
         store: StoreArg,
         /// 项目编号，见 `sop projects`
         project: String,
         /// 桌面查看器保存的 JSON 快照
+        #[arg(
+            long,
+            required_unless_present = "viewbook",
+            conflicts_with = "viewbook"
+        )]
+        view: Option<PathBuf>,
+        /// 完整工位视图册，含原件摘要和每张图的快照
         #[arg(long)]
-        view: PathBuf,
+        viewbook: Option<PathBuf>,
     },
     /// 按 BOM 行和指定实例批量出图，整批成功后写入新目录
     Export {
@@ -138,6 +147,67 @@ impl StateFilter {
     }
 }
 
+// Value 会用最后一个同名字段覆盖前值。按已解析的树核对原始键，避免两种显示状态被当作同一个。
+struct UniqueKeys<'a>(&'a Value);
+
+impl<'de> DeserializeSeed<'de> for UniqueKeys<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+        match self.0 {
+            Value::Object(_) => input.deserialize_map(self),
+            Value::Array(_) => input.deserialize_seq(self),
+            _ => serde::de::IgnoredAny::deserialize(input).map(|_| ()),
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("没有重复字段的视图册")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = &self.0[&key];
+            if seen.contains(&key) {
+                return Err(serde::de::Error::custom(format!("字段 {key} 重复")));
+            }
+            seen.insert(key);
+            map.next_value_seed(UniqueKeys(value))?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut i = 0;
+        loop {
+            let item = &self.0[i];
+            match seq.next_element_seed(UniqueKeys(item)) {
+                Ok(Some(())) => i += 1,
+                Ok(None) => return Ok(()),
+                Err(e) if item.get("snapshot").is_some() => {
+                    let name = item["name"].as_str().unwrap_or("未命名");
+                    return Err(serde::de::Error::custom(format!(
+                        "第 {} 项「{name}」：{e}",
+                        i + 1
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn read_viewbook(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let value = serde_json::from_slice(bytes)?;
+    UniqueKeys(&value).deserialize(&mut serde_json::Deserializer::from_slice(bytes))?;
+    Ok(value)
+}
+
 pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
     match command {
         BomCommand::List {
@@ -198,20 +268,32 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
             store,
             project,
             view,
+            viewbook,
         } => {
+            let (path, kind) = match (&view, &viewbook) {
+                (Some(path), None) => (path, "视图"),
+                (None, Some(path)) => (path, "视图册"),
+                _ => return Err("请用 --view 或 --viewbook 指定一份文件".into()),
+            };
             let mut bytes = Vec::new();
-            fs::File::open(&view)
+            fs::File::open(path)
                 .and_then(|file| {
                     file.take(ViewerSnapshot::MAX_BYTES + 1)
                         .read_to_end(&mut bytes)
                 })
-                .map_err(|e| format!("无法读取视图 {}：{e}", view.display()))?;
+                .map_err(|e| format!("无法读取{kind} {}：{e}", path.display()))?;
             if bytes.len() as u64 > ViewerSnapshot::MAX_BYTES {
-                return Err("视图超过 16 MB，请减少选件".into());
+                return Err(format!("{kind}超过 16 MiB，请减少视图或选件").into());
             }
-            let snapshot =
-                serde_json::from_slice(&bytes).map_err(|e| format!("视图格式无效：{e}"))?;
-            let plan = plan_bom_view(&store.open_existing()?, &project, &snapshot)?;
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            let invalid = |e| format!("{kind}格式无效：{e}");
+            let store = store.open_existing()?;
+            let plan = if viewbook.is_some() {
+                plan_bom_viewbook(&store, &project, read_viewbook(bytes).map_err(invalid)?)?
+            } else {
+                let snapshot = serde_json::from_slice(bytes).map_err(invalid)?;
+                plan_bom_view(&store, &project, &snapshot)?
+            };
             println!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(ExitCode::SUCCESS)
         }
@@ -225,9 +307,12 @@ pub fn run(command: BomCommand) -> Result<ExitCode, Box<dyn Error>> {
         } => {
             let text = fs::read_to_string(&plan)
                 .map_err(|e| format!("无法读取出图计划 {}：{e}", plan.display()))?;
-            let plan: BomExportPlan =
-                serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
-                    .map_err(|e| format!("出图计划 {}：{e}", plan.display()))?;
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let plan: BomExportPlan = serde_json::from_str(text).map_err(|e| {
+                let problem = serde_json::from_str::<Value>(text)
+                    .map_or_else(|_| e.to_string(), |raw| bom_plan_error(&raw, &e));
+                format!("出图计划 {}：{problem}", plan.display())
+            })?;
             let store = store.open_existing()?;
             let exe = std::path::absolute(solidcraft.map_or_else(bundled_path, Ok)?)?;
             let manifest = export_bom_views(&store, &exe, &project, plan, &out, &|stage| {
@@ -476,5 +561,27 @@ fn bundled_solidcraft() -> Result<PathBuf, Box<dyn Error>> {
         Ok(exe)
     } else {
         Err("本程序旁边没有 solidcraft-cli，用 --solidcraft 指定它的位置".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewbook_does_not_override_repeated_fields() -> Result<(), Box<dyn Error>> {
+        let file = r#"{"entries":[{},{"name":"工位视图","snapshot":{"display":{"explodeFactor":0.75,"\u0065xplodeFactor":0}}}]}"#;
+        let problem = read_viewbook(file.as_bytes())
+            .err()
+            .ok_or("重复的拆解字段未被拒绝")?
+            .to_string();
+        assert!(
+            problem.contains("第 2 项「工位视图」") && problem.contains("explodeFactor"),
+            "{problem}"
+        );
+        assert!(read_viewbook(br#"{"version":2,"version":1}"#).is_err());
+        let one = br#"{"entries":[{"name":"a","snapshot":{"ok":true}},{"name":"b","snapshot":{"ok":false}}]}"#;
+        assert_eq!(read_viewbook(one)?, serde_json::from_slice::<Value>(one)?);
+        Ok(())
     }
 }

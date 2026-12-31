@@ -576,7 +576,8 @@ impl Renderer {
         if request.side == Side::Back {
             orbit = orbit.flipped();
         }
-        if cut.is_some_and(|cut| !cut.faces(orbit)) {
+        // 固定视线来自用户保存的相机，即使从保留侧观察也不能自动翻面。
+        if request.view_direction.is_none() && cut.is_some_and(|cut| !cut.faces(orbit)) {
             orbit = orbit.flipped();
         }
 
@@ -1800,10 +1801,10 @@ impl ViewRequest {
 }
 
 fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
-    // 剖视图的观察方向由剖切面决定，背面和双面都会被悄悄改掉。
+    // 剖切不能再用背面或双面指令反转视线。
     if request.section.is_some() && request.side != Side::Front {
         return Err(RenderError::Invalid(
-            "剖视图从剖掉的一侧看，side 只能为 front".to_owned(),
+            "剖视图的 side 只能为 front，请用 viewDirection 指定观察方向".to_owned(),
         ));
     }
     if let Some(frame) = request.framing {
@@ -1825,11 +1826,6 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
         if request.direction.is_some() {
             return Err(RenderError::Invalid(
                 "固定机位与自定义观察方向只能选一个".to_owned(),
-            ));
-        }
-        if request.section.is_some() {
-            return Err(RenderError::Invalid(
-                "剖视图的观察方向由剖切面决定，不能另给".to_owned(),
             ));
         }
         if request.side != Side::Front {
@@ -3188,6 +3184,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_section_view_preserves_both_sight_line_and_framing() -> TestResult {
+        for normal in [[0., 0., 1.], [0., 0., -1.]] {
+            let mut view = request(
+                None,
+                Some(SectionPlane {
+                    origin: [0., 0., 5.],
+                    normal,
+                }),
+            );
+            view.view_direction = Some(LOOK);
+            let target = [5., 2., 4.];
+            view.framing = Some(sop_model::Framing {
+                target,
+                distance: 80.,
+            });
+            let (rendered, calls, rays) = render_with(focus_first, &view)?;
+            let camera = recipe_camera(&rendered)?;
+            assert_eq!(camera.target, target);
+            assert!((camera.scale - 64.).abs() < 1e-8);
+            assert!(norm(sub(unit(sub(camera.target, camera.eye)), unit(LOOK))) < 1e-9);
+            assert!(norm(sub(vec3_of(&rays.first().ok_or("ray")?["dir"]), unit(LOOK))) < 1e-9);
+            assert_eq!(
+                calls.iter().filter(|id| *id == "inspect.section").count(),
+                2
+            );
+            assert_eq!(calls.iter().filter(|id| *id == "view.pick").count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn explicit_framing_rejects_invalid_requests_and_excludes_offscreen_hits() -> TestResult {
         let mut chosen = request(None, None);
         let frame = sop_model::Framing {
@@ -3349,21 +3376,15 @@ mod tests {
     }
 
     #[test]
-    fn view_direction_rejects_back_side_section_and_zero() -> TestResult {
+    fn view_direction_rejects_back_side_preset_and_zero() -> TestResult {
         let mut back = request(None, None);
         back.side = Side::Back;
-        let plane = SectionPlane {
-            origin: [0.0; 3],
-            normal: [0.0, 0.0, 1.0],
-        };
-        let section = request(None, Some(plane));
         let mut preset = request(None, None);
         preset.direction = Some(sop_model::ViewDirection::Front);
         let mut zero = request(None, None);
         zero.view_direction = Some([0.0; 3]);
         for (mut bad, expected) in [
             (back, "side 只能为 front"),
-            (section, "由剖切面决定"),
             (zero, "观察方向无效"),
             (preset, "只能选一个"),
         ] {

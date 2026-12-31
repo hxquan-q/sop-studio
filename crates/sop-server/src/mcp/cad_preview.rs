@@ -484,7 +484,9 @@ fn direction_choice(
 impl Subject {
     pub(crate) fn checked(kind: ArtifactKind, args: Value) -> Result<Self, RenderError> {
         let (_, mut request) = request(args)?.views.remove(0);
-        if matches!(kind, ArtifactKind::Prefab | ArtifactKind::Assembly) && request.focus.len() > 1
+        if matches!(kind, ArtifactKind::Prefab | ArtifactKind::Assembly)
+            && request.focus.len() > 1
+            && request.style != Some(RenderStyle::WhiteModel)
         {
             sop_render::group_assembly_targets(&mut request.focus);
         }

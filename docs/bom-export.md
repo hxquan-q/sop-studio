@@ -29,24 +29,33 @@ $report.rows | Format-Table bomRow, name, state, count
 
 用同一份 STEP 和生产 BOM 打开装配。在清单里勾选这张图要画的实例，切到正交视图，调整角度和缩放，按 `Ctrl+S` 保存 `.view.json`。逐处定位只改变镜头，仍勾选四处就会带入四处。只画一处时，展开该行并只勾选那一处。用 `Ctrl+L` 可以在原装配中恢复选件和镜头。
 
-以下命令把一份视图转成单张局部装配图。生成的图单带有 `kind: "viewer"`，必须连同 `source` 一起转交。选好输出文件名，保留已有图单。
+### 转换一张图或整本工位视图册
+
+项目需登记同一份 STEP 和生产 BOM 原件。可以给 `--view` 一份 `.view.json`，也可以给 `--viewbook` 一份完整的工位视图册，每次只能选一种输入。两种文件上限均为 16 MiB。
+
+查看器的完整视图册保存在 `%LOCALAPPDATA%\BomDesktop\viewbooks\`，文件名是根据原件摘要计算的编号。复制对应文件时可改名为 `viewbook.json`。请看文件内容，批量导出 PNG 时生成的同名图片索引缺少快照，不能转回图单。
+
+完整视图册的版本为 1，包含 `step_sha256`、`bom_sha256` 和按工位顺序排列的 `entries`。每项有 `id`、`name`、`note`、`updatedAtMs` 和 `snapshot`。时间也可写成 `updated_at_ms`。出图使用当前条目名称，保留重命名结果。一本可转 1 至 16 张，标题去掉首尾空白后必须非空、单行、互不重复，最长 120 字。每项都要有 `transformSha256`，各条目的原件和安装变换摘要必须一致。
 
 ```powershell
-$output = Join-Path $PWD '局部图单.json'
+# 单张时把下一行的 --viewbook .\viewbook.json 改成 --view .\安装位.view.json
+$plan = .\sop.exe bom plan --store $store $project --viewbook .\viewbook.json
+if ($LASTEXITCODE -ne 0) { throw '请按报错核对视图、原件与复核状态' }
+$output = Join-Path $PWD '工位图单.json'
 if (Test-Path -LiteralPath $output) { throw '图单已存在，请换个文件名' }
-$plan = .\sop.exe bom plan --store $store $project --view .\安装位.view.json
-if ($LASTEXITCODE -ne 0) { throw '请核对原件、复核状态和视角' }
 [IO.File]::WriteAllText($output, ($plan -join [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
-.\sop.exe bom export --store $store $project --plan $output --out .\局部图
+.\sop.exe bom export --store $store $project --plan $output --out .\工位图
 ```
 
-视图转换需要通过 Studio 导入并登记 STEP 和生产 BOM 两份原件。`sop new --step` 创建的项目缺少生产 BOM 来源登记，可按下一节手写图单。
+转换先按完整名称链定位实例，再核对 BOM 行号、料号、选中的安装位置及参照件。每张最多 8 行，选件与参照合计最多 128 个实例。保留 `source` 和整组 `kind: "viewer"` 视图，按原顺序一起交给 `sop bom export` 或 `cad_bom_export`。多张时还要保留每张的 `selectionSha256`，用来定位被调序、改名或更换选件和参照的视图。不能混入手写视图。任一条目转换失败时整册拒绝，按序号、标题和原因修正后重新转换。出图期间会再次核对原件、项目复核结论和实际装配。查看器图单出图失败时整批不发布。
 
-在「局部关系」中选择的背景件会成为图单的参照件。选件与参照件合计最多 128 个实例。带整机背景、手动隐藏遮挡件或未选件仍可见的视图，需先切到「仅选件」或「局部关系」，恢复遮挡件并隐藏未选件。桌面视图保留手调配色、标注和定位小窗。Studio 按项目规则重新生成标注和配色，需要保留桌面效果时可用「保存图片」。
+### 保存前核对画面
 
-转换时先在整棵装配树中按完整实例名称链查找唯一位置，再核对行号、料号和项目认定的实例。找不到唯一位置、行待复核或选件互相嵌套时，先在 Studio 核实。保留生成图单中的 `source`，命令行和对话工具出图时会复查原件、选件和当前渲染器里的安装位置。更换选件后重新转换。
-
-图单保留视线方向、中心和取景高度，按视口比例把每边调整到 320 至 1600 像素。出图使用 Studio 的标色和标注。透视、翻转或滚转的镜头无法转成图单。保存前先退出剖切和爆炸视图。单独打开 STEP 或只看整机时可以保存视图，转换图单还需要生产 BOM 和已勾选的实例。
+- 选用「仅选件」或「局部关系」，隐藏未选件并恢复手动隐藏的遮挡件。局部关系中明确选择的背景件会成为 `context` 参照。清单外选件没有已认定的 BOM 行，需核对后按 BOM 勾选，或移出组合。
+- 使用正交相机。转换保留观察方向、取景中心和高度，等比调整到每边 320 至 1600 像素。透视、翻转和滚转不能转换。
+- 可保留一个剖切面。剖面原点和法向采用装配世界坐标，法向指向被剖去的一侧。需要看到封口时，从被剖去的一侧观察。多面剖切需先关到只剩一面。
+- 查看器白模开关映射为 Studio 的 `whiteModel`。没有参照时焦点也是白模，带参照时按 Studio 规则区分焦点和参照。关闭白模时使用默认强调色。桌面的逐件颜色、棱边开关、标注偏移及定位小窗不随图单复制，保留这些效果可直接保存查看器图片。
+- 将查看器拆解比例归零。查看器会给各个组件分配不同位移，图单的 `explode` 只能把焦点件整体平移。
 
 ## 写图单
 
@@ -89,9 +98,10 @@ if ($LASTEXITCODE -ne 0) { throw '请核对原件、复核状态和视角' }
 除 `location` 外，可按需要指定：
 
 - `direction` 取 `isometric`、`front`、`top` 或 `right`。`side` 取 `front` 或 `back`。正反对照分两张写。
-- 自定义观察方向用 `viewDirection`，给出世界坐标中从相机指向目标的非零向量。不能同时给 `direction`、背面或剖切面。
+- 自定义观察方向用 `viewDirection`，给出从相机指向目标的世界坐标非零向量。只支持正面，不能同时给 `direction`。
 - 固定方向后，可用 `framing` 指定 `target` 三维坐标和 `distance` 距离，单位毫米。`size` 的 `width` 和 `height` 各为 320 至 1600 像素。
-- `section` 指定剖面上的点 `origin` 和法向量 `normal`，去掉法向一侧的材料。剖视时不要另给机位、手动取景或背面。
+- `section` 给出世界坐标原点 `origin` 和非零法向 `normal`。可与 `viewDirection`、`framing` 同用，保留指定视角，不与固定机位 `direction` 或背面同用。
+- 局部图的 `style` 可写 `whiteModel` 或 `accentModel`，省略时为强调色。`location` 不接受 `style`。
 - `explode.direction` 是移动方向，不是观察方向。`explode.distance` 单位毫米。
 
 [七种图的完整示例](../scripts/fixtures/bom-views.json)使用仓库的[合成 BOM](../scripts/fixtures/legacy-production-bom.xls)和[公开双圆柱 STEP](verification/solidcraft.md)。先用 `bom list` 核对第 2 行已认定的两件为 `2/4` 和 `2/5`。如果 STEP 文件名与图号相同，内核可能将父装配也命名为同一图号。此时先由工程师核对父子关系和件数，不要直接导出。

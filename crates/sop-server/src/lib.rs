@@ -26,7 +26,7 @@ pub use api::{
     ImportRequest, NewConversation, SendRequest, SignRequest,
 };
 pub use assets::{Asset, DirAssets, WebAssets};
-pub use bom_export::{export_bom_views, plan_bom_view};
+pub use bom_export::{bom_plan_error, export_bom_views, plan_bom_view, plan_bom_viewbook};
 pub use bom_figures::{BomFigures, draw_bom_rows};
 pub use bom_near::{NearTarget, list_bom_neighbours};
 pub use error::ApiError;

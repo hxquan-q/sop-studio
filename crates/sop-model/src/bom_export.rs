@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
-use crate::{Explode, Framing, SectionPlane, Side, ViewDirection};
+use crate::{Explode, Framing, RenderStyle, SectionPlane, Side, ViewDirection};
 
 /// 一次出图的有序视图列表。查看器图单须通过 source 保留原件和选件依据。
 /// 普通图单省略 source 时按项目当前认定核对选件。
@@ -48,6 +48,8 @@ pub enum BomExportKind {
 
 /// 一张图的选件、参照和取景参数。可选参数省略时由引擎取默认值。
 /// context 通过完整的 STEP 实例路径指定白模参照。
+/// 局部图省略 style 时使用强调色，定位图不接受 style。
+/// 视图册有多张图时，selectionSha256 逐张核对顺序、标题、选件和参照。
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export, optional_fields)]
@@ -58,6 +60,10 @@ pub struct BomExportView {
     #[serde(default)]
     #[ts(as = "Option<Vec<String>>", optional)]
     pub context: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub style: Option<RenderStyle>,
+    #[serde(default, deserialize_with = "present")]
+    pub selection_sha256: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub direction: Option<ViewDirection>,
     #[serde(default, deserialize_with = "present")]

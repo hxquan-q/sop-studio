@@ -5354,6 +5354,13 @@ async fn viewer_plan_rejects_a_missing_source_and_a_replaced_reference_before_cr
         .ok_or("export tool")?["inputSchema"];
     let source = &schema["properties"]["source"];
     assert_eq!(source["additionalProperties"], false);
+    let item = &schema["properties"]["views"]["items"];
+    assert_eq!(item["additionalProperties"], false);
+    assert_eq!(
+        item["properties"]["style"]["enum"],
+        json!(["whiteModel", "accentModel"])
+    );
+    assert_eq!(item["properties"]["section"]["additionalProperties"], false);
     assert_eq!(plan["source"]["transformSha256"], transforms);
     for field in plan["source"].as_object().ok_or("source")?.keys() {
         assert_eq!(source["properties"][field]["type"], "string", "{field}");
@@ -5417,6 +5424,83 @@ async fn viewer_plan_rejects_a_missing_source_and_a_replaced_reference_before_cr
             .all(|e| !matches!(e.body, EventBody::Job { .. }))
     );
     assert_eq!(studio.api("artifacts", None).await?, json!([]));
+
+    let mut plain = serde_json::to_value(&snapshot)?;
+    plain["display"]["references"] = json!([]);
+    plain["display"]["scope"] = json!("parts");
+    plain["camera"] = json!({"eye":[12,-13,2],"target":[12,2,2],"up":[0,0,1],
+        "projection":"orthographic","scale":12});
+    let mut white = plain.clone();
+    white["display"]["whiteModel"] = json!(true);
+    let book = json!({"version":1,"step_sha256":plain["stepSha256"],"bom_sha256":plain["bomSha256"],"entries":[
+        {"id":"a","name":"着色视图","updatedAtMs":1,"note":"","snapshot":plain},
+        {"id":"b","name":"白模视图","updatedAtMs":2,"note":"","snapshot":white}
+    ]});
+    let mut moved = book.clone();
+    for entry in moved["entries"].as_array_mut().ok_or("entries")? {
+        entry["snapshot"]["transformSha256"] = json!("9".repeat(64));
+    }
+    let invalid = sop_server::plan_bom_viewbook(&store, PROJECT, moved)?;
+    let queued = studio.tool("cad_bom_export", invalid, true).await?;
+    let failed = studio.finish(&queued["jobId"], 30).await?;
+    assert_eq!(failed["state"]["kind"], "failed", "{failed}");
+    assert_eq!(failed["failed"][1]["title"], "白模视图");
+    assert!(
+        failed["failed"][1]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("安装位置或方向")),
+        "{failed}"
+    );
+    assert_eq!(studio.api("artifacts", None).await?, json!([]));
+
+    let valid = sop_server::plan_bom_viewbook(&store, PROJECT, book)?;
+    assert_eq!(item["properties"]["selectionSha256"]["type"], "string");
+    for (key, value) in [
+        ("style", json!("wrong")),
+        ("section", json!({"origin":[0,0,0],"normal":[0,1]})),
+    ] {
+        let mut malformed = valid.clone();
+        malformed["views"][1][key] = value;
+        let refused = studio.tool("cad_bom_export", malformed, false).await?;
+        assert!(
+            refused
+                .as_str()
+                .is_some_and(|s| s.contains("第 2 张图「白模视图」")),
+            "{refused}"
+        );
+    }
+    let mut offscreen = valid.clone();
+    offscreen["views"][1]["framing"]["target"] = json!([10000., 0., 0.]);
+    let queued = studio.tool("cad_bom_export", offscreen, true).await?;
+    let failed = studio.finish(&queued["jobId"], 30).await?;
+    assert_eq!(failed["state"]["kind"], "failed", "{failed}");
+    assert_eq!(failed["failed"][0]["index"], 2, "{failed}");
+    assert_eq!(failed["failed"][0]["title"], "白模视图");
+    assert_eq!(failed["views"], json!([]));
+    assert_eq!(studio.api("artifacts", None).await?, json!([]));
+
+    let queued = studio.tool("cad_bom_export", valid, true).await?;
+    let drawn = studio.finish(&queued["jobId"], 30).await?;
+    assert_eq!(drawn["state"]["kind"], "done", "{drawn}");
+    assert_eq!(drawn["views"][0]["style"], "accentModel");
+    assert_eq!(drawn["views"][1]["style"], "whiteModel");
+    assert_eq!(drawn["views"][1]["reuse"]["style"], "whiteModel");
+    assert!(
+        drawn["views"][1]["reuse"]["focus"][0]["label"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("第10行")),
+        "{drawn}"
+    );
+    let archived = studio.api("artifacts", None).await?;
+    let archived = archived.as_array().ok_or("artifacts")?;
+    assert_eq!(archived.len(), 2);
+    for view in drawn["views"].as_array().ok_or("views")? {
+        assert!(
+            archived
+                .iter()
+                .any(|v| v["title"] == view["title"] && v["sha256"] == view["sha256"])
+        );
+    }
     Ok(())
 }
 
@@ -6473,6 +6557,206 @@ fn studio_with_legacy_bom(exe: &Path, source: &Path) -> Result<Studio> {
     store.put_library(&library)?;
     drop(store);
     Studio::open(dir, exe.to_owned(), None)
+}
+
+/// 真实装配通过查看器图单出图，核对剖面、独立样式、复位和不同实例的取景。
+#[test]
+#[ignore = "由 scripts/check-cad-workbook.mjs 提供固定版本 SolidCraft 和公开 STEP"]
+fn native_viewbook_preserves_sections_styles_and_order() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let source = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    sample::assert_solidcraft_pin(&exe)?;
+    let dir = TempDir::new()?;
+    let project = dir.path().join("input");
+    fs::create_dir(&project)?;
+    let step = project.join("assembly.step");
+    let route = project.join("route.csv");
+    let bom = project.join("bom.xls");
+    fs::copy(source, &step)?;
+    fs::copy(LEGACY_BOM, &bom)?;
+    fs::write(&route, sample::ROUTE)?;
+    let tree = sop_server::pinned_solidcraft(&exe)?.assembly(&step, &dir.path().join("cache"))?;
+    let placements = sop_ingest::read_occurrences(&tree)?;
+    let transforms = sop_ingest::placement_transforms_sha256(&serde_json::from_slice(&tree)?)?;
+    let names = sop_ingest::placement_index_sha256(placements.iter().map(|p| {
+        (
+            p.occurrence_id.as_str(),
+            p.component_name.as_str(),
+            p.path.as_slice(),
+        )
+    }))?;
+    let mut store = Store::open(dir.path().join("studio"))?;
+    let id = store
+        .open_folder(project.to_str().ok_or("project path")?)?
+        .id;
+    let draft = import_project(
+        ProjectMeta {
+            id: id.clone(),
+            name: "合成装配".into(),
+            model: String::new(),
+            revision: "1".into(),
+        },
+        &route,
+        &bom,
+        &tree,
+        &[],
+    )?;
+    let bom_hash = sop_ingest::file_sha256(&bom)?;
+    store.import_into_with_workbook_evidence(
+        &id,
+        draft,
+        &[
+            SourceFile {
+                name: "route.csv",
+                path: &route,
+            },
+            SourceFile {
+                name: "bom.xls",
+                path: &bom,
+            },
+            SourceFile {
+                name: "assembly.step",
+                path: &step,
+            },
+        ],
+        Some(2),
+        None,
+        sop_store::WorkbookImportEvidence {
+            bom_source: Some(sop_model::ImportWorkbookEvidence {
+                path: "bom.xls".to_owned(),
+                sha256: bom_hash.clone(),
+                declarations: Default::default(),
+            }),
+            reference_assessment: None,
+        },
+    )?;
+    let at = |index: &str| -> Result<Value> {
+        let p = placements
+            .iter()
+            .find(|p| p.occurrence_id == index)
+            .ok_or("missing placement")?;
+        Ok(json!({"id":index,"path":p.path}))
+    };
+    let first = at("2/4")?;
+    let mut accent = json!({
+        "version":1,"title":"原始标题","engineRevision":"c".repeat(40),
+        "stepSha256":sop_ingest::file_sha256(&step)?,"bomSha256":bom_hash,
+        "transformSha256":transforms,"placementIndexSha256":names,
+        "camera":{"eye":[0,-80,75],"target":[0,0,15],"up":[0,0.6,0.8],"projection":"orthographic","scale":80},
+        "viewport":[640,480],
+        "focus":[{"row":2,"partNo":"PART-1","state":"matched","occurrences":[first]}],
+        "display":{"scope":"parts","references":[],"hidden":[],"opacity":35,"locator":false,
+            "others":"hidden","style":0,"autoColors":false,"summaries":false,"rows":[],"notes":[]}
+    });
+    let mut cut = accent.clone();
+    cut["display"]["sections"] = json!([{"origin":[0,0,15],"normal":[0,0,4]}]);
+    let mut white = accent.clone();
+    white["display"]["whiteModel"] = json!(true);
+    let mut cut_white = cut.clone();
+    cut_white["display"]["whiteModel"] = json!(true);
+    cut_white["viewport"] = json!([800, 600]);
+    let plain = accent.clone();
+    accent["focus"][0]["occurrences"] = json!([at("2/5")?]);
+    accent["display"]["scope"] = json!("detail");
+    accent["display"]["references"] = json!([first]);
+    accent["camera"]["eye"] = json!([37.5, -100, 87.5]);
+    accent["camera"]["target"] = json!([37.5, 0, 12.5]);
+    accent["camera"]["scale"] = json!(100);
+    accent["viewport"] = json!([960, 540]);
+    let entries:Vec<_>=[("强调色",&plain),("剖面",&cut),("复原",&plain),("白模",&white),
+        ("白模剖面",&cut_white),("另一处",&accent)].into_iter().enumerate()
+        .map(|(i,(title,view))| json!({"id":format!("v{i}"),"name":title,"note":"","updatedAtMs":i,"snapshot":view})).collect();
+    let book = json!({"version":1,"step_sha256":plain["stepSha256"],"bom_sha256":bom_hash,"entries":entries});
+    let plan = sop_server::plan_bom_viewbook(&store, &id, book)?;
+    let export = |value: Value, path: &Path| -> Result<Value> {
+        sop_server::export_bom_views(
+            &store,
+            &exe,
+            &id,
+            serde_json::from_value(value)?,
+            path,
+            &|_| {},
+        )
+    };
+    let out = dir.path().join("batch");
+    let result = export(plan.clone(), &out)?;
+    let views = result["views"].as_array().ok_or("views")?;
+    assert_eq!(views.len(), entries.len());
+    let mut pixels = Vec::new();
+    for (view, entry) in views.iter().zip(&entries) {
+        assert_eq!(view["title"], entry["name"]);
+        assert_eq!(view["reuse"]["viewDirection"], json!([0.0, 0.8, -0.6]));
+        assert_eq!(view["composition"]["visibleFocus"], 1);
+        let file = out.join(view["file"].as_str().ok_or("file")?);
+        let bytes = fs::read(file)?;
+        assert_eq!(sha256_hex(&bytes), view["sha256"]);
+        let mut reader = png::Decoder::new(io::Cursor::new(bytes)).read_info()?;
+        let mut data = vec![0; reader.output_buffer_size().ok_or("png")?];
+        let frame = reader.next_frame(&mut data)?;
+        assert_eq!(
+            json!([frame.width, frame.height]),
+            entry["snapshot"]["viewport"]
+        );
+        assert_eq!(frame.color_type, png::ColorType::Rgba);
+        let different = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, pixel)| {
+                let start = 4 * (i / frame.width as usize) * frame.width as usize;
+                pixel[..3] != data[start..start + 3]
+            })
+            .count();
+        assert!(different > 1000, "空图 {}", view["title"]);
+        pixels.push(data);
+    }
+    assert_eq!(views[0]["style"], "accentModel");
+    assert_eq!(views[3]["style"], "whiteModel");
+    assert_eq!(views[4]["style"], "whiteModel");
+    assert_eq!(views[5]["context"], json!(["2/4"]));
+    assert_eq!(views[5]["anchors"][0]["occurrence"], "2/5");
+    for i in [1, 4] {
+        assert_eq!(views[i]["section"]["normal"], json!([0., 0., 1.]));
+        let z = views[i]["anchors"][0]["point"][2]
+            .as_f64()
+            .ok_or("cap anchor")?;
+        assert!((z - 15.).abs() < 1e-6, "{z}");
+    }
+    assert!(views[2].get("section").is_none());
+    assert_eq!(views[2]["sha256"], views[0]["sha256"]);
+    assert!(pixels[0] != pixels[1]);
+    let yellow = |data: &[u8]| {
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0].saturating_sub(p[2]) > 50)
+            .count()
+    };
+    assert!(yellow(&pixels[0]) > 1000);
+    assert_eq!(yellow(&pixels[3]), 0);
+    for (name, snapshot, index) in [("cut", cut, 1), ("white", white, 3)] {
+        let single = sop_server::plan_bom_view(&store, &id, &serde_json::from_value(snapshot)?)?;
+        let actual = export(single, &dir.path().join(name))?;
+        assert_eq!(actual["views"][0]["sha256"], views[index]["sha256"]);
+    }
+    let mut invalid = plan.clone();
+    invalid["views"][5]["context"] = json!([]);
+    let refused = dir.path().join("changed");
+    let error = export(invalid, &refused).err().ok_or("未发现参照变化")?;
+    assert!(error.to_string().contains("第 6 张图「另一处」"), "{error}");
+    assert!(!refused.exists());
+    let mut invisible = plan;
+    invisible["views"][1]["section"]["origin"] = json!([0, 0, -10]);
+    let refused = dir.path().join("partial");
+    let error = export(invisible, &refused)
+        .err()
+        .ok_or("不能发布残缺图单")?;
+    assert!(error.to_string().contains("第 2 张图「剖面」"), "{error}");
+    assert!(!refused.exists());
+    Ok(())
 }
 
 /// 双圆柱公开样本、合成工序和真实 BIFF8 物料工作簿；不依赖私有生产资料。

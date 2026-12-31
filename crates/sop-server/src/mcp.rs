@@ -485,7 +485,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_bom_export",
         access: Access::Main,
-        description: "按图单一次出 1 至 16 张装配图，用于给一道工序配整套图：整机定位、单件、局部装配、装配关系、预制组件、爆炸分解和防错细节。每张图按生产 BOM 行号选件，同款多件时用 occurrences 指定同一安装位的那几件，参照件放 context。先核对整份图单，任一行没对上、实例不属于该行时整份拒绝，不出图。通过后在后台逐张出图，不受 30 秒限制，返回 jobId；收到完成通知后用 render_status 按 next 分页取回图片、risks 和 reuse，逐张核图，只重出不合格的。图归档到对话，不挂工序；合格的图用它的 reuse 补 slot 调 render 挂到工序页。",
+        description: "按图单一次出 1 至 16 张装配图，用于给一道工序配整套图：整机定位、单件、局部装配、装配关系、预制组件、爆炸分解和防错细节。每张图按生产 BOM 行号选件，同款多件时用 occurrences 指定同一安装位的那几件，参照件放 context。先核对整份图单，任一行没对上、实例不属于该行时整份拒绝，不出图。通过后在后台逐张出图，不受 30 秒限制，返回 jobId；收到完成通知后用 render_status 按 next 分页取回图片、risks 和 reuse，逐张核图。手写图单可只重交不合格的图，查看器图单须保留 source 和全部 viewer 视图，按原顺序整份重交。图归档到对话，不挂工序；合格的图用它的 reuse 补 slot 调 render 挂到工序页。",
     },
     ToolDef {
         name: "assembly_materials",
@@ -684,7 +684,7 @@ fn view_schema() -> Value {
                 "target": {"type":"array", "items":{"type":"number"},"minItems":3,"maxItems":3,"description":"画面中心，STEP 世界坐标，单位毫米。须同时指定 direction 或 viewDirection。"},
                 "distance": {"type":"number","exclusiveMinimum":0,"description":"相机到中心的距离，单位毫米。正交视口高度为距离的 0.8 倍。"},
             }), &["target", "distance"]),
-            "viewDirection": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "观察方向：世界坐标（Z 轴朝上）中从相机指向目标的方向。一般不填；填了 side 只能为 front，不能和 section 同时给"},
+            "viewDirection": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "观察方向：世界坐标（Z 轴朝上）中从相机指向目标的方向。指定后 side 只能为 front。与 section 同用时保持此视线"},
         }),
         &["purpose", "focus", "slot", "intent", "side"],
     )

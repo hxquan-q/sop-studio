@@ -208,7 +208,7 @@ pub struct ViewRequest {
     /// 剖开后出图，锚点只取保留一侧的命中。
     pub section: Option<SectionPlane>,
     /// 观察方向：世界坐标（Z 轴朝上）中从相机指向目标的方向，按单位向量使用。给了就沿它看，
-    /// roll 为 0，不换备选视角；只配正面图，不能和剖视图同时用。
+    /// roll 为 0，只配正面图。剖切时也保留该视线，不切换到备选视角。
     pub view_direction: Option<[f64; 3]>,
     /// 固定方向下的取景中心与距离；省略时按装配范围自动取景。
     pub framing: Option<sop_model::Framing>,
