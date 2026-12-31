@@ -1,9 +1,9 @@
 {
   "name": "solidcraft-cli",
   "version": "0.77.0",
-  "upstream": "616d65d261128fa7728858e26d43c2dd2ef01381",
-  "sourceTree": "7d947dde911edcc8b67d415f405908ce2a2184cc",
-  "sha256": "4d90db1f591217ecbecc3d748d6223268506b281dacfb2c4eaeb664a2c669e58",
+  "upstream": "db71de35801b18989e2b1f19a34b53737fb4b05d",
+  "sourceTree": "20cbca1313d7d8f4f126a7fc5d74e3f0efd1d74a",
+  "sha256": "638256aba5318a5e0102a4e9810408e2560aa53e9641ab063cf87deb2cea048d",
   "commands": [
     { "command": "component.list", "params": {} },
     { "command": "sop.export_preview", "params": { "out_dir": "preview" } }

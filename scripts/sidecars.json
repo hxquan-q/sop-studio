@@ -5,11 +5,11 @@
       "version": "0.77.0",
       "archive": {
         "url": "https://github.com/hxquan-q/sop/releases/download/v0.77.0-sidecar/solidcraft-cli-0.77.0-windows-x64.zip",
-        "sha256": "b1d8c4702068c57a6c60c370d3a269de169c0994b963bd34aeb7340af7c6a87b"
+        "sha256": "8f73c58e5528118d24d7d51341072b59daaca441a25cd6a212a1d765de200f62"
       },
       "exe": {
         "path": "solidcraft-cli-0.77.0-windows-x64/solidcraft-cli.exe",
-        "sha256": "4d90db1f591217ecbecc3d748d6223268506b281dacfb2c4eaeb664a2c669e58"
+        "sha256": "638256aba5318a5e0102a4e9810408e2560aa53e9641ab063cf87deb2cea048d"
       },
       "licenses": [
         "solidcraft-cli-0.77.0-windows-x64/LICENSE-MIT",

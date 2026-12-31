@@ -91,84 +91,339 @@ impl<T> NativeManifest<T> {
             return Err(RenderError::Protocol("不支持的实体清单版本或单位".into()));
         }
         for note in self.warnings {
-            // sc/v1 的 warnings 没有分类。已补缝是成功修复，其他诊断不能掩盖缺件。
-            if !seam_repair(&note) {
+            // sc/v1 的 warnings 没有分类。已补缝与空文本属性跳过不造成缺件，其他诊断不能掩盖缺件。
+            if !informational_note(&note) {
                 return Err(RenderError::Invalid(format!("实体清单需要复核，{note}")));
             }
-            eprintln!("SolidCraft 已补齐曲面缝边，{note}");
+            eprintln!("SolidCraft 导入注记，{note}");
         }
         Ok(self.leaves)
     }
 }
 
-fn seam_repair(note: &str) -> bool {
-    let Some((feature, details)) = note
+fn informational_note(note: &str) -> bool {
+    let Some((feature, mut rest)) = note
         .strip_prefix("feature ")
         .and_then(|s| s.split_once(": "))
     else {
         return false;
     };
-    feature.parse::<u64>().is_ok() && details.split("; ").all(repaired_body)
+    if !is_canonical_u64(feature) {
+        return false;
+    }
+    if is_smlib_needs_repair_note(rest) {
+        return true;
+    }
+    loop {
+        let Some(after) = consume_informational_detail(rest) else {
+            return false;
+        };
+        if after.is_empty() {
+            return true;
+        }
+        let Some(next) = after.strip_prefix("; ") else {
+            return false;
+        };
+        rest = next;
+    }
 }
 
-fn repaired_body(detail: &str) -> bool {
-    // 相同的 STEP 诊断可能合成一条并带次数。
-    let detail = match detail.strip_suffix(')').and_then(|s| s.rsplit_once(" (×")) {
-        Some((text, repeat))
-            if repeat
-                .parse::<usize>()
-                .is_ok_and(|n| n > 1 && n.to_string() == repeat) =>
-        {
-            text
-        }
-        _ => detail,
-    };
-    let Some(body) = detail.strip_prefix("solid ") else {
+fn is_canonical_u64(text: &str) -> bool {
+    text.parse::<u64>()
+        .is_ok_and(|value| value.to_string() == text)
+}
+
+fn is_canonical_positive(text: &str, min: usize) -> bool {
+    text.parse::<usize>()
+        .is_ok_and(|value| value >= min && value.to_string() == text)
+}
+
+fn is_positive_finite(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(['+', '-'])
+        && text.bytes().all(|b| !b.is_ascii_whitespace())
+        && text.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+}
+
+fn is_finite_coord(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| !b.is_ascii_whitespace())
+        && text.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn consume_point3(rest: &str) -> Option<&str> {
+    let inner = rest.strip_prefix('(')?;
+    let (coords, tail) = inner.split_once(')')?;
+    let mut parts = coords.split(", ");
+    let x = parts.next()?;
+    let y = parts.next()?;
+    let z = parts.next()?;
+    (parts.next().is_none() && is_finite_coord(x) && is_finite_coord(y) && is_finite_coord(z))
+        .then_some(tail)
+}
+
+fn consume_solid_label(rest: &str) -> Option<&str> {
+    let after = rest.strip_prefix("solid ")?;
+    if let Some(digits) = after.strip_prefix('#') {
+        let (id, tail) = digits.split_once(": ")?;
+        is_canonical_u64(id).then_some(tail)
+    } else {
+        let quoted = after.strip_prefix('\'')?;
+        let (name, tail) = quoted.split_once("': ")?;
+        (!name.contains(['\n', '\r', '\''])).then_some(tail)
+    }
+}
+
+fn is_smlib_test_entry(entry: &str) -> bool {
+    const REBUILD_FACES: &str = "its edges lie too far off their faces: in the program that made the file, rebuild the faces there so that they meet, then export it again";
+    if entry == REBUILD_FACES {
+        return true;
+    }
+    let Some(after_sm) = entry.strip_prefix("Sm") else {
         return false;
     };
-    let Some((label, count)) = body
-        .strip_suffix(" seam edges added to faces that wind around their surface")
-        .and_then(|s| s.rsplit_once(": "))
+    let Some((module, rest)) = after_sm.split_once("::Test #") else {
+        return false;
+    };
+    if module.is_empty() || !module.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let Some((num, desc)) = rest.split_once(' ') else {
+        return false;
+    };
+    is_canonical_u64(num)
+        && !desc.is_empty()
+        && !desc.contains(['\n', '\r'])
+        && !desc.contains("(+")
+}
+
+fn is_smlib_needs_repair_note(rest: &str) -> bool {
+    // SMLib 建模检查失败仅影响后续布尔建模修改，实体与全部面均已完整导入且可精确渲染。
+    let rest = match rest.strip_suffix(')').and_then(|s| s.rsplit_once(" (×")) {
+        Some((body, repeat)) if is_canonical_positive(repeat, 2) => body,
+        _ => rest,
+    };
+    let Some(after_label) = consume_solid_label(rest) else {
+        return false;
+    };
+    let Some(after_prefix) = after_label
+        .strip_prefix("needs repair before it can be modelled: SMLib's check fails it: ")
     else {
         return false;
     };
-    let numbered = label
-        .strip_prefix('#')
-        .is_some_and(|id| id.parse::<u64>().is_ok());
-    let named = label
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .is_some_and(|s| !s.contains(['\n', '\r', '\'']));
-    (numbered || named) && count.parse::<usize>().is_ok_and(|n| n > 0)
+    let Some((count_str, after_count)) = after_prefix.split_once(' ') else {
+        return false;
+    };
+    if !is_canonical_positive(count_str, 1) {
+        return false;
+    }
+    let Some(tests) = after_count
+        .strip_prefix("failed tests: ")
+        .or_else(|| after_count.strip_prefix("failed test: "))
+    else {
+        return false;
+    };
+    let mut segments = tests.split("; ");
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    is_smlib_test_entry(first) && segments.all(is_smlib_test_entry)
+}
+
+fn consume_repeat(rest: &str) -> Option<&str> {
+    if let Some(after) = rest.strip_prefix(" (×") {
+        let (repeat, tail) = after.split_once(')')?;
+        is_canonical_positive(repeat, 2).then_some(tail)
+    } else {
+        Some(rest)
+    }
+}
+
+fn consume_repaired_body_detail(after_label: &str) -> Option<&str> {
+    if let Some(tail) = after_label.strip_prefix("solid turned outward: its shells faced inward") {
+        return Some(tail);
+    }
+    if let Some(after_stated) = after_label.strip_prefix("the file states a tolerance of ") {
+        let (stated, tail) = after_stated.split_once(" mm, but the part has ")?;
+        if !is_positive_finite(stated) {
+            return None;
+        }
+        let (what_and_size, after_colon) = tail.split_once(": read at ")?;
+        if what_and_size.contains(['\n', '\r', ';']) || what_and_size.contains("(+") {
+            return None;
+        }
+        let smallest = what_and_size.strip_suffix(" mm")?.rsplit_once(' ')?.1;
+        if !is_positive_finite(smallest) {
+            return None;
+        }
+        let (fine, rest) = after_colon.split_once(" mm")?;
+        return is_positive_finite(fine).then_some(rest);
+    }
+    let (count, after_count) = after_label.split_once(' ')?;
+    if !is_canonical_positive(count, 1) {
+        return None;
+    }
+    for fixed in [
+        "seam edges added to faces that wind around their surface",
+        "spline faces kept to the piece of their surface between creases beyond them",
+        "spline patches continued past their knot range to their faces' trims",
+        "closed spline patches started elsewhere, off the face across their seam",
+        "edges the file writes twice (two edges on the same vertices and one curve, each used by one face) made one",
+        "edges split where they pass through a face's pole",
+        "faces turned over: their loops disagree with their same_sense",
+        "inner loops written the way their outer loop runs turned round",
+    ] {
+        if let Some(tail) = after_count.strip_prefix(fixed) {
+            return Some(tail);
+        }
+    }
+    if let Some(after) =
+        after_count.strip_prefix("sides of spline surfaces that close to a point within ")
+    {
+        let (tol, tail) =
+            after.split_once(" mm made exact poles (their control points made one)")?;
+        return is_positive_finite(tol).then_some(tail);
+    }
+    if let Some(after) = after_count.strip_prefix(
+        "control points of spline curves and surfaces whose polygon turned back on itself by less than ",
+    ) {
+        let (tol, tail) = after.split_once(" mm moved to take the turn out")?;
+        return is_positive_finite(tol).then_some(tail);
+    }
+    if let Some(after) = after_count.strip_prefix("spline surfaces whose ends meet within ") {
+        let (tol, tail) =
+            after.split_once(" mm closed on themselves (their end control lines made one)")?;
+        return is_positive_finite(tol).then_some(tail);
+    }
+    if let Some(after) = after_count.strip_prefix("edges lie off their faces' surfaces (up to ") {
+        let (gap, tail) = after.split_once(" mm")?;
+        if !is_positive_finite(gap) {
+            return None;
+        }
+        let tail = if let Some(after_edge) = tail.strip_prefix(", the edge from ") {
+            let after_a = consume_point3(after_edge)?;
+            let after_to = after_a.strip_prefix(" to ")?;
+            consume_point3(after_to)?
+        } else {
+            tail
+        };
+        return tail.strip_prefix("): their tolerances cover the gaps");
+    }
+    None
+}
+
+fn consume_informational_detail(rest: &str) -> Option<&str> {
+    if let Some(after) = rest.strip_prefix("property `") {
+        let (name, tail) = after.split_once('`')?;
+        if name.contains(['\n', '\r']) {
+            return None;
+        }
+        let tail = tail
+            .strip_prefix(" has no text value; skipped")
+            .or_else(|| tail.strip_prefix(" names no product; skipped"))?;
+        return consume_repeat(tail);
+    }
+    if let Some(after_label) = consume_solid_label(rest) {
+        let tail = consume_repaired_body_detail(after_label)?;
+        return consume_repeat(tail);
+    }
+    None
 }
 
 #[test]
 fn only_completed_seam_repairs_are_informational() {
-    assert!(seam_repair(
+    assert!(informational_note(
         "feature 6: solid #73: 1 seam edges added to faces that wind around their surface"
     ));
-    assert!(seam_repair(
+    assert!(informational_note(
         "feature 7: solid 'Pin': 2 seam edges added to faces that wind around their surface"
     ));
-    assert!(!seam_repair(
+    assert!(!informational_note(
         "feature 6: solid #73: missing face: 1 seam edges added to faces that wind around their surface"
     ));
-    assert!(!seam_repair("feature 7: solid #28: face missing"));
+    assert!(!informational_note("feature 7: solid #28: face missing"));
     let seam = "1 seam edges added to faces that wind around their surface";
-    assert!(seam_repair(&format!(
+    assert!(informational_note(&format!(
         "feature 7: solid 'Pin': {seam} (×2); solid #28: {seam} (×13)"
     )));
-    assert!(!seam_repair(&format!("feature 7: solid #28: {seam} (×0)")));
-    assert!(!seam_repair("feature 7: solid 'Pin': face missing (×2)"));
-    assert!(seam_repair(&format!(
+    assert!(!informational_note(&format!(
+        "feature 7: solid #28: {seam} (×0)"
+    )));
+    assert!(!informational_note(
+        "feature 7: solid 'Pin': face missing (×2)"
+    ));
+    assert!(informational_note(&format!(
         "feature 7: solid 'Pin': {seam}; solid #28: {seam}"
     )));
-    assert!(!seam_repair(&format!(
+    assert!(!informational_note(&format!(
         "feature 7: solid 'Pin': {seam}; solid #28: missing face"
     )));
-    assert!(!seam_repair(&format!(
+    assert!(!informational_note(&format!(
         "feature 7: solid #28: missing face; solid 'Pin': {seam}"
     )));
+    assert!(informational_note(
+        "feature 1215: property `AG` has no text value; skipped (×2)"
+    ));
+    assert!(informational_note(
+        "feature 1215: property `AG` has no text value; skipped (×2); property `AREA` has no text value; skipped (×20); property `CAREA` has no text value; skipped (×14)"
+    ));
+    assert!(informational_note(
+        "feature 12: property `NOTE` names no product; skipped"
+    ));
+    assert!(!informational_note(
+        "feature 1215: property `AG` has no text value; skipped (×2); property `AREA` has no text value; skipped (×20); property `CAREA` has no text value; skipped (×14) (+43 more)"
+    ));
+    assert!(!informational_note(
+        "feature 1215: property `AG` has no text value; skipped (+43 more)"
+    ));
+    assert!(!informational_note(
+        "feature 1215: solid 'Lid': imported as surfaces: the outer shell is not closed"
+    ));
+    assert!(!informational_note(
+        "feature +1: solid #73: 1 seam edges added to faces that wind around their surface"
+    ));
+    assert!(!informational_note(
+        "feature 1: solid #+73: 1 seam edges added to faces that wind around their surface"
+    ));
+    assert!(!informational_note(
+        "feature 1: solid #73: 01 seam edges added to faces that wind around their surface"
+    ));
+    assert!(informational_note(
+        "feature 1215: solid #735152: 1 sides of spline surfaces that close to a point within 0.017654785482502433 mm made exact poles (their control points made one)"
+    ));
+    assert!(informational_note(
+        "feature 1215: solid #735152: 2 control points of spline curves and surfaces whose polygon turned back on itself by less than 0.017654785482502433 mm moved to take the turn out"
+    ));
+    assert!(informational_note(
+        "feature 1215: solid #735152: 2 spline faces kept to the piece of their surface between creases beyond them"
+    ));
+    assert!(informational_note(
+        "feature 1215: solid #735152: 2 spline patches continued past their knot range to their faces' trims"
+    ));
+    assert!(informational_note(
+        "feature 1215: solid #735152: 504 edges lie off their faces' surfaces (up to 2.096e-1 mm, the edge from (38.007, -178.757, 8.854) to (36.676, -179.557, 8.858)): their tolerances cover the gaps"
+    ));
+    assert!(informational_note(
+        "feature 1215: solid #735152: the file states a tolerance of 0.0666880920426 mm, but the part has edges as short as 7.062e-2 mm: read at 1.765e-2 mm"
+    ));
+    assert!(informational_note(
+        "feature 1215: solid 'Bracket': needs repair before it can be modelled: SMLib's check fails it: 2 failed tests: SmTrimmingTools::Test #3 Loop Orientation: bad orientation; SmBrep::Test #61 Valid: Bad Edge (×4)"
+    ));
+    assert!(informational_note(
+        "feature 1215: solid 'Screw': needs repair before it can be modelled: SMLib's check fails it: 1 failed test: SmFace::Test #32 Face has Coincident Vertices (×33)"
+    ));
+    assert!(!informational_note(
+        "feature 1215: solid 'Bracket': needs repair before it can be modelled: SMLib's check fails it: 1 failed test: SmFace::Test #32 Face has Coincident Vertices; solid #28: missing face"
+    ));
+    assert!(!informational_note(
+        "feature 1215: solid 'Bracket': needs repair before it can be modelled: SMLib's check fails it: 1 failed test: SmFace::Test #32 (+2 more)"
+    ));
+    assert!(!informational_note(
+        "feature 1215: solid 'Bracket': not imported: failed to read"
+    ));
+    assert!(!informational_note(
+        "feature 1215: solid #735152: face #12 not imported: left out"
+    ));
 }
 
 /// 需要突出显示并加标注的装配实例。

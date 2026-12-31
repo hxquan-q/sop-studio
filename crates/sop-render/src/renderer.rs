@@ -62,6 +62,33 @@ const FILL_DETAIL: f64 = 0.84;
 /// 带参照件的局部图只取焦点件周围一块：各方向外扩焦点件与参照件整体对角线的这个比例，
 /// 焦点件很小时外扩不超过焦点件自身对角线，特写才放得大。
 const LOCAL_MARGIN: f64 = 0.04;
+/// 着色对照的整体与焦点对角线超过该倍率时，改为焦点及其装入座的邻域取景，避免小零件缩成像素点。
+const ACCENT_WHOLE_RATIO: f64 = 2.5;
+
+/// 决定隔离局部图的自动取景范围：
+/// 尺度相当的着色对照看全焦点与参照；大参照配小焦点或爆炸图改为焦点及其装入座的邻域。
+fn local_framing_bounds(
+    purpose: ViewPurpose,
+    style: Option<RenderStyle>,
+    has_explode: bool,
+    focused: Bounds,
+    whole: Bounds,
+    seats: Option<Bounds>,
+) -> Bounds {
+    if purpose != ViewPurpose::LocalAssembly {
+        return whole;
+    }
+    let around = seats.map_or(focused, |seat| seat.union(focused));
+    let span = whole.union(around);
+    let keep_whole = style == Some(RenderStyle::AccentModel)
+        && !has_explode
+        && span.diag() <= around.diag() * ACCENT_WHOLE_RATIO;
+    if keep_whole {
+        span
+    } else {
+        around.neighborhood(span, LOCAL_MARGIN)
+    }
+}
 
 /// 96 dpi 下一个像素对应的 EMU；出图按两倍分辨率。
 const EMU_PER_PIXEL: f64 = 9525.0;
@@ -525,15 +552,15 @@ impl Renderer {
             if is_detail {
                 // 细节放大图只按焦点件包围盒取景，直接拉近放大到安装局部/预制件。
                 Some(focused)
-            } else if request.purpose == ViewPurpose::LocalAssembly
-                && request.style != Some(RenderStyle::AccentModel)
-            {
-                // 参照件（常是整块腔体）只用来交代位置，取景只取焦点件及其装入位置周围一块。
-                let around = seats.map_or(focused, |seat| seat.union(focused));
-                Some(around.neighborhood(whole.union(around), LOCAL_MARGIN))
             } else {
-                // 着色对照、逐孔位和接线图需要同时看全焦点件与参照件。
-                Some(whole)
+                Some(local_framing_bounds(
+                    request.purpose,
+                    request.style,
+                    request.explode.is_some(),
+                    focused,
+                    whole,
+                    seats,
+                ))
             }
         } else {
             None
@@ -4680,5 +4707,62 @@ mod tests {
         drop(state);
         assert!(!renderer.is_broken());
         Ok(())
+    }
+
+    #[test]
+    fn accent_model_zooms_to_focus_neighborhood_when_reference_dwarfs_focus() {
+        let screw = Bounds {
+            min: [240.0, 40.0, 0.0],
+            max: [246.0, 46.0, 10.0],
+        };
+        let long_plate = Bounds {
+            min: [0.0, 0.0, -5.0],
+            max: [300.0, 80.0, 10.0],
+        };
+        let close = local_framing_bounds(
+            ViewPurpose::LocalAssembly,
+            Some(RenderStyle::AccentModel),
+            false,
+            screw,
+            long_plate,
+            None,
+        );
+        assert!(close.diag() < long_plate.diag() * 0.25, "{close:?}");
+        assert_eq!(close, screw.neighborhood(long_plate, LOCAL_MARGIN));
+
+        let moved = screw.shifted([0.0, 0.0, 15.0]);
+        let exploded = local_framing_bounds(
+            ViewPurpose::LocalAssembly,
+            Some(RenderStyle::AccentModel),
+            true,
+            moved,
+            long_plate.union(moved),
+            Some(screw),
+        );
+        assert!(exploded.diag() < long_plate.diag() * 0.4, "{exploded:?}");
+        assert_eq!(
+            exploded,
+            screw
+                .union(moved)
+                .neighborhood(long_plate.union(moved), LOCAL_MARGIN)
+        );
+
+        let bracket = Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [100.0, 80.0, 40.0],
+        };
+        let pair = Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [180.0, 100.0, 50.0],
+        };
+        let whole = local_framing_bounds(
+            ViewPurpose::LocalAssembly,
+            Some(RenderStyle::AccentModel),
+            false,
+            bracket,
+            pair,
+            None,
+        );
+        assert_eq!(whole, pair);
     }
 }
