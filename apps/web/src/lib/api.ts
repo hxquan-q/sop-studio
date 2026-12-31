@@ -32,6 +32,11 @@ import type { SignRequest } from "../model/SignRequest";
 import type { TemplateReplace } from "../model/TemplateReplace";
 import type { TemplateShapes } from "../model/TemplateShapes";
 import type { ViewOrder } from "../model/ViewOrder";
+import type { ViewerBlockBook } from "../model/ViewerBlockBook";
+import type { ViewerBlocksView } from "../model/ViewerBlocksView";
+import type { ViewerImport } from "../model/ViewerImport";
+import type { ViewerReviewFile } from "../model/ViewerReviewFile";
+import type { ViewerReviewImportReport } from "../model/ViewerReviewImportReport";
 import type { WorkbookRecognition } from "../model/WorkbookRecognition";
 
 export class ApiError extends Error {
@@ -57,7 +62,16 @@ async function fetchOk(path: string, init?: RequestInit): Promise<Response> {
     throw new Error("无法连接 SOP Studio，请检查服务是否已启动");
   }
   if (!response.ok) {
-    const problem: ErrorBody | null = await response.json().catch(() => null);
+    const body = await response.text().catch(() => "");
+    let problem: ErrorBody | null = null;
+    try {
+      problem = JSON.parse(body);
+    } catch {
+      // Axum 在进入处理函数之前拒绝无效 JSON 或超限请求时返回纯文本。
+      if (body.trim() && response.headers.get("content-type")?.startsWith("text/plain")) {
+        throw new ApiError(body, response.status);
+      }
+    }
     throw new ApiError(problem?.error || `请求失败（${response.status}）`, response.status,
       typeof problem?.code === "string" ? problem.code : undefined);
   }
@@ -151,6 +165,26 @@ export function decideBomLine(projectId: string, bomRow: number, decision: BomRe
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(decision),
   });
+}
+
+export function importViewerReviews(projectId: string, payload: ViewerImport<ViewerReviewFile>) {
+  return request<ViewerReviewImportReport>(`${projectPath(projectId)}/bom-reviews/import-viewer`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function importViewerBlocks(projectId: string, payload: ViewerImport<ViewerBlockBook>) {
+  return request<ViewerBlocksView>(`${projectPath(projectId)}/viewer-blocks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getViewerBlocks(projectId: string, signal?: AbortSignal) {
+  return request<ViewerBlocksView>(`${projectPath(projectId)}/viewer-blocks`, { signal });
 }
 
 export function uploadToFolder(projectId: string, files: readonly File[]) {

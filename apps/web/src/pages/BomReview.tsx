@@ -1,18 +1,17 @@
 import { ChevronDown, RotateCcw, Search } from "lucide-react";
-import { type ReactNode, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Label } from "@/components/ui/label";
-import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { WorkbenchState, WorkbenchStatus } from "@/components/workbench";
-import { ApiError, decideBomLine, errorText, getBomReviews } from "@/lib/api";
-import { announceWrites, engineerName, rememberEngineer } from "@/lib/chat";
+import { ApiError, decideBomLine, errorText, getBomReviews, importViewerReviews } from "@/lib/api";
+import { announceWrites, rememberEngineer } from "@/lib/chat";
 import { formatDateTime, formatQuantity } from "@/lib/labels";
-import { useResource } from "@/lib/useResource";
 import type { BomCandidateGroup } from "@/model/BomCandidateGroup";
 import type { BomDifference } from "@/model/BomDifference";
 import type { BomDifferenceField } from "@/model/BomDifferenceField";
@@ -23,6 +22,7 @@ import type { BomReviewVerdict } from "@/model/BomReviewVerdict";
 import type { IngestRecord } from "@/model/IngestRecord";
 import { BomCandidateDialog } from "./BomCandidateDialog";
 import { alertClass } from "./operation/form";
+import { useViewerData, useViewerImport } from "./useViewerImport";
 
 const PAGE_SIZE = 10;
 
@@ -54,11 +54,7 @@ function groupOf(state: BomMatchState): GroupId {
 
 /** 生产 BOM 逐行与图纸的对照。`ingest` 随项目重读而更新，借此重读对照结果。 */
 export function BomReview({ projectId, ingest, disabled }: { projectId: string; ingest: IngestRecord; disabled: boolean }) {
-  const load = useCallback((signal: AbortSignal) => getBomReviews(projectId, signal), [projectId, ingest]);
-  const { result, retry, refresh } = useResource(load);
-  // 裁定返回的新表先顶上，直到下一次重读。
-  const [decided, setDecided] = useState<{ over: typeof result; report: BomReviewReport }>();
-  const report = result.status !== "ready" ? undefined : decided?.over === result ? decided.report : result.data;
+  const { result, retry, refresh, accept } = useViewerData(projectId, ingest, getBomReviews);
 
   if (result.status === "loading") {
     return <p role="status" className="flex items-center gap-2 border-t px-4 py-3 text-xs text-muted-foreground">
@@ -71,9 +67,9 @@ export function BomReview({ projectId, ingest, disabled }: { projectId: string; 
       <Button type="button" size="sm" variant="outline" onClick={retry}><RotateCcw data-icon="inline-start" />重新读取</Button>
     </div>;
   }
-  if (!report) return null;
-  return <ReviewPanel projectId={projectId} report={report} disabled={disabled} refresh={refresh}
-    decided={(next) => setDecided({ over: result, report: next })} />;
+  if (!result.data) return null;
+  return <ReviewPanel key={projectId} projectId={projectId} report={result.data} disabled={disabled} refresh={refresh}
+    decided={accept} />;
 }
 
 function ReviewPanel({ projectId, report, disabled, refresh, decided }: {
@@ -83,7 +79,6 @@ function ReviewPanel({ projectId, report, disabled, refresh, decided }: {
   refresh: () => void;
   decided: (report: BomReviewReport) => void;
 }) {
-  const id = useId();
   const counts = { matched: 0, needsReview: 0, notFound: 0 };
   for (const row of report.rows) counts[groupOf(row.state)] += 1;
   const [open, setOpen] = useState(counts.needsReview > 0);
@@ -92,8 +87,19 @@ function ReviewPanel({ projectId, report, disabled, refresh, decided }: {
   const [kept, setKept] = useState<readonly number[]>([]);
   const [search, setSearch] = useState("");
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const [by, setBy] = useState(engineerName);
-  const signer = useRef<HTMLInputElement>(null);
+  const [deciding, setDeciding] = useState(false);
+  const upload = useViewerImport({
+    projectId, disabled: disabled || deciding, action: "导入核对", signerLabel: "复核人", fileLabel: "查看器核对记录",
+    submit: importViewerReviews,
+    imported: ({ confirmed, claimed, matched, skipped, report: next }, file) => {
+      const affected = new Set(file.decisions.map((decision) => decision.bom_row));
+      const previous = report.rows.filter((row) => groupOf(row.state) === group && affected.has(row.bomRow));
+      setKept((all) => [...all, ...previous.map((row) => row.bomRow)]);
+      decided(next);
+      announceWrites([]);
+      toast.success(`已确认 ${confirmed}、人工指定 ${claimed}、已匹配 ${matched}、跳过 ${skipped}`);
+    },
+  });
 
   const needle = search.trim().toLocaleLowerCase();
   const rows = report.rows.filter((row) => (groupOf(row.state) === group || kept.includes(row.bomRow)) && (!needle
@@ -101,14 +107,18 @@ function ReviewPanel({ projectId, report, disabled, refresh, decided }: {
 
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="group/bom border-t">
-      <CollapsibleTrigger asChild>
-        <Button variant="ghost" className="w-full justify-start gap-2 rounded-none px-4">
-          <span>BOM 复核</span>
-          <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{report.rows.length}</span>
-          {counts.needsReview > 0 && <WorkbenchStatus tone="warning">需复核 {counts.needsReview}</WorkbenchStatus>}
-          <ChevronDown className="ml-auto transition-transform duration-150 group-data-[state=open]/bom:rotate-180" data-icon="inline-end" />
-        </Button>
-      </CollapsibleTrigger>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2">
+        <CollapsibleTrigger asChild>
+          <Button type="button" variant="ghost" size="sm" className="-ml-2 gap-2 font-semibold">
+            <span>BOM 复核</span>
+            <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{report.rows.length}</span>
+            {counts.needsReview > 0 && <WorkbenchStatus tone="warning">需复核 {counts.needsReview}</WorkbenchStatus>}
+            <ChevronDown className="transition-transform duration-150 group-data-[state=open]/bom:rotate-180" data-icon="inline-end" />
+          </Button>
+        </CollapsibleTrigger>
+        {upload.controls}
+      </div>
+      {upload.alert && <div className="px-4 pb-2">{upload.alert}</div>}
       <CollapsibleContent>
         <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 border-t bg-muted/35 px-4 py-2">
           <ToggleGroup type="single" aria-label="按对照结果筛选" size="sm" spacing={0} value={group} className="flex-wrap gap-0.5"
@@ -123,22 +133,16 @@ function ReviewPanel({ projectId, report, disabled, refresh, decided }: {
               {label} <span className="opacity-70 tabular-nums">{counts[value]}</span>
             </ToggleGroupItem>)}
           </ToggleGroup>
-          <div className="flex min-w-0 flex-1 basis-80 flex-wrap items-center gap-2">
-            <InputGroup className="h-7 min-w-36 flex-1">
-              <InputGroupAddon><Search aria-hidden="true" /></InputGroupAddon>
-              <InputGroupInput aria-label="按行号、料号、图号或名称查找" placeholder="行号、料号、图号或名称" value={search}
-                onChange={(event) => { setSearch(event.target.value); setLimit(PAGE_SIZE); }} />
-            </InputGroup>
-            <div className="flex items-center gap-2">
-              <Label htmlFor={`${id}-by`} className="shrink-0 text-xs text-muted-foreground">复核人</Label>
-              <Input id={`${id}-by`} ref={signer} value={by} autoComplete="name" className="h-7 w-28"
-                onChange={(event) => setBy(event.target.value)} />
-            </div>
-          </div>
+          <InputGroup className="ml-auto h-7 min-w-36 max-w-72 flex-1 basis-40">
+            <InputGroupAddon><Search aria-hidden="true" /></InputGroupAddon>
+            <InputGroupInput aria-label="按行号、料号、图号或名称查找" placeholder="行号、料号、图号或名称" value={search}
+              onChange={(event) => { setSearch(event.target.value); setLimit(PAGE_SIZE); }} />
+          </InputGroup>
         </div>
         {rows.length > 0 ? <ul aria-label="BOM 对照" className="divide-y border-t">
           {rows.slice(0, limit).map((row) => <ReviewRow key={row.bomRow} projectId={projectId} stepSha256={report.stepSha256}
-            row={row} by={by} disabled={disabled} needSigner={() => signer.current?.focus()} refresh={refresh}
+            row={row} by={upload.by} disabled={disabled || upload.busy || deciding} needSigner={upload.needSigner} refresh={refresh}
+            setDeciding={setDeciding}
             decided={(next) => { setKept((all) => [...all, row.bomRow]); decided(next); }}
             failed={() => setKept((all) => [...all, row.bomRow])} />)}
         </ul> : <WorkbenchState kind="empty" className="border-t" title={needle ? "没有匹配的 BOM 行" : `没有${groups.find((item) => item.id === group)?.label}的 BOM 行`} />}
@@ -150,7 +154,7 @@ function ReviewPanel({ projectId, report, disabled, refresh, decided }: {
   );
 }
 
-function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refresh, decided, failed }: {
+function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refresh, decided, failed, setDeciding }: {
   projectId: string;
   stepSha256: string;
   row: BomLineReview;
@@ -160,6 +164,7 @@ function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refre
   refresh: () => void;
   decided: (report: BomReviewReport) => void;
   failed: () => void;
+  setDeciding: (busy: boolean) => void;
 }) {
   const id = useId();
   const item = useRef<HTMLLIElement>(null);
@@ -190,6 +195,7 @@ function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refre
       return;
     }
     setPending(verdict);
+    setDeciding(true);
     setError("");
     try {
       const report = await decideBomLine(projectId, row.bomRow, {
@@ -210,6 +216,7 @@ function ReviewRow({ projectId, stepSha256, row, by, disabled, needSigner, refre
       if (failure instanceof ApiError && failure.status === 409) refresh();
     } finally {
       setPending(undefined);
+      setDeciding(false);
     }
   }
 
