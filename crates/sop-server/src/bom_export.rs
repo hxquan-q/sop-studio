@@ -6,6 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sop_model::{
     ArtifactKind, BomExportKind as Kind, BomExportPlan, BomExportSource, BomExportView,
@@ -26,6 +27,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// 包围盒相距超过它（毫米）的零件不算挨着。
 const APART_MM: f64 = 1.0;
+const MAX_VIEWS: usize = 16;
 
 struct Selected {
     row: BomLineReview,
@@ -43,6 +45,7 @@ enum Drawing {
 pub(crate) struct Prepared {
     kind: &'static str,
     pub(crate) title: String,
+    selection_sha256: Option<String>,
     focus: Vec<Selected>,
     /// 焦点和参照应当挨在一起的图，列出全部实例。
     joined: Vec<String>,
@@ -141,6 +144,7 @@ fn prepare(
                 || view.side.is_some()
                 || view.framing.is_some()
                 || view.section.is_some()
+                || view.style.is_some()
                 || view.size.is_some()
             {
                 return Err("location 自动取景，只接受 kind、title、focus 和 context".into());
@@ -156,6 +160,7 @@ fn prepare(
             return Ok(Prepared {
                 kind: "location",
                 title: view.title,
+                selection_sha256: None,
                 focus,
                 joined: Vec::new(),
                 drawing: Drawing::Location(args),
@@ -169,14 +174,16 @@ fn prepare(
         Kind::Foolproof => ("foolproof", ArtifactKind::Detail),
     };
     if view.section.is_some() && view.direction.is_some() {
-        return Err("剖切面决定观察侧，section 不能与 direction 同用".into());
+        return Err("section 不能与 direction 同用，固定剖视机位请使用 viewDirection".into());
     }
+    let style = view.style.unwrap_or(RenderStyle::AccentModel);
     let mut targets = Vec::new();
     for selected in &focus {
         let row = &selected.row;
         let prefix = location
             .iter()
             .position(|&n| n == row.bom_row)
+            .filter(|_| style == RenderStyle::AccentModel)
             .map_or("", |slot| LABEL_GROUP_COLORS[slot].0);
         let label = format!("{prefix}第{}行 {}", row.bom_row, row.name);
         targets.extend(selected.paths.iter().map(|path| FocusTarget {
@@ -184,7 +191,9 @@ fn prepare(
             label: Some(label.clone()),
         }));
     }
-    sop_render::group_assembly_targets(&mut targets);
+    if style == RenderStyle::AccentModel {
+        sop_render::group_assembly_targets(&mut targets);
+    }
     let joined = if matches!(
         view.kind,
         Kind::Viewer | Kind::Assembly | Kind::Pair | Kind::Prefab | Kind::Exploded
@@ -202,7 +211,7 @@ fn prepare(
     let subject = Subject::checked(
         artifact,
         json!({
-            "purpose": purpose, "style": RenderStyle::AccentModel, "intent": view.title,
+            "purpose": purpose, "style": style, "intent": view.title,
             "focus": targets, "context": view.context, "direction": view.direction,
             "viewDirection": view.view_direction, "side": view.side, "framing": view.framing,
             "section": view.section, "size": view.size, "explode": view.explode,
@@ -211,6 +220,7 @@ fn prepare(
     Ok(Prepared {
         kind,
         title: view.title,
+        selection_sha256: view.selection_sha256,
         focus,
         joined,
         drawing: Drawing::Local {
@@ -317,8 +327,10 @@ impl Prepared {
                     subject.render_export(renderer, origin, keep_side)?;
                 meta["instances"] = meta["focus"].take();
                 meta["context"] = meta["reuse"]["context"].clone();
-                if let Some(displacement) = meta["reuse"].get("explode") {
-                    meta["explode"] = displacement.clone();
+                for key in ["explode", "style", "section"] {
+                    if let Some(value) = meta["reuse"].get(key) {
+                        meta[key] = value.clone();
+                    }
                 }
                 for selected in &self.focus {
                     if !selected.row.differences.is_empty() {
@@ -405,29 +417,70 @@ fn require_new_directory(out: &Path) -> Result<()> {
     }
 }
 
+/// 严格解码失败后给首个格式错误补上视图序号和标题，二次解析仅用于定位。
+pub fn bom_plan_error(input: &Value, error: &serde_json::Error) -> String {
+    if let Some(views) = input["views"].as_array() {
+        for (number, value) in (1..).zip(views).take(MAX_VIEWS) {
+            if let Err(problem) = BomExportView::deserialize(value) {
+                let title = value["title"].as_str().unwrap_or("未命名");
+                return format!("第 {number} 张图「{title}」格式无效：{problem}");
+            }
+        }
+    }
+    error.to_string()
+}
+
+fn check_view_count(count: usize) -> Result<()> {
+    if !(1..=MAX_VIEWS).contains(&count) {
+        return Err(format!("一次指定 1 至 {MAX_VIEWS} 张图，当前有 {count} 张").into());
+    }
+    Ok(())
+}
+
 fn prepare_batch(
     plan: BomExportPlan,
     rows: &[BomLineReview],
     known: &HashSet<&str>,
 ) -> Result<Vec<Prepared>> {
-    if !(1..=16).contains(&plan.views.len()) {
-        return Err("views 一次指定 1 至 16 张图".into());
+    check_view_count(plan.views.len())?;
+    let book = plan.source.is_some() && plan.views.len() > 1;
+    if book
+        && plan
+            .source
+            .as_ref()
+            .is_some_and(|s| s.transform_sha256.is_none())
+    {
+        return Err("视图册缺少安装变换摘要，请重新转换".into());
     }
-    if plan.views.iter().any(|v| v.kind == Kind::Viewer) {
-        if plan.views.len() != 1 || plan.source.is_none() {
-            return Err("请完整转交查看器图单，包括 source 和单张 viewer 视图".into());
-        }
-    } else if plan.source.is_some() {
-        return Err("带 source 的图单必须保留查看器生成的 viewer 视图".into());
-    }
-    let mut prepared = Vec::new();
+    let mut titles = HashSet::new();
+    let mut prepared = Vec::with_capacity(plan.views.len());
     let mut location = Vec::new();
     for (number, view) in (1..).zip(plan.views) {
+        if (view.kind == Kind::Viewer) != plan.source.is_some() {
+            return Err(format!(
+                "第 {number} 张图「{}」须完整转交 source 和全部 viewer 视图，不能混入手写图单",
+                view.title
+            )
+            .into());
+        }
+        if book != view.selection_sha256.is_some() {
+            let problem = if book {
+                "未保留 selectionSha256，请重新转换视图册"
+            } else {
+                "只有多张查看器图单可以指定 selectionSha256"
+            };
+            return Err(format!("第 {number} 张图「{}」：{problem}", view.title).into());
+        }
+        if view.kind == Kind::Viewer && !titles.insert(view.title.trim().to_owned()) {
+            return Err(format!("第 {number} 张图「{}」标题重复", view.title).into());
+        }
         if view.kind == Kind::Location {
             location = view.focus.iter().map(|item| item.row).collect();
         }
+        let title = view.title.clone();
         prepared.push(
-            prepare(view, rows, known, &location).map_err(|e| format!("第 {number} 张图：{e}"))?,
+            prepare(view, rows, known, &location)
+                .map_err(|e| format!("第 {number} 张图「{title}」：{e}"))?,
         );
     }
     Ok(prepared)
@@ -589,6 +642,23 @@ impl<'a> Placements<'a> {
         }
     }
 
+    fn check_transform(&self, transform_sha256: Option<&str>) -> Result<()> {
+        if transform_sha256.is_some_and(|digest| {
+            digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err("安装变换的摘要无效".into());
+        }
+        if transform_sha256.is_none()
+            && self
+                .names
+                .values()
+                .any(|names| names.iter().any(|n| generic_relationship(n)))
+        {
+            return Err("通用关系名缺少安装变换，请在查看器重新保存".into());
+        }
+        Ok(())
+    }
+
     fn check(&self, expected: &[ViewerPlacement]) -> Result<()> {
         for placement in expected {
             if self.unique(&placement.path, &placement.id)? != placement.id {
@@ -601,6 +671,7 @@ impl<'a> Placements<'a> {
 
 struct BoundView {
     source: BomExportSource,
+    entries: Vec<String>,
     placements: Vec<ViewerPlacement>,
     archived_names: Option<String>,
 }
@@ -612,22 +683,69 @@ fn bind_view(
     index: &Placements<'_>,
     transform_sha256: Option<&str>,
 ) -> Result<BoundView> {
-    if transform_sha256
-        .is_some_and(|digest| digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err("安装变换的摘要无效".into());
-    }
-    if transform_sha256.is_none()
-        && index
-            .names
-            .values()
-            .any(|names| names.iter().any(|n| generic_relationship(n)))
-    {
-        return Err("通用关系名缺少安装变换，请在查看器重新保存".into());
-    }
-    let [view] = views else {
-        return Err("查看器图单只包含一张局部图".into());
+    check_view_count(views.len())?;
+    let archived_names = if transform_sha256.is_some() || views.len() > 1 {
+        Some(sop_ingest::placement_index_sha256(placement_records(
+            record,
+        ))?)
+    } else {
+        None
     };
+    let mut placements = Vec::new();
+    let mut entries = Vec::new();
+    let mut ordered = Vec::with_capacity(views.len());
+    for (index_in_book, view) in views.iter().enumerate() {
+        let (digest, positions) =
+            bind_selection(view, index, transform_sha256, archived_names.as_deref())
+                .map_err(|e| format!("第 {} 张图「{}」：{e}", index_in_book + 1, view.title))?;
+        if views.len() > 1 {
+            let number = index_in_book + 1;
+            let hash = sop_store::sha256_hex(&serde_json::to_vec(&(number, &view.title, &digest))?);
+            if view
+                .selection_sha256
+                .as_ref()
+                .is_some_and(|expected| *expected != hash)
+            {
+                return Err(format!(
+                    "第 {number} 张图「{}」与原图单的顺序、标题或选件不一致，请重新转换",
+                    view.title
+                )
+                .into());
+            }
+            entries.push(hash);
+        }
+        ordered.push((&view.title, digest));
+        placements.extend(positions);
+    }
+    // 单张沿用旧摘要。多张按标题和每张的选件、参照分别绑定，不能跨图重排或抹去分界。
+    let selection_sha256 = match ordered.as_slice() {
+        [(_, digest)] => digest.clone(),
+        _ => sop_store::sha256_hex(&serde_json::to_vec(&(
+            "viewbook/v1",
+            &ordered,
+            &archived_names,
+        ))?),
+    };
+    let bom = record.bom_source.as_ref().ok_or("项目未记录 BOM 原件")?;
+    Ok(BoundView {
+        entries,
+        source: BomExportSource {
+            step_sha256: step.to_owned(),
+            bom_sha256: bom.sha256.clone(),
+            selection_sha256,
+            transform_sha256: transform_sha256.map(str::to_owned),
+        },
+        placements,
+        archived_names,
+    })
+}
+
+fn bind_selection(
+    view: &Prepared,
+    index: &Placements<'_>,
+    transform_sha256: Option<&str>,
+    archived_names: Option<&str>,
+) -> Result<(String, Vec<ViewerPlacement>)> {
     let count: usize = view.focus.iter().map(|selected| selected.paths.len()).sum();
     let mut evidence = Vec::new();
     let mut placements = Vec::new();
@@ -655,44 +773,166 @@ fn bind_view(
         });
     }
     index.check(&placements)?;
-    let archived_names = transform_sha256
-        .map(|_| sop_ingest::placement_index_sha256(placement_records(record)))
-        .transpose()?;
     let selection = if let Some(transforms) = transform_sha256 {
-        serde_json::to_vec(&(evidence, &placements[count..], transforms, &archived_names))?
+        serde_json::to_vec(&(evidence, &placements[count..], transforms, archived_names))?
     } else if placements.len() == count {
         serde_json::to_vec(&evidence)?
     } else {
         serde_json::to_vec(&(evidence, &placements[count..]))?
     };
-    let bom = record.bom_source.as_ref().ok_or("项目未记录 BOM 原件")?;
-    let source = BomExportSource {
-        step_sha256: step.to_owned(),
-        bom_sha256: bom.sha256.clone(),
-        selection_sha256: sop_store::sha256_hex(&selection),
-        transform_sha256: transform_sha256.map(str::to_owned),
-    };
-    Ok(BoundView {
-        source,
-        placements,
-        archived_names,
-    })
+    Ok((sop_store::sha256_hex(&selection), placements))
 }
 
-/// 只核对原件、选件和相机，返回可直接交给 BOM 导出的局部图图单。
-pub fn plan_bom_view(store: &Store, project: &str, snapshot: &ViewerSnapshot) -> Result<Value> {
+fn plan_sources(store: &Store, project: &str) -> Result<(IngestRecord, BomReviewReport)> {
     let (record, step) = store.material_sources(project)?;
     let report = store.bom_review_report(project)?;
     if step != report.step_sha256 {
         return Err("核对快照期间 STEP 原件变了，请重新核对".into());
     }
+    Ok((record, report))
+}
+
+/// 只核对原件、选件和相机，返回可直接交给 BOM 导出的局部图图单。
+pub fn plan_bom_view(store: &Store, project: &str, snapshot: &ViewerSnapshot) -> Result<Value> {
+    let (record, report) = plan_sources(store, project)?;
     snapshot_plan(snapshot, &record, &report)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewBook {
+    #[serde(rename = "version")]
+    _version: u32,
+    step_sha256: String,
+    bom_sha256: Option<String>,
+    entries: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewEntry {
+    id: String,
+    name: String,
+    #[serde(rename = "note", default)]
+    _note: String,
+    #[serde(rename = "updatedAtMs", alias = "updated_at_ms", default)]
+    _updated_at_ms: u64,
+    snapshot: ViewerSnapshot,
+}
+
+/// 按查看器中的工位顺序转换完整视图册，不接受批量存图生成的图片索引。
+pub fn plan_bom_viewbook(store: &Store, project: &str, value: Value) -> Result<Value> {
+    let (record, report) = plan_sources(store, project)?;
+    viewbook_plan(value, &record, &report)
+}
+
+fn viewbook_plan(value: Value, record: &IngestRecord, report: &BomReviewReport) -> Result<Value> {
+    if value.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err("不支持的视图册版本，需要版本 1".into());
+    }
+    if let Some(entries) = value["entries"].as_array() {
+        check_view_count(entries.len())?;
+        if value.get("step_sha256").is_none()
+            && entries.iter().all(|entry| entry.get("snapshot").is_none())
+        {
+            return Err(
+                "这是批量存图的图片索引，缺少原件摘要和快照，请使用查看器保存的完整工位视图册"
+                    .into(),
+            );
+        }
+    }
+    if serde_json::to_vec(&value)?.len() as u64 > ViewerSnapshot::MAX_BYTES {
+        return Err("视图册超过 16 MiB，请减少视图或选件".into());
+    }
+    let book: ViewBook =
+        serde_json::from_value(value).map_err(|e| format!("视图册格式无效：{e}"))?;
+    if book.step_sha256 != report.step_sha256 {
+        return Err("视图册与项目的 STEP 原件摘要不一致".into());
+    }
+    let bom = record.bom_source.as_ref().ok_or("项目未记录 BOM 原件")?;
+    if book.bom_sha256.as_deref() != Some(bom.sha256.as_str()) {
+        return Err("视图册没有绑定项目的生产 BOM 原件，请核对 BOM 摘要".into());
+    }
+    let mut ids = HashSet::new();
+    let mut snapshots = Vec::with_capacity(book.entries.len());
+    for (number, value) in (1..).zip(book.entries) {
+        let name = value["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未命名");
+        let tag = format!("视图册第 {number} 项「{name}」");
+        let entry: ViewEntry =
+            serde_json::from_value(value).map_err(|e| format!("{tag}格式无效：{e}"))?;
+        if entry.id.trim().is_empty() || !ids.insert(entry.id.trim().to_owned()) {
+            return Err(format!("{tag}编号为空或重复").into());
+        }
+        if entry.name.trim().is_empty() || entry.name.chars().any(char::is_control) {
+            return Err(format!("{tag}标题须为非空单行文字").into());
+        }
+        let mut view = entry.snapshot;
+        if view.transform_sha256.is_none() {
+            return Err(format!("{tag}没有安装变换摘要，请用查看器重新保存").into());
+        }
+        // 查看器重命名只更新条目，快照内仍可能是保存时的旧标题。
+        view.title = entry.name.trim().to_owned();
+        snapshots.push(view);
+    }
+    snapshots_plan(&snapshots, record, report)
 }
 
 fn snapshot_plan(
     snapshot: &ViewerSnapshot,
     record: &IngestRecord,
     report: &BomReviewReport,
+) -> Result<Value> {
+    snapshots_plan(std::slice::from_ref(snapshot), record, report)
+}
+
+fn snapshots_plan(
+    snapshots: &[ViewerSnapshot],
+    record: &IngestRecord,
+    report: &BomReviewReport,
+) -> Result<Value> {
+    check_view_count(snapshots.len())?;
+    let index = Placements::index(archived_placements(record))?;
+    let known = index.names.keys().copied().collect();
+    let transform = snapshots[0].transform_sha256.as_deref();
+    index
+        .check_transform(transform)
+        .map_err(|e| format!("第 1 张图「{}」：{e}", snapshots[0].title))?;
+    let mut titles = HashSet::new();
+    let mut prepared = Vec::with_capacity(snapshots.len());
+    let mut views = Vec::with_capacity(snapshots.len());
+    for (number, snapshot) in (1..).zip(snapshots) {
+        let tag = format!("第 {number} 张图「{}」", snapshot.title);
+        if !titles.insert(snapshot.title.trim()) {
+            return Err(format!("{tag}标题重复").into());
+        }
+        if snapshot.transform_sha256.as_deref() != transform {
+            return Err(
+                format!("{tag}安装变换摘要与第 1 张图不一致，请在同一装配下重新保存").into(),
+            );
+        }
+        let view =
+            snapshot_view(snapshot, record, report, &index).map_err(|e| format!("{tag}：{e}"))?;
+        let typed = serde_json::from_value(view.clone()).map_err(|e| format!("{tag}：{e}"))?;
+        prepared
+            .push(prepare(typed, &report.rows, &known, &[]).map_err(|e| format!("{tag}：{e}"))?);
+        views.push(view);
+    }
+    let bound = bind_view(&prepared, record, &report.step_sha256, &index, transform)?;
+    for (view, digest) in views.iter_mut().zip(bound.entries) {
+        view["selectionSha256"] = json!(digest);
+    }
+    Ok(json!({"source":bound.source,"views":views}))
+}
+
+fn snapshot_view(
+    snapshot: &ViewerSnapshot,
+    record: &IngestRecord,
+    report: &BomReviewReport,
+    index: &Placements<'_>,
 ) -> Result<Value> {
     if snapshot.version != ViewerSnapshot::VERSION {
         return Err(format!("不支持查看器快照版本 {}", snapshot.version).into());
@@ -709,16 +949,24 @@ fn snapshot_plan(
         return Err("快照与项目的 BOM 原件摘要不一致".into());
     }
 
+    if snapshot
+        .display
+        .as_ref()
+        .is_some_and(|display| !display.extra_selection.is_empty())
+    {
+        return Err(
+            "清单外选件没有已认定的 BOM 行，不能作为出图焦点。请先核对 BOM 或移除清单外选件".into(),
+        );
+    }
     if !(1..=bom_views::MAX_ROWS).contains(&snapshot.focus.len()) {
         return Err(format!("局部图需选择 1 至 {} 个不同的 BOM 行", bom_views::MAX_ROWS).into());
     }
-    let index = Placements::index(archived_placements(record))?;
     let projected = viewer_names(record, snapshot)?;
     let modern = projected
         .as_ref()
         .map(|items| Placements::index(items.iter().map(|(id, path)| (*id, path.as_slice()))))
         .transpose()?;
-    let lookup = modern.as_ref().unwrap_or(&index);
+    let lookup = modern.as_ref().unwrap_or(index);
     let resolve = |place: &ViewerPlacement, owner: &str| -> Result<&str> {
         let id = lookup.unique(&place.path, owner)?;
         if snapshot.placement_index_sha256.is_some() && id != place.id {
@@ -761,12 +1009,12 @@ fn snapshot_plan(
     let [width, height] = snapshot
         .viewport
         .map(|v| (f64::from(v) * scale).round() as u32);
-    let mut plan = json!({"views": [{
-        "kind": "assembly", "title": snapshot.title, "focus": focus,
+    let mut view = json!({
+        "kind": "viewer", "title": snapshot.title, "focus": focus,
         "viewDirection": direction,
         "framing": {"target": camera.target, "distance": camera.scale / 0.8},
         "size": {"width": width, "height": height},
-    }]});
+    });
     if let Some(display) = &snapshot.display {
         use sop_model::{ViewerOthers, ViewerScope};
         if display.scope == ViewerScope::Assembly || display.others != ViewerOthers::Hidden {
@@ -775,20 +1023,27 @@ fn snapshot_plan(
         if !display.hidden.is_empty() {
             return Err("请先恢复手动隐藏的遮挡件，按需重新选择参照件".into());
         }
-        if !display.sections.is_empty() {
-            return Err("图单暂不支持查看器剖切平面，请先取消剖切后保存视图".into());
-        }
-        if !display.extra_selection.is_empty() {
-            return Err("图单暂不支持清单外零件，请移除清单外选件后保存视图".into());
+        match display.sections.as_slice() {
+            [] => {}
+            [plane] => {
+                let normal = normalized_section(plane.normal)?;
+                if !plane.origin.iter().all(|x| x.is_finite()) {
+                    return Err("剖切面原点必须是有限的世界坐标".into());
+                }
+                view["section"] = json!({"origin":plane.origin,"normal":normal});
+            }
+            _ => return Err("每张图只能保留一个剖切面，请关闭其余剖切面再保存".into()),
         }
         if display
             .explode_factor
             .is_some_and(|factor| !factor.is_finite() || factor != 0.0)
         {
-            return Err("图单暂不支持查看器拆解状态，请先归零拆解后保存视图".into());
+            return Err(
+                "查看器按组件分别拆解，图单无法记录多组位移，请将拆解比例归零后保存视图".into(),
+            );
         }
         if display.white_model {
-            return Err("图单暂不支持查看器白模开关，请关闭白模后保存视图".into());
+            view["style"] = json!(RenderStyle::WhiteModel);
         }
         if display.scope == ViewerScope::Detail && !display.references.is_empty() {
             if display.references.len() > MAX_LOCAL_INSTANCES - used.len() {
@@ -801,23 +1056,21 @@ fn snapshot_plan(
                 select_path(&mut used, &place.id, "快照参照件")?;
                 context.push(resolve(place, "快照参照件")?);
             }
-            plan["views"][0]["context"] = json!(context);
+            view["context"] = json!(context);
         }
     }
-    let parsed = serde_json::from_value(plan.clone())?;
-    let views = prepare_batch(parsed, &report.rows, &index.names.keys().copied().collect())?;
-    plan["source"] = json!(
-        bind_view(
-            &views,
-            record,
-            &report.step_sha256,
-            &index,
-            snapshot.transform_sha256.as_deref()
-        )?
-        .source
-    );
-    plan["views"][0]["kind"] = json!("viewer");
-    Ok(plan)
+    Ok(view)
+}
+
+fn normalized_section(normal: [f64; 3]) -> Result<[f64; 3]> {
+    let max = normal.iter().map(|v| v.abs()).fold(0., f64::max);
+    if max == 0. || !normal.iter().all(|v| v.is_finite()) {
+        return Err("剖切面法向必须是有限的非零向量".into());
+    }
+    // 先缩至最大分量为 1，极大或极小的有限向量也能保留方向。
+    let scaled = normal.map(|v| v / max);
+    let length = scaled[0].hypot(scaled[1]).hypot(scaled[2]);
+    Ok(scaled.map(|v| v / length))
 }
 
 fn snapshot_direction(camera: &Camera) -> Result<[f64; 3]> {
@@ -879,6 +1132,7 @@ impl Batch {
         let views = prepare_batch(plan, &report.rows, &known)?;
         let bound = if let Some(expected) = source {
             let index = Placements::index(archived_placements(&record))?;
+            index.check_transform(expected.transform_sha256.as_deref())?;
             let current = bind_view(
                 &views,
                 &record,
@@ -901,6 +1155,10 @@ impl Batch {
             claims: Claims::from_rows(&report.rows, store.reviewed_ingest(project)?.matches),
             rows: report.rows,
         })
+    }
+
+    pub(crate) fn is_viewer_plan(&self) -> bool {
+        self.bound.is_some()
     }
 
     pub(crate) fn origin<'a>(&'a self, project: &'a str) -> Origin<'a> {
@@ -1009,11 +1267,12 @@ pub fn export_bom_views(
     batch.verify_renderer(&mut open.renderer)?;
     let mut views = Vec::new();
     for (number, view) in (1..).zip(prepared) {
-        stage(&format!("第 {number} 张图：{}", view.title));
+        let title = view.title.clone();
+        stage(&format!("第 {number} 张图：{title}"));
         let file = format!("{number:02}-{}.png", view.kind);
         let (mut meta, _, png) = view
             .draw(&mut open.renderer, batch.origin(project))
-            .map_err(|e| format!("第 {number} 张图：{e}"))?;
+            .map_err(|e| format!("第 {number} 张图「{title}」：{e}"))?;
         fs::write(temp.path().join(&file), png)?;
         meta["index"] = json!(number);
         meta["file"] = json!(file);
@@ -1198,45 +1457,241 @@ mod tests {
         Ok(())
     }
 
+    fn display() -> Value {
+        json!({
+            "scope": "parts", "references": [], "hidden": [], "opacity": 35,
+            "locator": true, "others": "hidden", "style": 0,
+            "autoColors": false, "summaries": false, "rows": [], "notes": []
+        })
+    }
+
     #[test]
-    fn snapshot_rejects_unsupported_viewer_geometry_display_fields() -> Result<()> {
-        let (base, record, report) = snapshot_fixture()?;
-        let display = json!({
-            "scope": "parts", "references": [], "hidden": [], "opacity": 35,
-            "locator": true, "others": "hidden", "style": 0,
-            "autoColors": true, "summaries": false, "rows": [], "notes": []
-        });
-        let mut ok_default = base.clone();
-        ok_default.display = Some(serde_json::from_value(json!({
-            "scope": "parts", "references": [], "hidden": [], "opacity": 35,
-            "locator": true, "others": "hidden", "style": 0,
-            "autoColors": true, "summaries": false, "rows": [], "notes": [],
-            "explodeFactor": 0.0,
-            "whiteModel": false,
-            "labelOffsets": [{"kind": "row", "row": 10, "offset": [4.0, -2.0]}],
-            "insetOffset": [8.0, 12.0]
-        }))?);
-        snapshot_plan(&ok_default, &record, &report)?;
-        for (field, value) in [
-            (
-                "sections",
-                json!([{"origin": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0]}]),
-            ),
+    fn snapshot_keeps_one_world_plane_and_white_model() -> Result<()> {
+        let (mut snapshot, record, report) = snapshot_fixture()?;
+        let mut raw = display();
+        raw["explodeFactor"] = json!(0.0);
+        raw["whiteModel"] = json!(false);
+        raw["labelOffsets"] = json!([{"kind": "row", "row": 10, "offset": [4.0, -2.0]}]);
+        raw["insetOffset"] = json!([8.0, 12.0]);
+        snapshot.display = Some(serde_json::from_value(raw.clone())?);
+        let before = snapshot_plan(&snapshot, &record, &report)?;
+        assert!(before["views"][0].get("style").is_none());
+        assert!(before["views"][0].get("section").is_none());
+        raw["whiteModel"] = json!(true);
+        for length in [0.5, 1e-200, 1e200] {
+            raw["sections"] = json!([{"origin":[1.,-3.,0.5], "normal":[0.,-length,0.]}]);
+            snapshot.display = Some(serde_json::from_value(raw.clone())?);
+            let plan = snapshot_plan(&snapshot, &record, &report)?;
+            let view = &plan["views"][0];
+            assert_eq!(view["style"], "whiteModel");
+            assert_eq!(
+                view["section"],
+                json!({"origin":[1.,-3.,0.5],"normal":[0.,-1.,0.]})
+            );
+            for field in ["viewDirection", "framing", "size"] {
+                assert_eq!(view[field], before["views"][0][field]);
+            }
+            assert_eq!(plan["source"], before["source"]);
+        }
+        for (origin, normal) in [
+            ([f64::NAN, 0., 0.], [0., 0., 1.]),
+            ([0.; 3], [0., f64::INFINITY, 0.]),
+            ([0.; 3], [0.; 3]),
+        ] {
+            let mut d: sop_model::ViewerDisplay = serde_json::from_value(display())?;
+            d.sections
+                .push(sop_model::ViewerSectionPlane { origin, normal });
+            snapshot.display = Some(d);
+            assert!(snapshot_plan(&snapshot, &record, &report).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_viewer_state_never_becomes_a_different_view() -> Result<()> {
+        let (mut snapshot, record, report) = snapshot_fixture()?;
+        let plane = json!({"origin":[0.,0.,0.], "normal":[0.,0.,1.]});
+        for (key, v, why) in [
+            ("sections", json!([plane, plane]), "一个剖切面"),
             (
                 "extraSelection",
-                json!([{"id": "2/4", "path": ["左座", "销"]}]),
+                json!([{"id":"2/4","path":["左座","销"]}]),
+                "清单外",
             ),
-            ("explodeFactor", json!(0.5)),
-            ("whiteModel", json!(true)),
+            ("explodeFactor", json!(0.5), "拆解"),
+            ("explodeFactor", json!(-0.5), "拆解"),
+            ("explodeFactor", json!(1.1), "拆解"),
         ] {
-            let mut raw = display.clone();
-            raw[field] = value;
-            let mut snapshot = base.clone();
-            snapshot.display = Some(serde_json::from_value(raw)?);
+            let mut d = display();
+            d[key] = v;
+            snapshot.display = Some(serde_json::from_value(d)?);
             assert!(
-                snapshot_plan(&snapshot, &record, &report).is_err(),
-                "{field}"
+                snapshot_plan(&snapshot, &record, &report)
+                    .is_err_and(|e| e.to_string().contains(why)),
+                "{key}"
             );
+        }
+        Ok(())
+    }
+
+    fn two_views(snapshot: &ViewerSnapshot) -> Result<Value> {
+        let mut first = serde_json::to_value(snapshot)?;
+        first["display"] = display();
+        first["display"]["sections"] = json!([{"origin":[1.,2.,3.],"normal":[-5.,0.,0.]}]);
+        let mut second = serde_json::to_value(snapshot)?;
+        second["display"] = display();
+        second["display"]["whiteModel"] = json!(true);
+        second["display"]["scope"] = json!("detail");
+        second["display"]["references"] = json!([{"id":"4/2","path":["左座","销"]}]);
+        Ok(
+            json!({"version":1,"step_sha256":snapshot.step_sha256,"bom_sha256":snapshot.bom_sha256,"entries":[
+                {"id":"one","name":"第一处剖视","note":"","updatedAtMs":1000,"snapshot":first},
+                {"id":"two","name":"第二处白模","note":"核对","updated_at_ms":1001,"snapshot":second}
+            ]}),
+        )
+    }
+
+    #[test]
+    fn book_binds_each_focus_and_reference_in_order() -> Result<()> {
+        let (mut snapshot, record, report) = snapshot_fixture()?;
+        snapshot.transform_sha256 = Some("8".repeat(64));
+        let book = two_views(&snapshot)?;
+        let plan = viewbook_plan(book.clone(), &record, &report)?;
+        let views = &plan["views"];
+        assert_eq!(views[0]["title"], "第一处剖视");
+        assert_eq!(views[0]["section"]["normal"], json!([-1., 0., 0.]));
+        assert_eq!(views[1]["title"], "第二处白模");
+        assert_eq!(views[1]["style"], "whiteModel");
+        assert_eq!(views[1]["context"], json!(["2/4"]));
+        assert_eq!(plan["source"]["transformSha256"], "8".repeat(64));
+        let index = Placements::index(archived_placements(&record))?;
+        let bind = |input: Value| -> Result<BomExportSource> {
+            let parsed: BomExportPlan = serde_json::from_value(input)?;
+            let items =
+                prepare_batch(parsed, &report.rows, &index.names.keys().copied().collect())?;
+            Ok(bind_view(
+                &items,
+                &record,
+                &report.step_sha256,
+                &index,
+                snapshot.transform_sha256.as_deref(),
+            )?
+            .source)
+        };
+        let bound = bind(plan.clone())?;
+        assert_eq!(json!(bound), plan["source"]);
+        let mut removed = plan.clone();
+        removed["views"][1]["context"] = json!([]);
+        assert!(bind(removed).is_err_and(|e| e.to_string().contains("第 2 张图「第二处白模」")));
+        let reordered = json!({"source":plan["source"],"views":[views[1],views[0]]});
+        assert!(bind(reordered).is_err_and(|e| e.to_string().contains("第 1 张图「第二处白模」")));
+        let mut missing = plan.clone();
+        missing["views"][1]
+            .as_object_mut()
+            .ok_or("view")?
+            .remove("selectionSha256");
+        assert!(bind(missing).is_err_and(|e| e.to_string().contains("第 2 张图「第二处白模」")));
+        let mut swapped = book.clone();
+        swapped["entries"]
+            .as_array_mut()
+            .ok_or("entries")?
+            .reverse();
+        assert_ne!(
+            viewbook_plan(swapped, &record, &report)?["source"],
+            plan["source"]
+        );
+        let mut mixed = plan.clone();
+        mixed["views"][1]["kind"] = json!("assembly");
+        assert!(bind(mixed).is_err());
+        let mut changed = record.clone();
+        changed.matches.unmatched_occurrences[0].component_name = "新定义".to_owned();
+        assert_ne!(
+            viewbook_plan(book, &changed, &report)?["source"],
+            plan["source"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn book_rejects_malformed_or_mismatched_entries_by_number_and_name() -> Result<()> {
+        let (mut snapshot, record, report) = snapshot_fixture()?;
+        snapshot.transform_sha256 = Some("8".repeat(64));
+        let book = two_views(&snapshot)?;
+        let check = |input: Value, needle: &str| -> Result<()> {
+            let error = viewbook_plan(input, &record, &report)
+                .err()
+                .ok_or("不应转换成功")?;
+            assert!(error.to_string().contains(needle), "{error}");
+            Ok(())
+        };
+        for (field, value, needle) in [
+            ("version", json!(2), "版本"),
+            ("entries", json!([]), "1 至 16"),
+            (
+                "entries",
+                json!(vec![book["entries"][0].clone(); 17]),
+                "1 至 16",
+            ),
+            ("step_sha256", json!("c".repeat(64)), "STEP"),
+            ("bom_sha256", Value::Null, "BOM"),
+            ("unknown", json!(1), "格式"),
+        ] {
+            let mut invalid = book.clone();
+            invalid[field] = value;
+            check(invalid, needle)?;
+        }
+        check(
+            json!({"version":1,"entries":[{"file":"01.png","saved":true}]}),
+            "图片索引",
+        )?;
+        let mut missing = book.clone();
+        for entry in missing["entries"].as_array_mut().ok_or("entries")? {
+            entry["snapshot"]
+                .as_object_mut()
+                .ok_or("snapshot")?
+                .remove("transformSha256");
+        }
+        check(missing, "第 1 项「第一处剖视」没有安装变换摘要")?;
+        let mut extra_only = book.clone();
+        extra_only["entries"][1]["snapshot"]["focus"] = json!([]);
+        extra_only["entries"][1]["snapshot"]["display"]["extraSelection"] =
+            json!([{"id":"2/4","path":["左座","销"]}]);
+        check(extra_only, "第 2 张图「第二处白模」：清单外选件")?;
+        let mut bad_digest = book.clone();
+        bad_digest["entries"][0]["snapshot"]["transformSha256"] = json!("bad");
+        check(bad_digest, "第 1 张图「第一处剖视」：安装变换的摘要无效")?;
+        for (field, value) in [
+            ("stepSha256", json!("3".repeat(64))),
+            ("bomSha256", json!("4".repeat(64))),
+            ("transformSha256", json!("7".repeat(64))),
+            ("placementIndexSha256", json!("8".repeat(64))),
+            ("engineRevision", json!("bad")),
+            ("focus", json!([])),
+            ("camera", json!({})),
+            ("version", json!(5)),
+            ("extra", json!("bad")),
+        ] {
+            let mut invalid = book.clone();
+            invalid["entries"][1]["snapshot"][field] = value;
+            let err = viewbook_plan(invalid, &record, &report)
+                .err()
+                .ok_or("未整册拒绝")?
+                .to_string();
+            assert!(
+                err.contains("第 2 ") && err.contains("第二处白模"),
+                "{field}: {err}"
+            );
+        }
+        for (key, value, why) in [
+            ("name", json!("   "), "标题"),
+            ("name", json!(" 第一处剖视 "), "标题重复"),
+            ("id", json!("one"), "编号"),
+            ("updatedAtMs", json!(-1), "格式"),
+            ("snapshot", Value::Null, "格式"),
+        ] {
+            let mut invalid = book.clone();
+            invalid["entries"][1][key] = value;
+            check(invalid, why)?;
         }
         Ok(())
     }
@@ -1406,6 +1861,18 @@ mod tests {
             Ok(())
         };
         check(view.clone())?;
+        for style in ["whiteModel", "accentModel"] {
+            let mut styled = view.clone();
+            styled["style"] = json!(style);
+            check(styled.clone())?;
+            styled["kind"] = json!("location");
+            assert!(check(styled).is_err());
+        }
+        for style in [Value::Null, json!("white"), json!(true)] {
+            let mut invalid = view.clone();
+            invalid["style"] = style;
+            assert!(check(invalid).is_err());
+        }
         for selected in [
             json!({"row":10}),
             json!({"row":10,"occurrences":[]}),

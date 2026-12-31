@@ -4,6 +4,7 @@ import type { BomExportKind } from "./BomExportKind";
 import type { CadImageSize } from "./CadImageSize";
 import type { Explode } from "./Explode";
 import type { Framing } from "./Framing";
+import type { RenderStyle } from "./RenderStyle";
 import type { SectionPlane } from "./SectionPlane";
 import type { Side } from "./Side";
 import type { ViewDirection } from "./ViewDirection";
@@ -11,5 +12,7 @@ import type { ViewDirection } from "./ViewDirection";
 /**
  * 一张图的选件、参照和取景参数。可选参数省略时由引擎取默认值。
  * context 通过完整的 STEP 实例路径指定白模参照。
+ * 局部图省略 style 时使用强调色，定位图不接受 style。
+ * 视图册有多张图时，selectionSha256 逐张核对顺序、标题、选件和参照。
  */
-export type BomExportView = { kind: BomExportKind, title: string, focus: Array<BomExportFocus>, context?: Array<string>, direction?: ViewDirection, viewDirection?: [number, number, number], side?: Side, framing?: Framing, section?: SectionPlane, explode?: Explode, size?: CadImageSize, };
+export type BomExportView = { kind: BomExportKind, title: string, focus: Array<BomExportFocus>, context?: Array<string>, style?: RenderStyle, selectionSha256?: string, direction?: ViewDirection, viewDirection?: [number, number, number], side?: Side, framing?: Framing, section?: SectionPlane, explode?: Explode, size?: CadImageSize, };

@@ -4,7 +4,7 @@ use sop_model::{BomExportPlan, JobState};
 use sop_render::RenderError;
 
 use super::*;
-use crate::bom_export::Batch;
+use crate::bom_export::{Batch, bom_plan_error};
 use crate::renders::{Figures, JobHandle, RenderFailureCode, RenderJob};
 use cad_preview::bom_views::MAX_ROWS;
 
@@ -14,8 +14,10 @@ const MAX_UNCLEAR: usize = 20;
 
 pub(super) fn schema() -> Value {
     let xyz = |description: &str| json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": description});
+    let digest = json!({"type":"string", "pattern":"^[a-f0-9]{64}$"});
     let view = object(
         json!({
+            "selectionSha256": digest,
             "kind": {
                 "type": "string",
                 "enum": ["location", "part", "assembly", "pair", "prefab", "exploded", "foolproof", "viewer"],
@@ -33,11 +35,12 @@ pub(super) fn schema() -> Value {
                 }), &["row"]),
             },
             "context": ids("作白模参照的实例完整路径，不能与 focus 重复或互相包含；本次要装但 BOM 没对上的件不能改放这里。location 最多 8 个，省略时用整机最大的零件；其他图与 focus 合计最多 128 个"),
-            "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "固定机位，不填则自动避挡"},
+            "style": {"type": "string", "enum": ["whiteModel", "accentModel"], "description": "局部图外观。whiteModel 为工程白模，省略时用 accentModel 强调色。location 不接受 style"},
+            "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "固定机位，不能和 section 或 viewDirection 同用"},
             "side": {"type": "string", "enum": ["front", "back"], "description": "back 取 direction 的反方向"},
-            "viewDirection": xyz("观察方向，世界坐标中从相机指向目标；不能与 direction、side=back 或 section 同用"),
+            "viewDirection": xyz("世界坐标中从相机指向目标的方向。与 section 同用时保留视线，不能与 direction 或 side=back 同用"),
             "framing": object(json!({
-                "target": xyz("画面中心，世界坐标，毫米。给 framing 时须同时给 direction 或 viewDirection，因此不能与 section 同用"),
+                "target": xyz("画面中心，世界坐标，毫米。须给 direction 或 viewDirection，手动取景的剖视图须给 viewDirection"),
                 "distance": {"type": "number", "exclusiveMinimum": 0, "description": "相机到中心的距离，毫米；视口高度为它的 0.8 倍"},
             }), &["target", "distance"]),
             "section": object(json!({
@@ -55,7 +58,6 @@ pub(super) fn schema() -> Value {
         }),
         &["kind", "title", "focus"],
     );
-    let digest = json!({"type":"string", "pattern":"^[a-f0-9]{64}$"});
     let mut source = object(
         json!({
             "stepSha256": digest, "bomSha256": digest, "selectionSha256": digest,
@@ -63,8 +65,9 @@ pub(super) fn schema() -> Value {
         }),
         &["stepSha256", "bomSha256", "selectionSha256"],
     );
-    source["description"] =
-        json!("查看器生成的单张 viewer 视图必须原样转交 source 和 views。手写图单不填 source。");
+    source["description"] = json!(
+        "查看器图单按原顺序整体转交 source 和全部 viewer 视图。多张时每张保留 selectionSha256。手写图单不填这两项。"
+    );
     object(
         json!({"source": source, "views": {
             "type": "array", "minItems": 1, "maxItems": 16, "items": view,
@@ -76,8 +79,8 @@ pub(super) fn schema() -> Value {
 
 /// 核对整份图单，通过后交给后台出图。
 pub(super) async fn execute(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
-    let plan: BomExportPlan = serde_json::from_value(args)
-        .map_err(|e| ApiError::bad_request(format!("图单不对：{e}")))?;
+    let plan: BomExportPlan = serde::Deserialize::deserialize(&args)
+        .map_err(|e| ApiError::bad_request(format!("图单不对：{}", bom_plan_error(&args, &e))))?;
     let exe = state
         .solidcraft
         .clone()
@@ -118,7 +121,9 @@ pub(super) async fn execute(state: &AppState, ctx: &Ctx, args: Value) -> ApiResu
                 watch.progress(id, TITLE, done, total, JobState::Running);
             }
         });
-        if let Err(stopped) = &outcome {
+        if let Err(stopped) = &outcome
+            && !stopped.listed
+        {
             handle.finish_figures(Figures::default(), Some(stopped.code));
         }
         let Some(watch) = watch else { return };
@@ -188,7 +193,7 @@ struct Work {
 }
 
 impl Work {
-    /// 单张没画成只记下原因，其他图照出。图纸或复核结论变了、作业取消时一张都不归档。
+    /// 查看器图单必须成批归档。普通图单仍允许个别视图失败。
     fn run(self, mut batch: Batch, drawn: &dyn Fn(u32)) -> Result<Drawn, Stopped> {
         let mut figures = Figures::default();
         let mut images = Vec::new();
@@ -208,9 +213,15 @@ impl Work {
                 &|| self.job.cancelled(),
             )
             .map_err(RenderFailureCode::from)?;
-            batch
-                .verify_renderer(&mut open.renderer)
-                .map_err(RenderFailureCode::from)?;
+            if let Err(error) = batch.verify_renderer(&mut open.renderer) {
+                let (code, reason) = failure(Box::new(error));
+                for (index, view) in (1..).zip(&batch.views) {
+                    figures
+                        .failed
+                        .push(json!({"index":index,"title":view.title,"reason":reason}));
+                }
+                return self.refuse(figures, code);
+            }
             for (index, view) in (1..).zip(std::mem::take(&mut batch.views)) {
                 self.check()?;
                 let title = view.title.clone();
@@ -237,11 +248,8 @@ impl Work {
                 drawn(index);
             }
         }
-        if images.is_empty() {
-            self.check()?;
-            let code = engine.unwrap_or(RenderFailureCode::EngineRejected);
-            self.job.finish_figures(figures, Some(code));
-            return Err(Stopped { code, listed: true });
+        if images.is_empty() || (batch.is_viewer_plan() && !figures.failed.is_empty()) {
+            return self.refuse(figures, engine);
         }
         let mut store = (self.app.store)
             .lock()
@@ -278,6 +286,18 @@ impl Work {
         Ok(outcome)
     }
 
+    fn refuse(
+        &self,
+        mut figures: Figures,
+        code: Option<RenderFailureCode>,
+    ) -> Result<Drawn, Stopped> {
+        self.check()?;
+        figures.views.clear();
+        let code = code.unwrap_or(RenderFailureCode::EngineRejected);
+        self.job.finish_figures(figures, Some(code));
+        Err(Stopped { code, listed: true })
+    }
+
     fn check(&self) -> Result<(), RenderFailureCode> {
         self.job.cancelled().map_or(Ok(()), Err)
     }
@@ -309,6 +329,8 @@ fn brief(index: u32, meta: &Value) -> Value {
         "risks",
         "warnings",
         "explode",
+        "section",
+        "style",
         "retake",
         "reuse",
     ] {

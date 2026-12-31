@@ -19,7 +19,7 @@
 
 ## 给一道工序出整套装配图
 
-收到查看器生成的图单时，把 `source` 和 `views` 一起原样交给 `cad_bom_export`，保留 viewer 类型。缺少来源时请工程师重新转换视图。
+收到查看器图单时，按原顺序把 `source` 和所有 `viewer` 视图一起交给 `cad_bom_export`，多张时逐张保留 `selectionSha256`。缺少图单时，外部命令行可用 `sop bom plan --store <存储> <项目> --view <快照.view.json>` 或 `--viewbook <完整视图册.json>` 转换。内置 Agent 仅用 Studio 工具。完整视图册的每项带 `snapshot`，PNG 图片索引缺少这些数据。整册最多 16 张，标题取条目名称。遇到缺少来源、重复标题、原件或安装位置不一致，按序号和名称反馈，不能跳过失败条目。清单外选件需先核对 BOM，多面剖切仅保留一面，拆解比例需归零。
 
 自行编制工序装配图、装配关系图或爆炸图时，用 `cad_bom_export({views})` 一次提交，不逐张试拍。只出回答得了具体问题的图，不必七种凑齐。
 
@@ -30,14 +30,14 @@
    - `assembly` 回答装到什么上面、朝哪边；`pair` 回答两件怎么贴合。装好后互相遮住的，加 `section`。
    - `exploded` 回答先后和叠放次序。`explode.direction` 是移开方向：紧固件沿自身轴线从钉头一侧退出，轴线用 `cad_relations({occurrence,mode:"fasteners"})` 查，有两段时直径大的是钉头，只返回一段时按承接件的位置判断；指向钉头的方向就是移开方向；已有 `cad_assembly_sequence` 时取 `insertionDirection` 的反方向。`focus` 会整体平移：只想把螺钉拉开时，`focus` 只放螺钉，它穿过的零件放 `context`。
    - `prefab` 画预制组件，`part` 画单件外形，`foolproof` 画缺口、极性等防错特征。朝向对错以工艺文件为准。各图图名只写有依据的内容，没核实过的螺纹孔、配合和朝向不写。
-4. **定视角**：先不填，由 Studio 避挡。参照是整机腔体这类大件时，默认取景会把焦点画得很小，局部图直接给 `viewDirection` 和 `framing`，`target` 取焦点件 `bounds` 的中心。要看端面、缺口或缝隙时也给 `viewDirection` 或 `direction`。剖视用 `section`，不能给 `framing`，不放大腔体。
+4. **定视角**。省略机位时由 Studio 避挡。焦点太小时，可用 `viewDirection` 和 `framing` 放大，`target` 取焦点件 `bounds` 的中心。剖视图可同时给一个 `section` 和上述机位。局部图的 `style` 可指定 `whiteModel` 或 `accentModel`，默认使用强调色。白模有参照时仍区分焦点与参照，不还原桌面逐件配色。
 5. **提交后**：图单有错会整份拒绝并指出第几张，改好重交。返回 `jobId` 后结束本段，等完成通知，不轮询。
 6. **核图**：`render_status({jobId})` 取回，有 `next` 时传 `offset` 续取，图片顺序与 `views` 一致。逐张看图能不能回答图名里的问题，再看 `risks` 和 `warnings`。`warnings` 里有待复核候选或 BOM 差异时，原样告诉工程师。
    - `detached`：零件分在几处互不挨着，多半选错了安装位，回到第 2 步；有意并排画几处时核对无误即可保留。
    - `occluded`、`unconfirmed`：看 `unclear` 列出的实例和 `blockedBy`，换视角、加剖视或去掉挡住的参照。
-   - `smallFocus`、`possibleCrop`：减少参照；或沿用该图 `reuse` 里的 `viewDirection` 和 `framing`，把 `distance` 改小或改大。剖视图不能给 `framing`，只能减少参照。
+   - 遇到 `smallFocus`、`possibleCrop`，减少参照或沿用 `reuse` 中的 `viewDirection` 和 `framing` 调整 `distance`。剖视图也能按指定视线放大。
 
-   `failed` 写明没画出来的图和原因。只重交不合格的那几张；局部图要沿用原来的颜色时，连同定位图一起重交。同一张图改两次仍不行就停下，告诉工程师卡在哪里。
+   `failed` 写明未生成的图和原因。手写图单可以单独重试，沿用原配色时要连同定位图一起重交。查看器图单只整批归档，须修正后整份重新转换，不能从中删图重交。同一张图改两次仍不行时说明原因。
 7. **挂到工序页**：工程师要的是工序页配图时，把合格图的 `reuse` 补上 `slot` 调用 `render`，`label` 里的「第N行」改成零件名，同名不同规格的加上规格。只要看图时不挂。
 
 ## 独立展示与复合结构隔离渲染
@@ -135,14 +135,14 @@
 - 每张图要在成品里看得清。需要保留总览又要放大局部、图位已经用完时，在 `render.order` 设置 `figurePage: 2`（后续为 3、4 等），复用同工序版式里的 `slot`。不覆盖首页，也不新建工序。`render_targets` 返回已有 `figurePages`；查续页具体图位或重出时，同时传相同 `figurePage`、`slot` 和可选 `cell`。不填 `figurePage` 与填 1 一样。
 - 用 `render` 指定 `pageId`，在 `order` 中填 `purpose`、`slot`、`side`、`intent` 和 `focus`。`focus[].occurrence` 抄 `occurrences` 或候选的 `occurrence`，不拼路径，不拿 `label` 当实例路径；`focus[].label` 写件名或位置编号，不带序号前缀。图位放不下全部标注框时，Studio 把同名焦点件合成一个标注并注明件数，每件的锚点照常保留。`context`、`hidden` 只用已核实的实例路径，不以隐藏目标件或补画不存在的件处理遮挡。
 - 爆炸图：`focus` 填装入件，`context` 填被装入的腔体或基座。不填 `explode.direction` 时沿「参照件中心 → 焦点件中心」移开；装入方向不是这个方向时，按世界坐标给出 `explode.direction`。`distance` 一般不填。焦点件只在出图时临时移开，出图后复原，不改模型。
-- 剖视图：`origin` 取在要看的位置上，`normal` 指向要剖掉的一侧；相机从剖掉的一侧看向剖面，标注只落在保留下来的材料上。`side` 只能填 `front`；要看另一侧，把 `normal` 反过来另出一张。
+- 剖视图的 `origin` 取在目标位置，`normal` 指向要剖掉的一侧。`side` 只能填 `front`。要看封口时从被剖去的一侧观察，显式指定的视线不会自动翻面。
 - 工程师要求按原选择重出时，用 `render_targets({pageId, slot})`（续页加 `figurePage`，分格加 `cell`）读该图位已保存的实例、角色和方向，`selectors` 有 `next` 时按它续查。`materialEvidence` 是按当前本页 BOM 的对照，不是历史绑定；`cad` 为空就没有可复用的 CAD 配方。遇到原件变更、证据不明或空的 `intent`，先请工程师核对。
 - 同一工序、同一张图纸的同一图位还在排队时，旧作业会被新排的替代。已被手动取消或替代的作业、缺模型的失败，不原样循环重排。
 
 - 用户要看**某一个已确定的重复实例**时，先核对安装方位等依据，再只把该实例放进 `focus`。这是取景范围，不改变分料或整机用量。仍缺身份依据或工序分配不确定时停下问。
 - 需要干净零件外形时，局部图用 `style: "whiteModel"`；只看该件就不传 `context`，确需定位时才加参照，这时焦点件仍着色。固定视图用 `direction: "isometric"|"front"|"top"|"right"`，均按导入 STEP 全局坐标；`side: "back"` 取相反方向（俯视相反是仰视）。固定机位若遮挡不自动换角度；改选另一视图、减少无关参照或明确待核。没有指定角度则沿用自动避挡。
 
-- 工程师指定任意观察方向时可用 `viewDirection`，用 STEP 世界坐标（Z 轴向上）给出相机指向目标的非零向量。只用于正面，不与固定机位 `direction` 或剖切面 `section` 同用；遮挡时保留指定机位。
+- 用 `viewDirection` 给出从相机指向目标的 STEP 世界坐标非零方向，Z 轴向上。只用于正面，不与 `direction` 同用。可配合 `section` 固定剖视角度。
 
 ## 提交后验图
 
