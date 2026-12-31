@@ -15,17 +15,23 @@ use ts_rs::TS;
 
 use crate::{
     IngestError,
+    obf::obf_str,
     table::{Row, cell, column, sheet_rows, workbook, workbook_error},
 };
 
-const SHEET: &str = "生产物料清单";
-const PART_LABELS: &[&str] = &[
-    "SAP新物料编码",
-    "SAP物料编码",
-    "物料编码",
-    "物料编号",
-    "料号",
-];
+fn main_sheet() -> &'static str {
+    obf_str!(0x11, "生产物料清单")
+}
+
+fn part_labels() -> [&'static str; 5] {
+    [
+        obf_str!(0x12, "SAP新物料编码"),
+        obf_str!(0x13, "SAP物料编码"),
+        obf_str!(0x14, "物料编码"),
+        obf_str!(0x15, "物料编号"),
+        obf_str!(0x16, "料号"),
+    ]
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -105,20 +111,33 @@ struct Columns {
 
 impl Columns {
     fn read(row: &[String]) -> Option<Self> {
+        let part_keys = part_labels();
         Some(Self {
-            sequence: column(row, &["序号", "层级序号"])?,
-            part: column(row, PART_LABELS)?,
+            sequence: column(row, &[obf_str!(0x21, "序号"), obf_str!(0x22, "层级序号")])?,
+            part: column(row, &part_keys)?,
             description: column(
                 row,
-                &["物料描述(名称+规格)", "物料描述", "名称规格", "物料名称"],
+                &[
+                    obf_str!(0x23, "物料描述(名称+规格)"),
+                    obf_str!(0x24, "物料描述"),
+                    obf_str!(0x25, "名称规格"),
+                    obf_str!(0x26, "物料名称"),
+                ],
             )?,
-            specification: column(row, &["规格", "规格型号", "物料规格"]),
-            qty: column(row, &["数量"])?,
-            unit: column(row, &["单位"])?,
-            drawing: column(row, &["图号", "图纸编号"]),
-            position: column(row, &["位号"]),
-            key: column(row, &["关键物料"]),
-            remark: column(row, &["备注"]),
+            specification: column(
+                row,
+                &[
+                    obf_str!(0x27, "规格"),
+                    obf_str!(0x28, "规格型号"),
+                    obf_str!(0x29, "物料规格"),
+                ],
+            ),
+            qty: column(row, &[obf_str!(0x2A, "数量")])?,
+            unit: column(row, &[obf_str!(0x2B, "单位")])?,
+            drawing: column(row, &[obf_str!(0x2C, "图号"), obf_str!(0x2D, "图纸编号")]),
+            position: column(row, &[obf_str!(0x2E, "位号")]),
+            key: column(row, &[obf_str!(0x2F, "关键物料")]),
+            remark: column(row, &[obf_str!(0x30, "备注")]),
         })
     }
 }
@@ -325,7 +344,9 @@ fn header_fields(rows: &[Row], first_col: u32) -> Vec<BomField> {
                 .map(|(label, value)| (normalize(label), value.trim()))
                 .or_else(|| {
                     let label = normalize(text);
-                    PART_LABELS.contains(&label.as_str()).then_some((label, ""))
+                    part_labels()
+                        .contains(&label.as_str())
+                        .then_some((label, ""))
                 });
             if let Some((label, value)) = labelled {
                 fields.extend(pending.take());
@@ -364,7 +385,7 @@ fn secondary_parent(fields: &[BomField], main: &[BomLine]) -> Option<u32> {
             field
                 .label
                 .as_deref()
-                .is_some_and(|label| PART_LABELS.contains(&label))
+                .is_some_and(|label| part_labels().contains(&label))
         })
         .peekable();
     let parts = if explicit.peek().is_some() {
@@ -505,7 +526,7 @@ pub fn read_bom_snapshot(path: &Path) -> Result<(BomBook, String), IngestError> 
             source,
         })?;
     if bytes.len() as u64 > LIMIT {
-        return Err(IngestError::Invalid("生产物料清单超过 64 MB".into()));
+        return Err(IngestError::Invalid(format!("{}超过 64 MB", main_sheet())));
     }
     let book = open_workbook_auto_from_rs(Cursor::new(bytes.as_slice()))
         .map_err(|source| workbook_error(path, source))?;
@@ -517,20 +538,21 @@ pub fn read_bom_snapshot(path: &Path) -> Result<(BomBook, String), IngestError> 
 }
 
 fn read_book<RS: Read + Seek>(path: &Path, mut book: Sheets<RS>) -> Result<BomBook, IngestError> {
+    let sheet = main_sheet();
     let main = book
-        .worksheet_range(SHEET)
+        .worksheet_range(sheet)
         .map_err(|source| workbook_error(path, source))?;
-    let BomSheet { fields, lines, .. } = parse_sheet(SHEET, "", &main, None)?.ok_or_else(|| {
-        IngestError::Invalid(format!("{SHEET}找不到序号、料号、物料描述、数量和单位表头"))
+    let BomSheet { fields, lines, .. } = parse_sheet(sheet, "", &main, None)?.ok_or_else(|| {
+        IngestError::Invalid(format!("{sheet}找不到序号、料号、物料描述、数量和单位表头"))
     })?;
     if lines.is_empty() {
-        return Err(IngestError::Invalid(format!("{SHEET}没有主体物料")));
+        return Err(IngestError::Invalid(format!("{sheet}没有主体物料")));
     }
     let names: Vec<String> = book
         .sheets_metadata()
         .iter()
         .filter(|sheet| {
-            sheet.name != SHEET
+            sheet.name != main_sheet()
                 && sheet.typ == SheetType::WorkSheet
                 && sheet.visible == SheetVisible::Visible
         })

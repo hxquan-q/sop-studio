@@ -6,5 +6,6 @@ import type { Quantity } from "./Quantity";
 
 /**
  * 独立查看器只读选件，不带项目复核的裁定和写入凭据。
+ * sequence 保留原始层级序号，无层级时为行序号。parent_sequence 是上级行的序号，顶层行为空。
  */
-export type ViewerMaterial = { bomRow: number, partNo: string, drawingNo: string | null, name: string, specification: string | null, qtyProduct: Quantity | null, state: BomMatchState, candidates: Array<BomCandidateGroup>, differences: Array<BomDifference>, };
+export type ViewerMaterial = { bomRow: number, partNo: string, drawingNo: string | null, name: string, specification: string | null, qtyProduct: Quantity | null, state: BomMatchState, candidates: Array<BomCandidateGroup>, differences: Array<BomDifference>, sequence: string, parentSequence: string | null, };

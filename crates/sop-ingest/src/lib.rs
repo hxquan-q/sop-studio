@@ -5,6 +5,7 @@ mod assembly;
 mod bom;
 pub mod fastener;
 mod matching;
+mod obf;
 mod office_format;
 mod reference_directory;
 mod route;
