@@ -3634,6 +3634,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sop-geometry",
+ "sop-ingest",
  "sop-model",
  "tempfile",
  "thiserror 2.0.21",
