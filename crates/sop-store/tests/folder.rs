@@ -1177,7 +1177,7 @@ fn a_failed_output_copy_does_not_fail_generation() -> TestResult {
 }
 
 #[test]
-fn a_version_5_store_migrates_to_version_7() -> TestResult {
+fn a_version_5_store_migrates_to_version_8() -> TestResult {
     let dir = TempDir::new()?;
     let root = dir.path().join("data");
     let project: sop_model::Project = serde_json::from_value(json!({
@@ -1207,7 +1207,7 @@ fn a_version_5_store_migrates_to_version_7() -> TestResult {
     let version: String = db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
         r.get(0)
     })?;
-    assert_eq!(version, "7");
+    assert_eq!(version, "8");
     Ok(())
 }
 

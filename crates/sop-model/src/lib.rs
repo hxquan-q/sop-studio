@@ -20,6 +20,7 @@ mod review;
 mod source;
 mod state;
 mod view;
+mod viewer_import;
 
 pub use bom_export::*;
 pub use bom_review::*;
@@ -38,3 +39,4 @@ pub use review::*;
 pub use source::*;
 pub use state::*;
 pub use view::*;
+pub use viewer_import::*;

@@ -62,6 +62,7 @@ mod office;
 mod originals;
 mod process;
 mod reference_route;
+mod viewer_blocks;
 
 /// Agent 每次请求都要带的令牌头。
 pub const TOKEN_HEADER: &str = sop_agent::TOKEN_HEADER;
@@ -184,7 +185,7 @@ pub(crate) fn capabilities() -> crate::api::AgentCapabilities {
             .map(|t| AgentToolSummary {
                 name: t.name.to_owned(),
                 access: match t.access {
-                    Access::All => "all",
+                    Access::All | Access::Read => "all",
                     Access::Drafter => "drafter",
                     Access::Main => "main",
                 }
@@ -219,6 +220,8 @@ pub(crate) fn random_hex(bytes: usize) -> std::io::Result<String> {
 /// 谁能用一个工具。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
+    /// 所有席位可查询，处理函数只接收只读存储。
+    Read,
     /// 主 Agent 和所有子 Agent。
     All,
     /// 主 Agent 和起草的子 Agent。
@@ -358,6 +361,11 @@ const TOOLS: &[ToolDef] = &[
         name: "occurrences",
         access: Access::All,
         description: "按关键词检索导入时没对上 BOM 的 STEP 装配实例。",
+    },
+    ToolDef {
+        name: "cad_viewer_blocks",
+        access: Access::Read,
+        description: "读取当前项目中工程师导入的装配模块顺序、完整安装路径和已认定的生产 BOM 行号。未导入时 imported 为 false。next 非空时把 next、nextPart、snapshot 分别作为 offset、part、snapshot 续读，同一模块按 part 顺序拼接 paths 和 bomRows。",
     },
     ToolDef {
         name: "cad_tree",
@@ -618,7 +626,7 @@ const TOOLS: &[ToolDef] = &[
 
 fn allowed(role: &SeatRole, access: Access) -> bool {
     match (role, access) {
-        (SeatRole::Main, _) | (SeatRole::Sub(_), Access::All) => true,
+        (SeatRole::Main, _) | (SeatRole::Sub(_), Access::All | Access::Read) => true,
         (SeatRole::Sub(info), Access::Drafter) => {
             matches!(info.scope, SubAgentScope::Draft { .. })
         }
@@ -695,6 +703,7 @@ fn input_schema(name: &str) -> Value {
     );
     let sources = json!({"type": "array", "description": "出处", "items": source});
     match name {
+        "cad_viewer_blocks" => viewer_blocks::schema(),
         "cad_tree" => cad_tree::schema(),
         "cad_placements" => cad_placements::schema(),
         "propose_material" => object(
@@ -1000,6 +1009,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "project" => "读取项目和路线",
         "bom" => "查 BOM",
         "occurrences" => "查 STEP 实例",
+        "cad_viewer_blocks" => "读取装配模块顺序",
         "cad_tree" => "浏览 STEP 装配树",
         "cad_placements" => "核对重复放置",
         "propose_material" => "起草物料与实例关联",
@@ -1746,6 +1756,7 @@ async fn call(
     let result = match tool.name {
         "view_image" => execute_image(state, &ctx, &caller, args).await,
         "cad_bom_export" => cad_bom_export::execute(state, &ctx, args).await,
+        "cad_viewer_blocks" => viewer_blocks::execute(state, &ctx, args).await,
         name if exploring => cad::execute(state, &ctx, name, args, &caller).await,
         _ => execute(state, &ctx, &caller, tool.name, args).await,
     };
@@ -4544,6 +4555,7 @@ mod tests {
         assert!(reviewer.contains(&"comments") && reviewer.contains(&"check"));
         assert!(drafter.contains(&"cad_relations") && reviewer.contains(&"cad_relations"));
         for tools in [&drafter, &reviewer] {
+            assert!(tools.contains(&"cad_viewer_blocks"));
             assert!(tools.contains(&"cad_completeness"));
             assert!(!tools.contains(&"cad_review_site"));
             assert!(tools.contains(&"cad_assembly_groups"));

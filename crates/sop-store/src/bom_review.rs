@@ -29,9 +29,32 @@ impl Store {
 
     /// 逐行的判定、候选和裁定。
     pub fn bom_review_report(&self, id: &str) -> Result<BomReviewReport> {
-        let record = self.reviewed_ingest(id)?;
+        let mut record = self.ingest_record(id)?;
         let step_sha256 = self.step_source(id)?.1.sha256;
         let reviews = self.current_bom_reviews(id)?;
+        self.build_bom_report(id, &mut record, step_sha256, reviews)
+    }
+
+    /// 整批导入共用已核实的归档，避免为每次判定重复读取大文件。
+    pub(crate) fn verified_bom_report(
+        &self,
+        id: &str,
+        record: &mut IngestRecord,
+        step: &str,
+    ) -> Result<BomReviewReport> {
+        let reviews = self.reviews_for(id, record, step)?;
+        self.build_bom_report(id, record, step.to_owned(), reviews)
+    }
+
+    fn build_bom_report(
+        &self,
+        id: &str,
+        record: &mut IngestRecord,
+        step_sha256: String,
+        reviews: Vec<BomReview>,
+    ) -> Result<BomReviewReport> {
+        refresh_matches(&record.bom, &mut record.matches);
+        apply_reviews(&mut record.matches, &reviews);
         let stored = self.stored_bom_reviews(id)?;
         let proposals = match self.material_proposals(id) {
             Ok(proposals) => proposals,
@@ -52,7 +75,7 @@ impl Store {
                     drawing_no: line.drawing_no.clone(),
                     specification: line.specification.clone(),
                     qty_product: line.qty_product.clone(),
-                    bom_evidence_sha256: bom_evidence(&record, line.row)?,
+                    bom_evidence_sha256: bom_evidence(record, line.row)?,
                     state: judged.state,
                     candidates: judged.candidates,
                     count: judged.count,
@@ -156,25 +179,50 @@ impl Store {
             step_sha256,
             decisions,
         };
-        tx.execute(
+        self.write_bom_reviews(id, &record, &[review])?;
+        tx.commit()?;
+        self.bom_review_report(id)
+    }
+
+    /// 由调用方在裁定事务内调用。单行复核和批量导入使用同一套草稿失效规则。
+    pub(crate) fn write_bom_reviews(
+        &self,
+        id: &str,
+        record: &IngestRecord,
+        reviews: &[BomReview],
+    ) -> Result<()> {
+        let Some(first) = reviews.first() else {
+            return Ok(());
+        };
+        let mut write = self.db.prepare(
             "INSERT INTO bom_reviews (project_id, bom_row, body) VALUES (?1, ?2, ?3)
              ON CONFLICT(project_id, bom_row) DO UPDATE SET body = excluded.body",
-            params![id, row, to_json(&review)?],
         )?;
-        let mut decided = record;
-        apply_reviews(&mut decided.matches, &self.current_bom_reviews(id)?);
-        for draft in self.stored_material_proposals(id)? {
-            if overruled(&review, draft.bom_row, &draft.occurrences)
+        for review in reviews {
+            write.execute(params![id, review.bom_row, to_json(review)?])?;
+        }
+        let drafts = self.stored_material_proposals(id)?;
+        if drafts.is_empty() {
+            return Ok(());
+        }
+        let mut decided = record.clone();
+        apply_reviews(
+            &mut decided.matches,
+            &self.reviews_for(id, record, &first.step_sha256)?,
+        );
+        for draft in drafts {
+            if reviews
+                .iter()
+                .any(|review| overruled(review, draft.bom_row, &draft.occurrences))
                 || check_claims(&decided, std::iter::once(&draft)).is_err()
             {
-                tx.execute(
+                self.db.execute(
                     "DELETE FROM material_proposals WHERE project_id = ?1 AND bom_row = ?2",
                     params![id, draft.bom_row],
                 )?;
             }
         }
-        tx.commit()?;
-        self.bom_review_report(id)
+        Ok(())
     }
 
     /// 一件实例只能确认给一个零件，同图号的上下级也只算一处；同一零件的不同加工状态行可以共用。
@@ -215,11 +263,13 @@ impl Store {
             }
             Err(e) => return Err(e),
         };
-        reviews.retain(|review| {
-            review.step_sha256 == step_sha256
-                && bom_evidence(&record, review.bom_row)
-                    .is_ok_and(|current| current == review.bom_evidence_sha256)
-        });
+        retain_current(&mut reviews, &record, &step_sha256);
+        Ok(reviews)
+    }
+
+    fn reviews_for(&self, id: &str, record: &IngestRecord, step: &str) -> Result<Vec<BomReview>> {
+        let mut reviews = self.stored_bom_reviews(id)?;
+        retain_current(&mut reviews, record, step);
         Ok(reviews)
     }
 
@@ -237,6 +287,14 @@ impl Store {
         });
         Ok(reviews)
     }
+}
+
+fn retain_current(reviews: &mut Vec<BomReview>, record: &IngestRecord, step: &str) {
+    reviews.retain(|review| {
+        review.step_sha256 == step
+            && bom_evidence(record, review.bom_row)
+                .is_ok_and(|current| current == review.bom_evidence_sha256)
+    });
 }
 
 /// 裁定已否定这份 Agent 草稿：同一行已确认或否认了其中的实例，或实例已确认给别的行。
@@ -258,7 +316,7 @@ pub(crate) fn overruled(review: &BomReview, bom_row: u32, occurrences: &[String]
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use serde_json::{Value, json};
@@ -282,7 +340,7 @@ mod tests {
             .clone())
     }
 
-    fn request(
+    pub(crate) fn request(
         report: &BomReviewReport,
         row: u32,
         verdict: BomReviewVerdict,
@@ -298,7 +356,7 @@ mod tests {
     }
 
     /// 第 4 行有两件仅名称相同的候选。
-    fn project() -> TestResult<(tempfile::TempDir, Store, String, String, Actor)> {
+    pub(crate) fn project() -> TestResult<(tempfile::TempDir, Store, String, String, Actor)> {
         let root = tempfile::tempdir()?;
         let (store, cid, agent, _) = setup(root.path())?;
         let id = store.conversation(&cid)?.project_id.ok_or("未绑定项目")?;
@@ -317,7 +375,7 @@ mod tests {
         Ok((root, store, id, cid, agent))
     }
 
-    fn edit(store: &Store, id: &str, change: impl FnOnce(&mut Value)) -> TestResult<()> {
+    pub(crate) fn edit(store: &Store, id: &str, change: impl FnOnce(&mut Value)) -> TestResult<()> {
         let path = store.project_file(id, "ingest.json")?;
         let mut archive = serde_json::from_slice(&fs::read(&path)?)?;
         change(&mut archive);
