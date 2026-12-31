@@ -14,6 +14,7 @@ import { FolderFeedback, FolderStatus, type RequestSourceAction } from "./Source
 import { SourceInventory } from "./SourceInventory";
 import { SourceReferenceReview, type ReferencePanelMode } from "./SourceReferenceReview";
 import { SourceUploadQueue } from "./SourceUploadQueue";
+import { ViewerBlocksPanel } from "./ViewerBlocksPanel";
 
 
 export function SourceWorkbench({ folder, project, archived, ingest, referenceDecision, onRelocate, disabled }: {
@@ -114,7 +115,10 @@ export function SourceWorkbench({ folder, project, archived, ingest, referenceDe
             queue={(reviewFiles) => <SourceUploadQueue intake={folder.intake} locked={locked} focusPicker={focusPicker}
               reviewFiles={() => { folder.reload(); reviewFiles(false); }} />} />
         ) : folder ? <FolderFeedback folder={folder} locked={locked} requestAction={requestAction} /> : null}
-        {project && ingest && <BomReview key={project.id} projectId={project.id} ingest={ingest} disabled={disabled} />}
+        {project && ingest && <>
+          <BomReview key={project.id} projectId={project.id} ingest={ingest} disabled={disabled} />
+          <ViewerBlocksPanel projectId={project.id} ingest={ingest} disabled={disabled} />
+        </>}
       </WorkbenchSection>
     );
   }
